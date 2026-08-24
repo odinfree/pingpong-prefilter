@@ -676,6 +676,39 @@ __device__ __forceinline__ void conditional_mod_negate(u64 out[4], u64 ctrl, con
     const_trunc(out, t, FCV - 1, endpoint_m, 1);
 }
 
+// BEGIN CIRCUIT-EXACT COORDINATE FOLDS
+#define COORD_FOLD_BITS 53
+#define COORD_FOLD_MASK ((1ULL << COORD_FOLD_BITS) - 1ULL)
+
+// Circuit-exact low-53 complemented +F fold. Carry past bit 52 is dropped.
+__host__ __device__ __forceinline__ void coord_fold_f_complemented(u64 value[4]) {
+    u64 low = value[0] & COORD_FOLD_MASK;
+    u64 folded = ((low ^ COORD_FOLD_MASK) + FCV) ^ COORD_FOLD_MASK;
+    value[0] = (value[0] & ~COORD_FOLD_MASK) | (folded & COORD_FOLD_MASK);
+}
+
+// trailmix_ludicrous::arith::mod_sub_vented, value channel only.
+__host__ __device__ __forceinline__ void coord_sub_circuit(
+    u64 out[4], const u64 reg[4], const u64 coord[4]) {
+    u64 reg_complement[4], sum[4];
+    u4_not(reg_complement, reg);
+    u64 carry = u4_addc(sum, reg_complement, coord);
+    u4_not(out, sum);
+    if (carry == 1) coord_fold_f_complemented(out);
+}
+
+// Default fused coord_rsub: mod_rsub_vented_loaded(coord + 1, reg).
+__host__ __device__ __forceinline__ void coord_rsub_circuit(
+    u64 out[4], const u64 reg[4], const u64 coord[4]) {
+    const u64 one[4] = {1, 0, 0, 0};
+    u64 coord_plus_one[4], reg_complement[4];
+    u4_addc(coord_plus_one, coord, one);
+    u4_not(reg_complement, reg);
+    u64 carry = u4_addc(out, reg_complement, coord_plus_one);
+    if (carry == 0) coord_fold_f_complemented(out);
+}
+// END CIRCUIT-EXACT COORDINATE FOLDS
+
 // ===========================================================================
 // pingpong_divide                                  (pingpong_filter.rs:1005)
 // ===========================================================================
@@ -778,8 +811,8 @@ __device__ void pingpong_multiply(u64 xout[4], u64 yout[4], const u64 den[4], co
 __device__ void point_add_classical(u64 gx[4], u64 gy[4], const u64 tx[4], const u64 ty[4],
                                     const u64 ox[4], const u64 oy[4], u32 *tape) {
     u64 dx[4], dy[4];
-    fe_sub(dx, tx, ox);
-    fe_sub(dy, ty, oy);
+    coord_sub_circuit(dx, tx, ox);
+    coord_sub_circuit(dy, ty, oy);
     u64 dxr[4], lam[4];
     pingpong_divide(dxr, lam, dx, dy, tape);
     u64 ox3[4], t[4];
@@ -790,10 +823,10 @@ __device__ void point_add_classical(u64 gx[4], u64 gy[4], const u64 tx[4], const
     fe_norm(lamn, lam);
     fe_sqr(ls, lamn);
     fe_sub(x, x, ls);
-    u64 x2[4], y2[4], n2[4];
+    u64 x2[4], y2[4];
     pingpong_multiply(x2, y2, x, lam, tape);
-    fe_norm(n2, y2); fe_sub(gy, n2, oy);
-    fe_norm(n2, x2); fe_sub(gx, ox, n2);
+    coord_sub_circuit(gy, y2, oy);
+    coord_rsub_circuit(gx, x2, ox);
 }
 
 // ===========================================================================

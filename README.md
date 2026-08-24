@@ -83,6 +83,26 @@ It also hardcodes `value_width`'s schedule constants (`BREAK_1/2`, `SLOPE_1/2/3`
 **These drift.** As shipped they match frontier commit `8d7051b` (`rounds_mul = rounds()-2`,
 `endpoint = 20`, `SLOPE_2 = 34`). A stale constant produces a silently wrong screen.
 
+### Circuit-exact coordinate folds
+
+The coordinate subtraction and default fused reverse-subtraction cells now mirror the
+circuit's low-53 complemented `+F` fold, including its deliberately dropped carry. This
+generic correction was isolated from historical commit `7204c6d` (corrected Rust source
+SHA-256 `7a985f119df81b9be2150eea14480156bbf2da01652b2502eb02f861498ec115`)
+and ported onto upstream base `da0e5721` (pre-port Rust source SHA-256
+`bc01d12729be766a2a385e65db1c36df31904ee2e9afd3772828e7c9cb9d1593`). It changes
+neither rounds, schedules, fold widths, operation fingerprints, nor any other defaults:
+current upstream remains bound to `8d7051b` unless separately rebound, and the constants
+drift warning above still applies.
+
+Historical commit `3be0bf0` qualified the corrected Rust source on 96 source-bound
+fixtures with 9,024 shots each. That receipt belongs to its historical b523/Q1276
+circuit; it does not establish compatibility with current J3 or this upstream/CUDA
+build. The standalone regression checks the Rust and CUDA arithmetic on deterministic
+boundary, carry, and complement cases, but fresh CPU/CUDA/evaluator parity is still
+required before screening. This remains a screen, not a validator; every survivor still
+needs `eval_circuit`.
+
 The compare widths (`SUB4_PP_REPLAY_CHUNK_COMPARE`, `SUB4_PP_REPLAY_FLAG_COMPARE`) are
 deliberately **absent** from the model: they feed `cmp_lt_phase_conditioned` off an `hmr`
 residual and are provably value-preserving (`arith/compare.rs`), so they cannot change a
