@@ -123,15 +123,22 @@ class InstallerTests(unittest.TestCase):
             env=env,
         )
 
-    def test_exact_head_install_is_idempotent_and_dependency_neutral(self):
+    def test_exact_head_install_is_idempotent_with_minimal_sha2_lock_delta(self):
         with tempfile.TemporaryDirectory(prefix="pingpong-install-") as temporary:
             challenge = Path(temporary) / "challenge"
             self.clone_challenge(challenge)
+            lock_before = (challenge / "Cargo.lock").read_bytes()
+            lock_anchor = b' "ruint",\n "sha3",\n'
+            self.assertEqual(lock_before.count(lock_anchor), 1)
+            expected_lock = lock_before.replace(
+                lock_anchor, b' "ruint",\n "sha2",\n "sha3",\n', 1
+            )
 
             first = self.run_installer(challenge)
             self.assertEqual(first.returncode, 0, first.stderr)
             watched = (
                 challenge / "Cargo.toml",
+                challenge / "Cargo.lock",
                 challenge / "src/bin/pingpong_filter.rs",
                 challenge / "src/bin/pingpong_binding.rs",
             )
@@ -152,7 +159,11 @@ class InstallerTests(unittest.TestCase):
             )
             cargo = (challenge / "Cargo.toml").read_text()
             self.assertEqual(cargo.count('name = "pingpong_filter"'), 1)
-            self.assertIsNone(re.search(r"^sha2\s*=", cargo, re.MULTILINE))
+            self.assertEqual(
+                re.findall(r'^sha2 = "0\.10"$', cargo, re.MULTILINE),
+                ['sha2 = "0.10"'],
+            )
+            self.assertEqual((challenge / "Cargo.lock").read_bytes(), expected_lock)
             self.assertEqual(
                 (challenge / "src/bin/pingpong_filter.rs").read_bytes(),
                 (ROOT / "pingpong_filter.rs").read_bytes(),
@@ -160,6 +171,45 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(
                 (challenge / "src/bin/pingpong_binding.rs").read_bytes(),
                 BINDING.read_bytes(),
+            )
+
+    def test_exact_task2_install_is_a_supported_transactional_upgrade(self):
+        with tempfile.TemporaryDirectory(prefix="pingpong-install-upgrade-") as temporary:
+            challenge = Path(temporary) / "challenge"
+            self.clone_challenge(challenge)
+            cargo = (challenge / "Cargo.toml").read_text()
+            cargo += (
+                '\n[[bin]]\nname = "pingpong_filter"\n'
+                'path = "src/bin/pingpong_filter.rs"\n'
+            )
+            (challenge / "Cargo.toml").write_text(cargo)
+            bin_dir = challenge / "src/bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            previous_rust = subprocess.check_output(
+                [
+                    "git",
+                    "-C",
+                    str(ROOT),
+                    "show",
+                    "fa8e6876eb5e6dbf17a2f9f09e4fcbcf0b13e83a:pingpong_filter.rs",
+                ]
+            )
+            (bin_dir / "pingpong_filter.rs").write_bytes(previous_rust)
+            (bin_dir / "pingpong_binding.rs").write_bytes(BINDING.read_bytes())
+
+            result = self.run_installer(challenge)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                (challenge / "src/bin/pingpong_filter.rs").read_bytes(),
+                (ROOT / "pingpong_filter.rs").read_bytes(),
+            )
+            self.assertEqual(
+                re.findall(
+                    r'^sha2 = "0\.10"$',
+                    (challenge / "Cargo.toml").read_text(),
+                    re.MULTILINE,
+                ),
+                ['sha2 = "0.10"'],
             )
 
     def test_nonmatching_head_is_rejected_before_install(self):
@@ -234,6 +284,7 @@ class InstallerTests(unittest.TestCase):
         for staged in (False, True):
             for relative in (
                 "Cargo.toml",
+                "Cargo.lock",
                 "src/bin/pingpong_filter.rs",
                 "src/bin/pingpong_binding.rs",
             ):
@@ -276,26 +327,49 @@ class InstallerTests(unittest.TestCase):
             self.assertFalse((challenge / "src/bin/pingpong_filter.rs").exists())
 
     def test_injected_publication_failure_rolls_back_every_output(self):
-        with tempfile.TemporaryDirectory(prefix="pingpong-install-rollback-") as temporary:
-            challenge = Path(temporary) / "challenge"
-            self.clone_challenge(challenge)
-            before = subprocess.check_output(
-                ["git", "-C", str(challenge), "status", "--porcelain"], text=True
-            )
-
-            result = self.run_installer(challenge, inject_failure="after-rust")
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("injected publication failure after-rust", result.stderr)
-            self.assertEqual(
-                subprocess.check_output(
+        for failure_point in (
+            "after-rust",
+            "after-binding",
+            "after-cargo",
+            "after-lock",
+        ):
+            with self.subTest(failure_point=failure_point), tempfile.TemporaryDirectory(
+                prefix="pingpong-install-rollback-"
+            ) as temporary:
+                challenge = Path(temporary) / "challenge"
+                self.clone_challenge(challenge)
+                before = subprocess.check_output(
                     ["git", "-C", str(challenge), "status", "--porcelain"],
                     text=True,
-                ),
-                before,
-            )
-            self.assertFalse((challenge / ".pingpong-filter-installing").exists())
-            self.assertFalse((challenge / "src/bin/pingpong_filter.rs").exists())
-            self.assertFalse((challenge / "src/bin/pingpong_binding.rs").exists())
+                )
+                cargo_before = (challenge / "Cargo.toml").read_bytes()
+                lock_before = (challenge / "Cargo.lock").read_bytes()
+
+                result = self.run_installer(
+                    challenge, inject_failure=failure_point
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(
+                    f"injected publication failure {failure_point}", result.stderr
+                )
+                self.assertEqual(
+                    subprocess.check_output(
+                        ["git", "-C", str(challenge), "status", "--porcelain"],
+                        text=True,
+                    ),
+                    before,
+                )
+                self.assertEqual((challenge / "Cargo.toml").read_bytes(), cargo_before)
+                self.assertEqual((challenge / "Cargo.lock").read_bytes(), lock_before)
+                self.assertFalse(
+                    (challenge / ".pingpong-filter-installing").exists()
+                )
+                self.assertFalse(
+                    (challenge / "src/bin/pingpong_filter.rs").exists()
+                )
+                self.assertFalse(
+                    (challenge / "src/bin/pingpong_binding.rs").exists()
+                )
 
 
 if __name__ == "__main__":

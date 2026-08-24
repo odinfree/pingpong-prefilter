@@ -130,7 +130,9 @@ def check_source_structure(rust_source: str, cuda_source: str) -> None:
     assert "fn from_binding() -> Self" in rust_source
     assert "fold_div: bound::FOLD_DIV as u32" in rust_source
     assert "fold_mul: bound::FOLD_MUL as u32" in rust_source
-    assert "const VALIDATED_OPS: usize = 12_553_305;" in rust_source
+    assert "const EXACT_N_OPS: u64 = 12_553_305;" in rust_source
+    assert 'const CHECKPOINT_MAGIC: &[u8; 8] = b"PPFSCKP2";' in rust_source
+    assert "VALIDATED_OPS" not in rust_source
     assert 'env_usize("SUB4_PP_ROUNDS_MUL", m.rounds_div - 2)' in cuda_source
     assert 'env_usize("SUB4_PP_REPLAY_FOLD_WINDOW", 54)' in cuda_source
     assert "const int BREAK_1=40" in cuda_source

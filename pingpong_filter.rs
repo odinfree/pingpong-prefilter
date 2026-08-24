@@ -75,6 +75,7 @@ fn assert_install_complete() {
 use quantum_ecc::{circuit, sim, weierstrass_elliptic_curve};
 
 use quantum_ecc::circuit::Op;
+use sha2::{Digest as Sha2Digest, Sha256};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
@@ -129,7 +130,7 @@ fn keccakf(a: &mut [u64; 25]) {
 
 const RATE: usize = 136; // SHAKE256
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Sponge {
     st: [u64; 25],
     buf: [u8; RATE],
@@ -1454,12 +1455,103 @@ fn point_add_classical(tx: &U4, ty: &U4, ox: &U4, oy: &U4, m: &Model, s: &mut Sc
 // Fiat-Shamir: prefix checkpoint + per-nonce tail
 // ===========================================================================
 
-/// Exact candidate op count at source 522d002 with the bound 694/693 geometry.
-/// Task 3 replaces this transitional warning with an artifact-identity gate.
-const VALIDATED_OPS: usize = 12_553_305;
-
+const EXACT_N_OPS: u64 = 12_553_305;
+const EXACT_OPS_SIZE: u64 = 45_725_252;
+const EXACT_OPS_SHA256: &str = "a4995dc4be4b7b314853d379941141b3b5753110412c07e8a2bc5d097d218ed1";
+const EXACT_CHECKPOINT_SHA256: &str = "d8a7179adefae378ce27cfdd1355078378b5457e720c481764309934ac07d22e";
+const OPS_MAGIC: &[u8; 8] = b"QECCOPSZ";
+const CHECKPOINT_MAGIC: &[u8; 8] = b"PPFSCKP2";
 const TAIL_OPS: usize = 96;
 const ABSORB_BYTES_PER_OP: usize = 49;
+const CHECKPOINT_PAYLOAD_BYTES: usize = 8_070;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OpsArtifact {
+    count: u64,
+    size: u64,
+    sha256: [u8; 32],
+}
+
+struct VerifiedOpsArtifact {
+    identity: OpsArtifact,
+    file: std::fs::File,
+}
+
+fn decode_hex_32(value: &str) -> Result<[u8; 32], String> {
+    if value.len() != 64 || !value.as_bytes().iter().all(u8::is_ascii_hexdigit) {
+        return Err("expected a canonical 64-digit SHA-256".to_string());
+    }
+    let mut out = [0u8; 32];
+    for (index, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16)
+            .map_err(|error| format!("invalid SHA-256: {error}"))?;
+    }
+    Ok(out)
+}
+
+fn hex_32(value: &[u8; 32]) -> String {
+    value.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Validate size, plaintext header, count, and SHA-256 from one opened handle.
+/// Keeping the handle open for the entire check avoids a path-level TOCTOU
+/// window between header inspection and hashing.
+fn verify_ops_artifact(path: &std::path::Path) -> Result<VerifiedOpsArtifact, String> {
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)
+        .map_err(|error| format!("failed to open ops artifact {}: {error}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("failed to stat ops artifact {}: {error}", path.display()))?;
+    if !metadata.file_type().is_file() {
+        return Err("ops artifact must be a regular file".to_string());
+    }
+    let size = metadata.len();
+    if size != EXACT_OPS_SIZE {
+        return Err(format!(
+            "bad size: ops artifact has {size} bytes, expected {EXACT_OPS_SIZE}"
+        ));
+    }
+
+    let mut header = [0u8; 16];
+    file.read_exact(&mut header)
+        .map_err(|error| format!("truncated ops header: {error}"))?;
+    if &header[..8] != OPS_MAGIC {
+        return Err("bad ops magic: expected QECCOPSZ".to_string());
+    }
+    let count = u64::from_le_bytes(header[8..16].try_into().unwrap());
+    if count != EXACT_N_OPS {
+        return Err(format!(
+            "bad ops count: header has {count}, expected {EXACT_N_OPS}"
+        ));
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(header);
+    let mut buffer = [0u8; 1 << 20];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|error| format!("failed to hash ops artifact: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let sha256: [u8; 32] = hasher.finalize().into();
+    let expected_sha = decode_hex_32(EXACT_OPS_SHA256)?;
+    if sha256 != expected_sha {
+        return Err(format!(
+            "bad ops SHA-256: got {}, expected {EXACT_OPS_SHA256}",
+            hex_32(&sha256)
+        ));
+    }
+    Ok(VerifiedOpsArtifact {
+        identity: OpsArtifact { count, size, sha256 },
+        file,
+    })
+}
 
 fn op_bytes(op: &Op, out: &mut [u8; ABSORB_BYTES_PER_OP]) {
     out[0] = op.kind as u8;
@@ -1471,41 +1563,487 @@ fn op_bytes(op: &Op, out: &mut [u8; ABSORB_BYTES_PER_OP]) {
     out[41..49].copy_from_slice(&op.r_target.0.to_le_bytes());
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CheckpointMeta {
+    n_ops: u64,
+    source_commit: [u8; 40],
+    source_tree: [u8; 40],
+    binding_sha256: [u8; 32],
+    ops_sha256: [u8; 32],
+    rounds_div: u64,
+    rounds_mul: u64,
+    fold_div: u64,
+    fold_mul: u64,
+    endpoint_div_m: u64,
+    endpoint_mul_m: u64,
+    round1_m: u64,
+    seed_m: u64,
+    flag_w: u64,
+    chunk_w: u64,
+    wid_div: Vec<u16>,
+    wid_mul: Vec<u16>,
+}
+
+impl CheckpointMeta {
+    fn exact(model: &Model, artifact: &OpsArtifact) -> Result<Self, String> {
+        let source_commit = bound::SOURCE_COMMIT
+            .as_bytes()
+            .try_into()
+            .map_err(|_| "source commit must contain exactly 40 bytes".to_string())?;
+        let source_tree = bound::SOURCE_TREE
+            .as_bytes()
+            .try_into()
+            .map_err(|_| "source tree must contain exactly 40 bytes".to_string())?;
+        let binding_sha256 = decode_hex_32(BINDING_FILE_SHA256)?;
+        let wid_div = model
+            .wid_div
+            .iter()
+            .map(|&width| u16::try_from(width).map_err(|_| "divide width exceeds u16".to_string()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let wid_mul = model
+            .wid_mul
+            .iter()
+            .map(|&width| u16::try_from(width).map_err(|_| "multiply width exceeds u16".to_string()))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            n_ops: artifact.count,
+            source_commit,
+            source_tree,
+            binding_sha256,
+            ops_sha256: artifact.sha256,
+            rounds_div: model.rounds_div as u64,
+            rounds_mul: model.rounds_mul as u64,
+            fold_div: u64::from(model.fold_div),
+            fold_mul: u64::from(model.fold_mul),
+            endpoint_div_m: model.endpoint_div_m as u64,
+            endpoint_mul_m: model.endpoint_mul_m as u64,
+            round1_m: model.round1_m as u64,
+            seed_m: model.seed_m as u64,
+            flag_w: model.flag_w as u64,
+            chunk_w: model.chunk_w as u64,
+            wid_div,
+            wid_mul,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Checkpoint {
+    meta: CheckpointMeta,
     sponge: Sponge,
     tail_template: [[u8; ABSORB_BYTES_PER_OP]; TAIL_OPS],
-    n_ops: usize,
+}
+
+fn write_u64(output: &mut Vec<u8>, value: u64) {
+    output.extend_from_slice(&value.to_le_bytes());
+}
+
+fn write_fixed<const N: usize>(output: &mut Vec<u8>, value: &[u8; N]) {
+    output.extend_from_slice(value);
+}
+
+struct CheckedCursor<'a> {
+    bytes: &'a [u8],
+    position: usize,
+}
+
+impl<'a> CheckedCursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, position: 0 }
+    }
+
+    fn take(&mut self, length: usize) -> Result<&'a [u8], String> {
+        let end = self
+            .position
+            .checked_add(length)
+            .ok_or_else(|| "checkpoint cursor overflow".to_string())?;
+        if end > self.bytes.len() {
+            return Err(format!(
+                "truncated checkpoint at byte {}: need {length} bytes",
+                self.position
+            ));
+        }
+        let output = &self.bytes[self.position..end];
+        self.position = end;
+        Ok(output)
+    }
+
+    fn fixed<const N: usize>(&mut self) -> Result<[u8; N], String> {
+        Ok(self.take(N)?.try_into().unwrap())
+    }
+
+    fn u64_le(&mut self) -> Result<u64, String> {
+        Ok(u64::from_le_bytes(self.fixed::<8>()?))
+    }
+
+    fn u16_le(&mut self) -> Result<u16, String> {
+        Ok(u16::from_le_bytes(self.fixed::<2>()?))
+    }
+}
+
+fn canonical_lower_hex(value: &[u8]) -> bool {
+    value.iter().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+}
+
+fn atomic_write_checkpoint(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let injection = std::env::var("PINGPONG_CHECKPOINT_INJECT_WRITE_FAILURE").ok();
+    if injection.as_deref().is_some_and(|value| value != "before-rename") {
+        return Err(std::io::Error::other("unknown checkpoint write failure injection"));
+    }
+    let parent = path
+        .parent()
+        .filter(|candidate| !candidate.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("checkpoint path has no file name"))?
+        .to_string_lossy();
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(std::io::Error::other)?
+        .as_nanos();
+    let temporary = parent.join(format!(
+        ".{file_name}.tmp-{}-{unique}",
+        std::process::id()
+    ));
+
+    let result = (|| {
+        let mut output = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temporary)?;
+        output.write_all(bytes)?;
+        output.flush()?;
+        output.sync_all()?;
+        if injection.as_deref() == Some("before-rename") {
+            return Err(std::io::Error::other("injected checkpoint write failure before rename"));
+        }
+        std::fs::rename(&temporary, path)?;
+        if let Ok(directory) = std::fs::File::open(parent) {
+            let _ = directory.sync_all();
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
 }
 
 impl Checkpoint {
-    /// Everything a GPU host needs to reproduce the Fiat-Shamir XOF for any
-    /// nonce WITHOUT the 13.4M-op stream.  Layout (all little-endian):
-    ///   "PPFSCKP1"                       8 bytes  magic
-    ///   u64 n_ops                        8
-    ///   u64 residual_len                 8
-    ///   [u64; 25] keccak state         200        after the last full 136B block
-    ///   [u8; 136] residual buffer      136        only residual_len are live
-    ///   [u8; 96*49] tail template     4704        q_target at +17 of each record
-    /// Per nonce: absorb residual||tail(with q_target := (nonce>>(k/2))&1),
-    /// SHAKE pad, squeeze 9024*64 bytes.
-    fn dump(&self, path: &str) -> std::io::Result<()> {
-        use std::io::Write;
-        let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
-        f.write_all(b"PPFSCKP1")?;
-        f.write_all(&(self.n_ops as u64).to_le_bytes())?;
-        f.write_all(&(self.sponge.len as u64).to_le_bytes())?;
-        for lane in self.sponge.st.iter() {
-            f.write_all(&lane.to_le_bytes())?;
+    fn to_v2_bytes(&self) -> Result<Vec<u8>, String> {
+        if self.sponge.len >= RATE {
+            return Err("checkpoint residual length is outside SHAKE rate".to_string());
         }
-        f.write_all(&self.sponge.buf)?;
-        for rec in self.tail_template.iter() {
-            f.write_all(rec)?;
+        if self.sponge.buf[self.sponge.len..].iter().any(|&byte| byte != 0) {
+            return Err("checkpoint residual padding is not canonical zero".to_string());
         }
-        f.flush()
+
+        let mut payload = Vec::with_capacity(CHECKPOINT_PAYLOAD_BYTES);
+        write_u64(&mut payload, self.meta.n_ops);
+        write_u64(&mut payload, self.sponge.len as u64);
+        write_fixed(&mut payload, &self.meta.source_commit);
+        write_fixed(&mut payload, &self.meta.source_tree);
+        write_fixed(&mut payload, &self.meta.binding_sha256);
+        write_fixed(&mut payload, &self.meta.ops_sha256);
+        for scalar in [
+            self.meta.rounds_div,
+            self.meta.rounds_mul,
+            self.meta.fold_div,
+            self.meta.fold_mul,
+            self.meta.endpoint_div_m,
+            self.meta.endpoint_mul_m,
+            self.meta.round1_m,
+            self.meta.seed_m,
+            self.meta.flag_w,
+            self.meta.chunk_w,
+            self.meta.wid_div.len() as u64,
+            self.meta.wid_mul.len() as u64,
+        ] {
+            write_u64(&mut payload, scalar);
+        }
+        for &width in self.meta.wid_div.iter().chain(self.meta.wid_mul.iter()) {
+            payload.extend_from_slice(&width.to_le_bytes());
+        }
+        for &lane in &self.sponge.st {
+            write_u64(&mut payload, lane);
+        }
+        payload.extend_from_slice(&self.sponge.buf);
+        for record in &self.tail_template {
+            payload.extend_from_slice(record);
+        }
+        if payload.len() != CHECKPOINT_PAYLOAD_BYTES {
+            return Err(format!(
+                "noncanonical checkpoint payload size {}, expected {CHECKPOINT_PAYLOAD_BYTES}",
+                payload.len()
+            ));
+        }
+
+        let mut output = Vec::with_capacity(16 + payload.len());
+        output.extend_from_slice(CHECKPOINT_MAGIC);
+        write_u64(&mut output, payload.len() as u64);
+        output.extend_from_slice(&payload);
+        let digest: [u8; 32] = Sha256::digest(&output).into();
+        if digest != decode_hex_32(EXACT_CHECKPOINT_SHA256)? {
+            return Err(format!(
+                "checkpoint digest {} does not match pinned exact digest {EXACT_CHECKPOINT_SHA256}",
+                hex_32(&digest)
+            ));
+        }
+        Ok(output)
     }
 
-    fn build(ops: &[Op]) -> Self {
-        assert!(ops.len() >= TAIL_OPS);
+    fn dump_v2(&self, path: &std::path::Path) -> Result<(), String> {
+        let bytes = self.to_v2_bytes()?;
+        atomic_write_checkpoint(path, &bytes)
+            .map_err(|error| format!("atomic checkpoint publication failed: {error}"))
+    }
+
+    fn read_v2(path: &std::path::Path, expected: &CheckpointMeta) -> Result<Self, String> {
+        use std::io::Read;
+
+        let mut file = std::fs::File::open(path)
+            .map_err(|error| format!("failed to read checkpoint {}: {error}", path.display()))?;
+        let file_len = file
+            .metadata()
+            .map_err(|error| format!("failed to stat checkpoint {}: {error}", path.display()))?
+            .len();
+        let expected_file_len = (16 + CHECKPOINT_PAYLOAD_BYTES) as u64;
+        if file_len != expected_file_len {
+            return Err(format!(
+                "noncanonical checkpoint file size {file_len}, expected {expected_file_len}"
+            ));
+        }
+        // Allocate only the fixed, trusted schema size. No untrusted length is
+        // converted to usize or used for allocation.
+        let mut bytes = vec![0u8; expected_file_len as usize];
+        file.read_exact(&mut bytes)
+            .map_err(|error| format!("truncated checkpoint: {error}"))?;
+        let mut extra = [0u8; 1];
+        if file
+            .read(&mut extra)
+            .map_err(|error| format!("failed after checkpoint payload: {error}"))?
+            != 0
+        {
+            return Err("trailing checkpoint bytes".to_string());
+        }
+        let mut cursor = CheckedCursor::new(&bytes);
+        if &cursor.fixed::<8>()? != CHECKPOINT_MAGIC {
+            return Err("bad checkpoint magic: expected PPFSCKP2".to_string());
+        }
+        let payload_len = cursor.u64_le()?;
+        if payload_len != (bytes.len() - cursor.position) as u64 {
+            return Err(format!(
+                "noncanonical checkpoint payload length {payload_len}, actual {}",
+                bytes.len() - cursor.position
+            ));
+        }
+        if payload_len != CHECKPOINT_PAYLOAD_BYTES as u64 {
+            return Err(format!(
+                "noncanonical checkpoint payload size {payload_len}, expected {CHECKPOINT_PAYLOAD_BYTES}"
+            ));
+        }
+
+        let n_ops = cursor.u64_le()?;
+        let residual_len_u64 = cursor.u64_le()?;
+        if residual_len_u64 >= RATE as u64 {
+            return Err(format!("bad residual length {residual_len_u64}"));
+        }
+        if residual_len_u64 != 83 {
+            return Err(format!(
+                "unexpected exact residual length {residual_len_u64}, expected 83"
+            ));
+        }
+        let residual_len = usize::try_from(residual_len_u64)
+            .map_err(|_| "residual length overflows usize".to_string())?;
+        let source_commit = cursor.fixed::<40>()?;
+        let source_tree = cursor.fixed::<40>()?;
+        if !canonical_lower_hex(&source_commit) || !canonical_lower_hex(&source_tree) {
+            return Err("source commit/tree are not canonical lowercase hex".to_string());
+        }
+        let binding_sha256 = cursor.fixed::<32>()?;
+        let ops_sha256 = cursor.fixed::<32>()?;
+        let rounds_div = cursor.u64_le()?;
+        let rounds_mul = cursor.u64_le()?;
+        let fold_div = cursor.u64_le()?;
+        let fold_mul = cursor.u64_le()?;
+        let endpoint_div_m = cursor.u64_le()?;
+        let endpoint_mul_m = cursor.u64_le()?;
+        let round1_m = cursor.u64_le()?;
+        let seed_m = cursor.u64_le()?;
+        let flag_w = cursor.u64_le()?;
+        let chunk_w = cursor.u64_le()?;
+        let wid_div_len = cursor.u64_le()?;
+        let wid_mul_len = cursor.u64_le()?;
+        if wid_div_len != expected.wid_div.len() as u64
+            || wid_mul_len != expected.wid_mul.len() as u64
+        {
+            return Err(format!(
+                "bad width-array lengths {wid_div_len}/{wid_mul_len}, expected {}/{}",
+                expected.wid_div.len(),
+                expected.wid_mul.len()
+            ));
+        }
+        let mut wid_div = Vec::with_capacity(expected.wid_div.len());
+        let mut wid_mul = Vec::with_capacity(expected.wid_mul.len());
+        for _ in 0..expected.wid_div.len() {
+            wid_div.push(cursor.u16_le()?);
+        }
+        for _ in 0..expected.wid_mul.len() {
+            wid_mul.push(cursor.u16_le()?);
+        }
+
+        let meta = CheckpointMeta {
+            n_ops,
+            source_commit,
+            source_tree,
+            binding_sha256,
+            ops_sha256,
+            rounds_div,
+            rounds_mul,
+            fold_div,
+            fold_mul,
+            endpoint_div_m,
+            endpoint_mul_m,
+            round1_m,
+            seed_m,
+            flag_w,
+            chunk_w,
+            wid_div,
+            wid_mul,
+        };
+        if &meta != expected {
+            return Err("unexpected checkpoint source/model/artifact metadata".to_string());
+        }
+
+        let mut state = [0u64; 25];
+        for lane in &mut state {
+            *lane = cursor.u64_le()?;
+        }
+        let residual = cursor.fixed::<RATE>()?;
+        if residual[residual_len..].iter().any(|&byte| byte != 0) {
+            return Err("noncanonical residual padding: expected zero bytes".to_string());
+        }
+        let mut tail_template = [[0u8; ABSORB_BYTES_PER_OP]; TAIL_OPS];
+        for record in &mut tail_template {
+            *record = cursor.fixed::<ABSORB_BYTES_PER_OP>()?;
+        }
+        if cursor.position != bytes.len() {
+            return Err(format!(
+                "trailing checkpoint bytes: parsed {}, file has {}",
+                cursor.position,
+                bytes.len()
+            ));
+        }
+        Ok(Self {
+            meta,
+            sponge: Sponge { st: state, buf: residual, len: residual_len },
+            tail_template,
+        })
+    }
+
+    fn build_from_verified_artifact(
+        mut artifact: VerifiedOpsArtifact,
+        meta: CheckpointMeta,
+    ) -> Result<Self, String> {
+        use std::io::{BufReader, Read, Seek, SeekFrom};
+
+        if artifact.identity.count != meta.n_ops
+            || artifact.identity.sha256 != meta.ops_sha256
+            || artifact.identity.size != EXACT_OPS_SIZE
+        {
+            return Err("verified artifact identity disagrees with checkpoint metadata".to_string());
+        }
+        artifact
+            .file
+            .seek(SeekFrom::Start(16))
+            .map_err(|error| format!("failed to seek verified ops artifact: {error}"))?;
+        let decoder = zstd::stream::read::Decoder::new(artifact.file)
+            .map_err(|error| format!("failed to open verified zstd op stream: {error}"))?;
+        let mut reader = BufReader::with_capacity(1 << 20, decoder);
+        let n_ops = usize::try_from(meta.n_ops)
+            .map_err(|_| "verified op count overflows usize".to_string())?;
+        let cut = n_ops
+            .checked_sub(TAIL_OPS)
+            .ok_or_else(|| "verified op stream is shorter than nonce tail".to_string())?;
+
+        let mut sponge = Sponge::new();
+        sponge.absorb(b"quantum_ecc-fiat-shamir-v2");
+        sponge.absorb(&meta.n_ops.to_le_bytes());
+        const BATCH: usize = 4096;
+        let mut batch = vec![0u8; BATCH * ABSORB_BYTES_PER_OP];
+        let mut batch_len = 0usize;
+        let mut disk_record = [0u8; 56];
+        let mut canonical = [0u8; ABSORB_BYTES_PER_OP];
+        let mut tail_template = [[0u8; ABSORB_BYTES_PER_OP]; TAIL_OPS];
+        for index in 0..n_ops {
+            reader
+                .read_exact(&mut disk_record)
+                .map_err(|error| format!("truncated decompressed op record {index}: {error}"))?;
+            if disk_record[4..8] != [0u8; 4] {
+                return Err(format!("noncanonical nonzero op padding at record {index}"));
+            }
+            let kind = u32::from_le_bytes(disk_record[..4].try_into().unwrap());
+            canonical[0] = u8::try_from(kind)
+                .map_err(|_| format!("op kind {kind} does not fit u8 at record {index}"))?;
+            canonical[1..9].copy_from_slice(&disk_record[8..16]);
+            canonical[9..17].copy_from_slice(&disk_record[16..24]);
+            canonical[17..25].copy_from_slice(&disk_record[24..32]);
+            canonical[25..33].copy_from_slice(&disk_record[32..40]);
+            canonical[33..41].copy_from_slice(&disk_record[40..48]);
+            canonical[41..49].copy_from_slice(&disk_record[48..56]);
+            if index < cut {
+                let start = batch_len * ABSORB_BYTES_PER_OP;
+                batch[start..start + ABSORB_BYTES_PER_OP].copy_from_slice(&canonical);
+                batch_len += 1;
+                if batch_len == BATCH {
+                    sponge.absorb(&batch);
+                    batch_len = 0;
+                }
+            } else {
+                if kind != quantum_ecc::circuit::OperationType::X as u32 {
+                    return Err(format!(
+                        "artifact tail op {} is not an X",
+                        index - cut
+                    ));
+                }
+                tail_template[index - cut] = canonical;
+            }
+        }
+        if batch_len != 0 {
+            sponge.absorb(&batch[..batch_len * ABSORB_BYTES_PER_OP]);
+        }
+        let mut extra = [0u8; 1];
+        if reader
+            .read(&mut extra)
+            .map_err(|error| format!("failed after final decompressed op: {error}"))?
+            != 0
+        {
+            return Err("decompressed ops artifact has trailing record bytes".to_string());
+        }
+        if sponge.len != 83 {
+            return Err(format!(
+                "unexpected exact prefix residual length {}, expected 83",
+                sponge.len
+            ));
+        }
+        sponge.buf[sponge.len..].fill(0);
+        Ok(Self { meta, sponge, tail_template })
+    }
+
+    fn build(ops: &[Op], meta: CheckpointMeta) -> Result<Self, String> {
+        if ops.len() < TAIL_OPS {
+            return Err(format!("circuit has only {} ops, shorter than nonce tail", ops.len()));
+        }
+        if ops.len() as u64 != meta.n_ops {
+            return Err(format!(
+                "built circuit count {} does not match verified ops artifact count {}",
+                ops.len(),
+                meta.n_ops
+            ));
+        }
         let mut sp = Sponge::new();
         sp.absorb(b"quantum_ecc-fiat-shamir-v2");
         sp.absorb(&(ops.len() as u64).to_le_bytes());
@@ -1527,12 +2065,23 @@ impl Checkpoint {
         let mut tail_template = [[0u8; ABSORB_BYTES_PER_OP]; TAIL_OPS];
         for k in 0..TAIL_OPS {
             op_bytes(&ops[cut + k], &mut tail_template[k]);
-            assert!(
-                ops[cut + k].kind == quantum_ecc::circuit::OperationType::X,
-                "tail op {k} is not an X -- the nonce tail is not where it is expected"
-            );
+            if ops[cut + k].kind != quantum_ecc::circuit::OperationType::X {
+                return Err(format!(
+                    "tail op {k} is not an X -- the nonce tail is not where it is expected"
+                ));
+            }
         }
-        Checkpoint { sponge: sp, tail_template, n_ops: ops.len() }
+        // `permute_block` intentionally leaves old bytes beyond `len`. They are
+        // semantically dead, but a portable checkpoint has one canonical byte
+        // representation, so zero the dead suffix before serialization/use.
+        if sp.len != 83 {
+            return Err(format!(
+                "unexpected exact prefix residual length {}, expected 83",
+                sp.len
+            ));
+        }
+        sp.buf[sp.len..].fill(0);
+        Ok(Checkpoint { meta, sponge: sp, tail_template })
     }
 
     /// Squeeze the first `out.len()` XOF bytes for `nonce`.
@@ -1746,10 +2295,84 @@ fn print_binding_info() {
     println!("chunk_compare={}", bound::CHUNK_COMPARE);
 }
 
+fn print_checkpoint_info(checkpoint: &Checkpoint) {
+    println!("checkpoint=ok");
+    println!("payload_bytes={CHECKPOINT_PAYLOAD_BYTES}");
+    println!("n_ops={}", checkpoint.meta.n_ops);
+    println!("residual_len={}", checkpoint.sponge.len);
+    println!(
+        "source_commit={}",
+        std::str::from_utf8(&checkpoint.meta.source_commit).unwrap()
+    );
+    println!(
+        "source_tree={}",
+        std::str::from_utf8(&checkpoint.meta.source_tree).unwrap()
+    );
+    println!("binding_sha256={}", hex_32(&checkpoint.meta.binding_sha256));
+    println!("ops_bin_sha256={}", hex_32(&checkpoint.meta.ops_sha256));
+    println!(
+        "rounds={}/{}",
+        checkpoint.meta.rounds_div, checkpoint.meta.rounds_mul
+    );
+    println!(
+        "folds={}/{}",
+        checkpoint.meta.fold_div, checkpoint.meta.fold_mul
+    );
+    println!(
+        "domains={}/{}/{}/{}",
+        checkpoint.meta.endpoint_div_m,
+        checkpoint.meta.endpoint_mul_m,
+        checkpoint.meta.round1_m,
+        checkpoint.meta.seed_m
+    );
+    println!("flag_chunk={}/{}", checkpoint.meta.flag_w, checkpoint.meta.chunk_w);
+    println!(
+        "width_lengths={}/{}",
+        checkpoint.meta.wid_div.len(),
+        checkpoint.meta.wid_mul.len()
+    );
+}
+
+fn fail(message: impl std::fmt::Display) -> ! {
+    eprintln!("pingpong_filter: {message}");
+    std::process::exit(2);
+}
+
+fn reject_artifact_output_alias(
+    ops_path: &std::path::Path,
+    checkpoint_path: &std::path::Path,
+) -> Result<(), String> {
+    let ops = std::fs::canonicalize(ops_path)
+        .map_err(|error| format!("failed to canonicalize --ops-bin: {error}"))?;
+    if checkpoint_path.exists() {
+        let checkpoint = std::fs::canonicalize(checkpoint_path)
+            .map_err(|error| format!("failed to canonicalize checkpoint output: {error}"))?;
+        if checkpoint == ops {
+            return Err("checkpoint output aliases --ops-bin".to_string());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let ops_meta = std::fs::metadata(&ops)
+                .map_err(|error| format!("failed to stat --ops-bin: {error}"))?;
+            let checkpoint_meta = std::fs::metadata(&checkpoint)
+                .map_err(|error| format!("failed to stat checkpoint output: {error}"))?;
+            if ops_meta.dev() == checkpoint_meta.dev()
+                && ops_meta.ino() == checkpoint_meta.ino()
+            {
+                return Err("checkpoint output aliases --ops-bin".to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn usage() -> ! {
     eprintln!("usage: pingpong_filter --from <nonce> --to <nonce> [--jobs N] [--verbose]");
+    eprintln!("       --ops-bin <path>             exact compressed QECCOPSZ artifact (required for circuit modes)");
     eprintln!("       [--selftest]                 run the built-in Fiat-Shamir + model KATs and exit");
-    eprintln!("       [--dump-checkpoint <path>]   write the nonce-independent SHAKE256 prefix state");
+    eprintln!("       [--dump-checkpoint <path>]   atomically write a sealed PPFSCKP2 checkpoint");
+    eprintln!("       [--inspect-checkpoint <path>] validate a PPFSCKP2 against the artifact and rebuilt circuit");
     eprintln!("       [--print-binding]            print the exact generated source/model binding");
     eprintln!("       [--check-runtime-binding]    validate the runtime environment and exit");
     std::process::exit(2);
@@ -1761,105 +2384,215 @@ fn main() {
     let mut from: Option<u64> = None;
     let mut to: Option<u64> = None;
     let mut jobs: usize = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4);
+    let mut jobs_set = false;
     let mut verbose = false;
     let mut selftest = false;
     let mut nonce_file: Option<String> = None;
     let mut dump: Option<String> = None;
+    let mut inspect: Option<String> = None;
+    let mut ops_bin: Option<String> = None;
     let mut print_binding = false;
     let mut check_runtime_binding = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--from" => {
+                if from.is_some() {
+                    usage();
+                }
                 i += 1;
-                from = args.get(i).and_then(|v| v.parse().ok());
+                let raw = args.get(i).unwrap_or_else(|| usage());
+                from = Some(raw.parse().unwrap_or_else(|_| usage()));
             }
             "--to" => {
+                if to.is_some() {
+                    usage();
+                }
                 i += 1;
-                to = args.get(i).and_then(|v| v.parse().ok());
+                let raw = args.get(i).unwrap_or_else(|| usage());
+                to = Some(raw.parse().unwrap_or_else(|_| usage()));
             }
             "--jobs" => {
+                if jobs_set {
+                    usage();
+                }
                 i += 1;
-                jobs = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(jobs);
+                let raw = args.get(i).unwrap_or_else(|| usage());
+                jobs = raw.parse().unwrap_or_else(|_| usage());
+                if jobs == 0 {
+                    usage();
+                }
+                jobs_set = true;
             }
-            "--verbose" | "-v" => verbose = true,
-            "--selftest" => selftest = true,
+            "--verbose" | "-v" => {
+                if verbose {
+                    usage();
+                }
+                verbose = true;
+            }
+            "--selftest" => {
+                if selftest {
+                    usage();
+                }
+                selftest = true;
+            }
             "--nonces" => {
+                if nonce_file.is_some() {
+                    usage();
+                }
                 i += 1;
-                nonce_file = args.get(i).cloned();
+                nonce_file = Some(args.get(i).unwrap_or_else(|| usage()).clone());
             }
             "--dump-checkpoint" => {
+                if dump.is_some() {
+                    usage();
+                }
                 i += 1;
-                dump = args.get(i).cloned();
+                dump = Some(args.get(i).unwrap_or_else(|| usage()).clone());
             }
-            "--print-binding" => print_binding = true,
-            "--check-runtime-binding" => check_runtime_binding = true,
+            "--inspect-checkpoint" => {
+                if inspect.is_some() {
+                    usage();
+                }
+                i += 1;
+                inspect = Some(args.get(i).unwrap_or_else(|| usage()).clone());
+            }
+            "--ops-bin" => {
+                if ops_bin.is_some() {
+                    usage();
+                }
+                i += 1;
+                ops_bin = Some(args.get(i).unwrap_or_else(|| usage()).clone());
+            }
+            "--print-binding" => {
+                if print_binding {
+                    usage();
+                }
+                print_binding = true;
+            }
+            "--check-runtime-binding" => {
+                if check_runtime_binding {
+                    usage();
+                }
+                check_runtime_binding = true;
+            }
             _ => usage(),
         }
         i += 1;
     }
-    let have_range = from.is_some() && to.is_some();
-    if !selftest
-        && dump.is_none()
-        && nonce_file.is_none()
-        && !have_range
-        && !print_binding
-        && !check_runtime_binding
-    {
+    let have_range = match (from, to) {
+        (Some(_), Some(_)) => true,
+        (None, None) => false,
+        _ => usage(),
+    };
+    let circuit_modes = usize::from(selftest)
+        + usize::from(dump.is_some())
+        + usize::from(nonce_file.is_some())
+        + usize::from(have_range)
+        + usize::from(inspect.is_some());
+    if circuit_modes == 0 && !print_binding && !check_runtime_binding {
         usage();
     }
     let from = from.unwrap_or(0);
     let to = to.unwrap_or(0);
-    if to < from {
+    if have_range && (to < from || to == u64::MAX) {
         usage();
     }
-    let jobs = jobs.max(1);
 
     if print_binding {
-        if selftest || dump.is_some() || nonce_file.is_some() || have_range || check_runtime_binding {
+        if circuit_modes != 0
+            || check_runtime_binding
+            || ops_bin.is_some()
+            || jobs_set
+            || verbose
+        {
             usage();
         }
         print_binding_info();
         return;
     }
     if check_runtime_binding {
-        if selftest || dump.is_some() || nonce_file.is_some() || have_range {
+        if circuit_modes != 0 || ops_bin.is_some() || jobs_set || verbose {
             usage();
         }
         let _ = Model::from_binding();
         println!("runtime_binding=ok");
         return;
     }
+    if circuit_modes != 1 {
+        usage();
+    }
+    if jobs_set && nonce_file.is_none() && !have_range {
+        usage();
+    }
+    let ops_path = std::path::PathBuf::from(
+        ops_bin.unwrap_or_else(|| fail("--ops-bin is required for every circuit-building mode")),
+    );
     let m = Model::from_binding();
+    let artifact = verify_ops_artifact(&ops_path).unwrap_or_else(|error| fail(error));
+    let expected_meta =
+        CheckpointMeta::exact(&m, &artifact.identity).unwrap_or_else(|error| fail(error));
 
+    if let Some(path) = inspect.as_ref() {
+        let supplied = Checkpoint::read_v2(std::path::Path::new(path), &expected_meta)
+            .unwrap_or_else(|error| fail(format!("checkpoint rejected: {error}")));
+        let from_artifact =
+            Checkpoint::build_from_verified_artifact(artifact, expected_meta.clone())
+                .unwrap_or_else(|error| fail(format!("artifact checkpoint failed: {error}")));
+        let t_build = std::time::Instant::now();
+        let ops = point_add::build();
+        let expected = Checkpoint::build(&ops, expected_meta)
+            .unwrap_or_else(|error| fail(format!("rebuilt checkpoint failed: {error}")));
+        drop(ops);
+        if from_artifact != expected {
+            fail("rebuilt circuit op stream does not match the exact verified ops artifact");
+        }
+        if supplied != from_artifact {
+            fail("checkpoint content does not match the exact rebuilt circuit prefix/tail");
+        }
+        from_artifact
+            .to_v2_bytes()
+            .unwrap_or_else(|error| fail(format!("exact checkpoint digest failed: {error}")));
+        if verbose {
+            eprintln!(
+                "rebuilt and authenticated checkpoint in {:.2}s",
+                t_build.elapsed().as_secs_f64()
+            );
+        }
+        print_checkpoint_info(&supplied);
+        return;
+    }
+
+    if let Some(path) = dump.as_ref() {
+        reject_artifact_output_alias(&ops_path, std::path::Path::new(path))
+            .unwrap_or_else(|error| fail(error));
+    }
+
+    let cp = Checkpoint::build_from_verified_artifact(artifact, expected_meta.clone())
+        .unwrap_or_else(|error| fail(format!("artifact checkpoint failed: {error}")));
     let t_build = std::time::Instant::now();
     let ops = point_add::build();
     let n_ops = ops.len();
-    let cp = Checkpoint::build(&ops);
+    let rebuilt = Checkpoint::build(&ops, expected_meta)
+        .unwrap_or_else(|error| fail(format!("checkpoint build failed: {error}")));
     drop(ops);
+    if rebuilt != cp {
+        fail("rebuilt circuit op stream does not match the exact verified ops artifact");
+    }
+    cp.to_v2_bytes()
+        .unwrap_or_else(|error| fail(format!("exact checkpoint digest failed: {error}")));
     let build_secs = t_build.elapsed().as_secs_f64();
     if verbose {
         eprintln!("checkpoint: {n_ops} ops, prefix absorbed in {build_secs:.2}s");
     }
 
     if let Some(path) = dump.as_ref() {
-        if let Err(e) = cp.dump(path) {
-            eprintln!("pingpong_filter: failed to write {path}: {e}");
-            std::process::exit(2);
-        }
-        eprintln!("wrote Fiat-Shamir checkpoint for {n_ops} ops to {path}");
+        cp.dump_v2(std::path::Path::new(path))
+            .unwrap_or_else(|error| fail(format!("failed to write {path}: {error}")));
+        eprintln!("wrote sealed PPFSCKP2 checkpoint for {n_ops} ops to {path}");
         if !have_range && !selftest && nonce_file.is_none() {
             return;
         }
-    }
-
-    if n_ops != VALIDATED_OPS {
-        eprintln!(
-            "pingpong_filter: WARNING -- this circuit emits {n_ops} ops, but the classical model \
-             was validated against {VALIDATED_OPS}.  The generated source binding fixes the \
-             model geometry; a different op stream can report FALSE NEGATIVES \
-             (islands silently discarded).  Re-validate against eval_circuit before trusting it."
-        );
     }
 
     if verbose {
@@ -1889,11 +2622,19 @@ fn main() {
     // nonce-independent, so scoring N scattered nonces this way costs one setup, not N.
     if let Some(path) = nonce_file.as_ref() {
         let show_phase = std::env::var_os("PF_PHASE").is_some();
-        let txt = std::fs::read_to_string(path).expect("nonce list");
+        let txt = std::fs::read_to_string(path)
+            .unwrap_or_else(|error| fail(format!("failed to read nonce list {path}: {error}")));
         let list: Vec<u64> = txt
             .split_whitespace()
-            .filter_map(|t| t.parse::<u64>().ok())
+            .map(|token| {
+                token.parse::<u64>().unwrap_or_else(|_| {
+                    fail(format!("invalid nonce token {token:?} in {path}"))
+                })
+            })
             .collect();
+        if list.is_empty() {
+            fail(format!("nonce list {path} is empty"));
+        }
         let idx = AtomicU64::new(0);
         let out: Mutex<Vec<(u64, usize, usize)>> = Mutex::new(Vec::with_capacity(list.len()));
         std::thread::scope(|sc| {
@@ -1934,10 +2675,14 @@ fn main() {
             sc.spawn(|| {
                 let mut s = NonceScratch::new(m.rounds_div.max(m.rounds_mul));
                 loop {
-                    let nonce = next.fetch_add(1, Ordering::Relaxed);
-                    if nonce > to {
-                        break;
-                    }
+                    let nonce = match next.fetch_update(
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                        |current| (current <= to).then(|| current + 1),
+                    ) {
+                        Ok(current) => current,
+                        Err(_) => break,
+                    };
                     let k = screen_nonce(nonce, &cp, &comb, &m, &mut s, verbose);
                     let mut g = results.lock().unwrap();
                     g.0.insert(nonce, k);
@@ -1996,9 +2741,12 @@ fn run_selftest(cp: &Checkpoint, comb: &CombTable, m: &Model) {
     sp.finalize_into(&mut out);
     let hex: String = out.iter().map(|b| format!("{b:02x}")).collect();
     let want = "46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762f";
-    eprintln!("SHAKE256(\"\")[0..32] = {hex}  {}", if hex == want { "OK" } else { "MISMATCH" });
+    if hex != want {
+        fail(format!("selftest SHAKE256 KAT mismatch: got {hex}, expected {want}"));
+    }
+    eprintln!("SHAKE256(\"\")[0..32] = {hex}  OK");
 
-    eprintln!("n_ops = {}", cp.n_ops);
+    eprintln!("n_ops = {}", cp.meta.n_ops);
     eprintln!(
         "prefix residual len = {}  residual[0..16] = {}",
         cp.sponge.len,
@@ -2030,8 +2778,17 @@ fn run_selftest(cp: &Checkpoint, comb: &CombTable, m: &Model) {
     let mut sc = Scratch { tape: vec![0u8; m.rounds_div.max(m.rounds_mul) + 8], rec: None };
     let mut nph_st = 0u64;
     let (gx, gy) = point_add_classical(&a[0].0, &a[0].1, &a[1].0, &a[1].1, m, &mut sc, &mut nph_st);
-    eprintln!("gx = {}  {}", hexbe(&gx), if gx == ex { "OK" } else { "MISMATCH" });
-    eprintln!("gy = {}  {}", hexbe(&gy), if gy == ey { "OK" } else { "MISMATCH" });
+    if gx != ex || gy != ey {
+        fail(format!(
+            "selftest classical model mismatch: gx={} ex={} gy={} ey={}",
+            hexbe(&gx),
+            hexbe(&ex),
+            hexbe(&gy),
+            hexbe(&ey)
+        ));
+    }
+    eprintln!("gx = {}  OK", hexbe(&gx));
+    eprintln!("gy = {}  OK", hexbe(&gy));
 }
 
 #[cfg(test)]
