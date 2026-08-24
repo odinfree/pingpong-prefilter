@@ -96,9 +96,10 @@ current upstream remains bound to `8d7051b` unless separately rebound, and the c
 drift warning above still applies.
 
 Historical commit `3be0bf0` qualified the corrected Rust source on 96 source-bound
-fixtures with 9,024 shots each. That receipt belongs to its historical b523/Q1276
-circuit; it does not establish compatibility with current J3 or this upstream/CUDA
-build. The standalone regression checks the Rust and CUDA arithmetic on deterministic
+fixtures with 9,024 shots each. That receipt was not rerun for this port. It belongs
+to its historical b523/Q1276 circuit; it does not establish compatibility with current
+J3 or this upstream/CUDA build. The standalone regression checks the Rust and CUDA
+arithmetic on deterministic
 boundary, carry, and complement cases, but fresh CPU/CUDA/evaluator parity is still
 required before screening. This remains a screen, not a validator; every survivor still
 needs `eval_circuit`.
