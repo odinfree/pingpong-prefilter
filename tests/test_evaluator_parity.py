@@ -3,9 +3,11 @@
 
 import hashlib
 import importlib.util
+import inspect
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import tempfile
 import textwrap
@@ -23,6 +25,13 @@ SOURCE_COMMIT = "522d00296ab014b0f4d128915b53851516f17f4d"
 SOURCE_TREE = "eab2326ce33549eceeb5c10aa64eae33f148b0ac"
 OPS_SHA256 = "a4995dc4be4b7b314853d379941141b3b5753110412c07e8a2bc5d097d218ed1"
 CHECKPOINT_SHA256 = "d8a7179adefae378ce27cfdd1355078378b5457e720c481764309934ac07d22e"
+PARITY_SHA256 = "30b28bccbb50a31f1e71e1db2b285d7659caa11d27ab16682bcb9ec36c516df4"
+MANIFEST_SHA256 = "4a23c7a5d63104e6ec68cc8fdef3bc56394e292ad6f019f454c371d162d15415"
+EXECUTABLE_SHA256 = {
+    "build_circuit": "12e639e2a333cbbb33e5797b69cbcc058776f95357074f4e9380c6e1b4727394",
+    "eval_circuit": "4983d6473fe230c4c2e2b14301bcba3c571c4122d27b360795356e043139d896",
+    "pingpong_filter": "4953cd738a1978014e282e195d84b106d86804c5022125cae47ddfc09cca94e1",
+}
 TSV_COLUMNS = (
     "set",
     "nonce",
@@ -66,6 +75,64 @@ class NoncePredeclarationTests(unittest.TestCase):
 
 
 class CollectorUnitTests(unittest.TestCase):
+    @staticmethod
+    def pair_manifest(tsv: bytes) -> bytes:
+        return (
+            json.dumps(
+                {
+                    "schema": "pingpong-parity-v1",
+                    "tsv_sha256": hashlib.sha256(tsv).hexdigest(),
+                },
+                sort_keys=True,
+                indent=2,
+            )
+            + "\n"
+        ).encode("ascii")
+
+    def test_named_population_boundaries_are_derived_from_predeclaration(self) -> None:
+        collector = load_collector(self)
+        for name in (
+            "DEVELOPMENT_COUNT",
+            "HELDOUT_COUNT",
+            "NEGATIVE_CONTROL_NONCE",
+            "NEGATIVE_CONTROL_INDEX",
+        ):
+            self.assertTrue(hasattr(collector, name), f"RED: missing named constant {name}")
+        self.assertEqual(collector.DEVELOPMENT_COUNT, 16)
+        self.assertEqual(collector.HELDOUT_COUNT, 16)
+        self.assertEqual(collector.NEGATIVE_CONTROL_NONCE, 82505456522172)
+        self.assertEqual(
+            collector.NEGATIVE_CONTROL_INDEX,
+            EXPECTED_NONCES.index(collector.NEGATIVE_CONTROL_NONCE),
+        )
+
+    def test_executable_hashes_are_pinned_and_mutations_fail(self) -> None:
+        collector = load_collector(self)
+        self.assertTrue(
+            hasattr(collector, "EXPECTED_EXECUTABLE_SHA256"),
+            "RED: executable hashes are not predeclared",
+        )
+        self.assertTrue(
+            hasattr(collector, "validate_executable"),
+            "RED: executable identities are not pin-validated",
+        )
+        self.assertEqual(collector.EXPECTED_EXECUTABLE_SHA256, EXECUTABLE_SHA256)
+        manifest = json.loads(MANIFEST.read_text("ascii"))
+        with tempfile.TemporaryDirectory(prefix="task5-executable-mutation-") as temporary:
+            directory = Path(temporary)
+            for role, expected_sha256 in EXECUTABLE_SHA256.items():
+                source = Path(manifest["executables"][role]["path"])
+                identity = collector.validate_executable(role, source)
+                self.assertEqual(identity["sha256"], expected_sha256)
+                mutant = directory / role
+                shutil.copy2(source, mutant)
+                data = bytearray(mutant.read_bytes())
+                data[-1] ^= 1
+                mutant.write_bytes(data)
+                mutant.chmod(source.stat().st_mode)
+                with self.assertRaisesRegex(RuntimeError, "bad SHA-256"):
+                    collector.validate_executable(role, mutant)
+
     def test_cpu_parser_requires_an_exact_unique_nonce_join(self) -> None:
         collector = load_collector(self)
         output = "\n".join(f"{nonce} {index}" for index, nonce in enumerate(EXPECTED_NONCES)) + "\n"
@@ -80,10 +147,15 @@ class CollectorUnitTests(unittest.TestCase):
 
     def test_dirty_evaluator_row_is_fixture_data(self) -> None:
         collector = load_collector(self)
+        self.assertIn(
+            "expected_nonce",
+            inspect.signature(collector.parse_evaluator_row).parameters,
+            "RED: appended ledger rows are not bound to the requested nonce",
+        )
         before = b"timestamp\tcommit\ttoffoli\tclifford\tqubits\tops\tcorrect\tnotes\n"
         appended = (
             b"1787609000\tnogit\t908692.614\t1.000\t1266\t12553305\tFAIL\t"
-            b"task5-parity-82505456522172\n"
+            b"task5-parity-82505456522172 | classical mismatch\n"
         )
         output = textwrap.dedent(
             """
@@ -93,7 +165,13 @@ class CollectorUnitTests(unittest.TestCase):
             !! correctness FAILED: classical mismatch
             """
         )
-        row = collector.parse_evaluator_row(output, before, before + appended, 1)
+        row = collector.parse_evaluator_row(
+            output,
+            before,
+            before + appended,
+            1,
+            expected_nonce=82505456522172,
+        )
         self.assertEqual(
             row,
             {
@@ -105,7 +183,22 @@ class CollectorUnitTests(unittest.TestCase):
             },
         )
         with self.assertRaisesRegex(RuntimeError, "exactly one classical"):
-            collector.parse_evaluator_row(output + output, before, before + appended, 1)
+            collector.parse_evaluator_row(
+                output + output,
+                before,
+                before + appended,
+                1,
+                expected_nonce=82505456522172,
+            )
+        wrong_nonce = appended.replace(b"82505456522172", b"82505456522173")
+        with self.assertRaisesRegex(RuntimeError, "requested nonce"):
+            collector.parse_evaluator_row(
+                output,
+                before,
+                before + wrong_nonce,
+                1,
+                expected_nonce=82505456522172,
+            )
 
     def test_ledger_is_restored_even_when_parser_fails(self) -> None:
         collector = load_collector(self)
@@ -123,7 +216,7 @@ class CollectorUnitTests(unittest.TestCase):
                 "from pathlib import Path\n"
                 f"ledger = Path({str(ledger)!r})\n"
                 "with ledger.open('ab') as output:\n"
-                "    output.write(b'1787609000\\tnogit\\t1.000\\t2.000\\t1266\\t12553305\\tFAIL\\tbad\\n')\n"
+                "    output.write(b'1787609000\\tnogit\\t1.000\\t2.000\\t1266\\t12553305\\tFAIL\\ttask5-parity-0 | bad\\n')\n"
                 "print('  classical mismatches    : 1')\n"
                 "print('  classical mismatches    : 1')\n"
                 "print('  phase-garbage batches   : 2')\n"
@@ -176,6 +269,137 @@ class CollectorUnitTests(unittest.TestCase):
             restored = collector.LedgerSnapshot.capture(ledger)
             self.assertEqual(snapshot.differences(restored), [])
 
+    def test_ledger_restore_repairs_unreadable_bytes_and_full_metadata(self) -> None:
+        collector = load_collector(self)
+        with tempfile.TemporaryDirectory(prefix="task5-ledger-unreadable-") as temporary:
+            ledger = Path(temporary) / "results.tsv"
+            ledger.write_bytes(b"sealed-ledger\n")
+            ledger.chmod(0o640)
+            fixed_ns = 1_700_000_000_123_456_789
+            os.utime(ledger, ns=(fixed_ns, fixed_ns))
+            snapshot = collector.LedgerSnapshot.capture(ledger)
+            ledger.write_bytes(b"mutated-ledger\n")
+            ledger.chmod(0)
+            os.utime(ledger, ns=(fixed_ns + 4_000_000, fixed_ns + 5_000_000))
+            try:
+                snapshot.restore()
+            except PermissionError as error:
+                self.fail(f"RED: unreadable ledger metadata was not repaired first: {error}")
+            restored = collector.LedgerSnapshot.capture(ledger)
+            self.assertEqual(snapshot.differences(restored), [])
+
+    def test_pair_publication_rolls_back_every_injected_failure(self) -> None:
+        collector = load_collector(self)
+        for name in (
+            "PUBLICATION_FAILURE_POINTS",
+            "PUBLICATION_INJECTION_ENV",
+            "publish_pair_transactionally",
+            "publication_marker",
+            "verify_published_pair",
+        ):
+            self.assertTrue(hasattr(collector, name), f"RED: missing pair API {name}")
+        expected_points = (
+            "after_marker",
+            "after_tsv_stage",
+            "after_manifest_stage",
+            "after_tsv_publish",
+            "after_manifest_publish",
+        )
+        self.assertEqual(collector.PUBLICATION_FAILURE_POINTS, expected_points)
+        with tempfile.TemporaryDirectory(prefix="task5-pair-publish-") as temporary:
+            directory = Path(temporary)
+            tsv_path = directory / "parity.tsv"
+            manifest_path = directory / "parity.manifest.json"
+            old_tsv = b"old\n"
+            old_manifest = self.pair_manifest(old_tsv)
+            new_tsv = b"new\n"
+            new_manifest = self.pair_manifest(new_tsv)
+            collector.publish_pair_transactionally(
+                tsv_path,
+                old_tsv,
+                manifest_path,
+                old_manifest,
+            )
+            for failure_point in expected_points:
+                with self.subTest(failure_point=failure_point):
+                    os.environ[collector.PUBLICATION_INJECTION_ENV] = failure_point
+                    try:
+                        with self.assertRaisesRegex(RuntimeError, "injected publication failure"):
+                            collector.publish_pair_transactionally(
+                                tsv_path,
+                                new_tsv,
+                                manifest_path,
+                                new_manifest,
+                            )
+                    finally:
+                        os.environ.pop(collector.PUBLICATION_INJECTION_ENV, None)
+                    self.assertEqual(tsv_path.read_bytes(), old_tsv)
+                    self.assertEqual(manifest_path.read_bytes(), old_manifest)
+                    self.assertFalse(collector.publication_marker(tsv_path).exists())
+                    collector.verify_published_pair(tsv_path, manifest_path)
+
+            for failure_point in expected_points:
+                with self.subTest(failure_point=failure_point, prior_pair="absent"):
+                    absent = directory / failure_point
+                    absent.mkdir()
+                    absent_tsv = absent / "parity.tsv"
+                    absent_manifest = absent / "parity.manifest.json"
+                    os.environ[collector.PUBLICATION_INJECTION_ENV] = failure_point
+                    try:
+                        with self.assertRaisesRegex(RuntimeError, "injected publication failure"):
+                            collector.publish_pair_transactionally(
+                                absent_tsv,
+                                new_tsv,
+                                absent_manifest,
+                                new_manifest,
+                            )
+                    finally:
+                        os.environ.pop(collector.PUBLICATION_INJECTION_ENV, None)
+                    self.assertFalse(collector.path_entry_exists(absent_tsv))
+                    self.assertFalse(collector.path_entry_exists(absent_manifest))
+                    self.assertFalse(
+                        collector.path_entry_exists(collector.publication_marker(absent_tsv))
+                    )
+
+    def test_pair_verifier_rejects_marker_missing_half_and_hash_mismatch(self) -> None:
+        collector = load_collector(self)
+        self.assertTrue(
+            hasattr(collector, "publish_pair_transactionally"),
+            "RED: pair publication is not transactional",
+        )
+        self.assertTrue(
+            hasattr(collector, "verify_published_pair"),
+            "RED: pair verifier is absent",
+        )
+        with tempfile.TemporaryDirectory(prefix="task5-pair-verify-") as temporary:
+            directory = Path(temporary)
+            tsv_path = directory / "parity.tsv"
+            manifest_path = directory / "parity.manifest.json"
+            tsv = b"sealed\n"
+            manifest = self.pair_manifest(tsv)
+            collector.publish_pair_transactionally(tsv_path, tsv, manifest_path, manifest)
+            collector.verify_published_pair(tsv_path, manifest_path)
+
+            marker = collector.publication_marker(tsv_path)
+            marker.write_text("incomplete\n")
+            with self.assertRaisesRegex(RuntimeError, "publication marker"):
+                collector.verify_published_pair(tsv_path, manifest_path)
+            marker.unlink()
+
+            marker.symlink_to(directory / "missing-marker-target")
+            self.assertFalse(marker.exists(), "test requires a broken marker symlink")
+            with self.assertRaisesRegex(RuntimeError, "publication marker"):
+                collector.verify_published_pair(tsv_path, manifest_path)
+            marker.unlink()
+
+            manifest_path.unlink()
+            with self.assertRaisesRegex(RuntimeError, "incomplete parity pair"):
+                collector.verify_published_pair(tsv_path, manifest_path)
+            manifest_path.write_bytes(manifest)
+            tsv_path.write_bytes(b"mutated\n")
+            with self.assertRaisesRegex(RuntimeError, "TSV SHA-256"):
+                collector.verify_published_pair(tsv_path, manifest_path)
+
 
 class ParityFixtureContractTests(unittest.TestCase):
     def test_collected_fixture_exists(self) -> None:
@@ -225,7 +449,17 @@ class ParityFixtureContractTests(unittest.TestCase):
         for name in ("build_circuit", "eval_circuit", "pingpong_filter"):
             executable = manifest["executables"][name]
             self.assertTrue(Path(executable["path"]).is_absolute())
-            self.assertRegex(executable["sha256"], r"^[0-9a-f]{64}$")
+            self.assertEqual(executable["sha256"], EXECUTABLE_SHA256[name])
+
+    def test_sealed_fixture_hashes_and_pair_coherence_are_unchanged(self) -> None:
+        collector = load_collector(self)
+        self.assertEqual(hashlib.sha256(PARITY.read_bytes()).hexdigest(), PARITY_SHA256)
+        self.assertEqual(hashlib.sha256(MANIFEST.read_bytes()).hexdigest(), MANIFEST_SHA256)
+        self.assertTrue(
+            hasattr(collector, "verify_published_pair"),
+            "RED: sealed pair has no coherence verifier",
+        )
+        collector.verify_published_pair(PARITY, MANIFEST)
 
 
 if __name__ == "__main__":

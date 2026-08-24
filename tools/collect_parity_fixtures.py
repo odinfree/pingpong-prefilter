@@ -16,6 +16,10 @@ from pathlib import Path
 from typing import Iterable
 
 
+# ---------------------------------------------------------------------------
+# Exact campaign contract
+# ---------------------------------------------------------------------------
+
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_COMMIT = "522d00296ab014b0f4d128915b53851516f17f4d"
 SOURCE_TREE = "eab2326ce33549eceeb5c10aa64eae33f148b0ac"
@@ -29,6 +33,19 @@ CHECKPOINT_SIZE = 8_086
 CHECKPOINT_SHA256 = "d8a7179adefae378ce27cfdd1355078378b5457e720c481764309934ac07d22e"
 BINDING_SHA256 = "82c6e68ef58a3420cda948da9c4125bfb2fadd757221d4d4299ad087cc2e3c12"
 NONCE_SHA256 = "cbc0eaa39a4369482483d03b1bf1a8db0f2b6453aa2eeccc2c839ba428253eee"
+EXPECTED_EXECUTABLE_SHA256 = {
+    "build_circuit": "12e639e2a333cbbb33e5797b69cbcc058776f95357074f4e9380c6e1b4727394",
+    "eval_circuit": "4983d6473fe230c4c2e2b14301bcba3c571c4122d27b360795356e043139d896",
+    "pingpong_filter": "4953cd738a1978014e282e195d84b106d86804c5022125cae47ddfc09cca94e1",
+}
+PUBLICATION_INJECTION_ENV = "PINGPONG_PARITY_INJECT_PUBLICATION_FAILURE"
+PUBLICATION_FAILURE_POINTS = (
+    "after_marker",
+    "after_tsv_stage",
+    "after_manifest_stage",
+    "after_tsv_publish",
+    "after_manifest_publish",
+)
 
 EXACT_CHALLENGE = Path(
     "/Users/odin/Documents/coding with codin/ecdsafail-522-profile-codex"
@@ -38,11 +55,15 @@ EXACT_OUTPUT = ROOT / "tests/fixtures/522d002-694-693-parity.tsv"
 EXACT_OPS = Path("/tmp/pingpong-task3-ops.qofsxc/ops.bin")
 EXACT_CHECKPOINT = Path("/tmp/pingpong-task3-ops.qofsxc/exact-v2.ckp")
 
+NEGATIVE_CONTROL_NONCE = 82505456522172
 EXPECTED_NONCES = (
     *range(15),
-    82505456522172,
+    NEGATIVE_CONTROL_NONCE,
     *range(1_000_000_000, 1_000_000_016),
 )
+NEGATIVE_CONTROL_INDEX = EXPECTED_NONCES.index(NEGATIVE_CONTROL_NONCE)
+DEVELOPMENT_COUNT = NEGATIVE_CONTROL_INDEX + 1
+HELDOUT_COUNT = len(EXPECTED_NONCES) - DEVELOPMENT_COUNT
 EXPECTED_NONCE_BYTES = (
     "\n".join(str(nonce) for nonce in EXPECTED_NONCES) + "\n"
 ).encode("ascii")
@@ -63,6 +84,10 @@ OWNED_PATH_HASHES = {
     "src/bin/pingpong_binding.rs": BINDING_SHA256,
 }
 
+
+# ---------------------------------------------------------------------------
+# Hash, environment, and Git helpers
+# ---------------------------------------------------------------------------
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
@@ -114,6 +139,10 @@ def git_paths(repository: Path, *arguments: str) -> set[str]:
     }
 
 
+# ---------------------------------------------------------------------------
+# Predeclaration and ledger transaction
+# ---------------------------------------------------------------------------
+
 def load_nonce_population(nonce_file: Path) -> tuple[int, ...]:
     data = nonce_file.read_bytes()
     if data != EXPECTED_NONCE_BYTES:
@@ -121,7 +150,7 @@ def load_nonce_population(nonce_file: Path) -> tuple[int, ...]:
     if sha256_bytes(data) != NONCE_SHA256:
         raise RuntimeError("nonce fixture SHA-256 differs from the predeclaration")
     nonces = tuple(int(line) for line in data.decode("ascii").splitlines())
-    if nonces != EXPECTED_NONCES or len(set(nonces)) != 32:
+    if nonces != EXPECTED_NONCES or len(set(nonces)) != len(EXPECTED_NONCES):
         raise RuntimeError("nonce fixture population/split is noncanonical")
     return nonces
 
@@ -256,7 +285,27 @@ class LedgerSnapshot:
         current_data: bytes | None = None
         try:
             current = self.ledger.stat(follow_symlinks=False)
+            if not stat.S_ISREG(current.st_mode):
+                raise RuntimeError("results.tsv became a non-regular file")
             identity_drift = (current.st_dev, current.st_ino) != (self.device, self.inode)
+
+            # Repair metadata that can prevent opening the file before reading
+            # its potentially adverse bytes. Flags come first because append or
+            # immutable flags can also block chmod/chown.
+            current_flags = getattr(current, "st_flags", None)
+            if current_flags not in (None, 0):
+                if not hasattr(os, "chflags"):
+                    raise RuntimeError(
+                        "results.tsv has blocking flags and os.chflags is unavailable"
+                    )
+                os.chflags(self.ledger, 0, follow_symlinks=False)
+                current = self.ledger.stat(follow_symlinks=False)
+            if (current.st_uid, current.st_gid) != (self.uid, self.gid):
+                os.chown(self.ledger, self.uid, self.gid, follow_symlinks=False)
+                current = self.ledger.stat(follow_symlinks=False)
+            working_mode = self.mode | stat.S_IRUSR | stat.S_IWUSR
+            if stat.S_IMODE(current.st_mode) != working_mode:
+                os.chmod(self.ledger, working_mode, follow_symlinks=False)
             current_data = self.ledger.read_bytes()
         except FileNotFoundError:
             identity_drift = True
@@ -271,20 +320,26 @@ class LedgerSnapshot:
                 output.flush()
                 os.fsync(output.fileno())
         restored_stat = self.ledger.stat(follow_symlinks=False)
-        if stat.S_IMODE(restored_stat.st_mode) != self.mode:
-            os.chmod(self.ledger, self.mode, follow_symlinks=False)
-            restored_stat = self.ledger.stat(follow_symlinks=False)
         if (restored_stat.st_uid, restored_stat.st_gid) != (self.uid, self.gid):
             os.chown(self.ledger, self.uid, self.gid, follow_symlinks=False)
-        if self.flags is not None and getattr(restored_stat, "st_flags", None) != self.flags:
-            if not hasattr(os, "chflags"):
-                raise RuntimeError("results.tsv flags drifted and os.chflags is unavailable")
-            os.chflags(self.ledger, self.flags, follow_symlinks=False)
+            restored_stat = self.ledger.stat(follow_symlinks=False)
+        if stat.S_IMODE(restored_stat.st_mode) != self.mode:
+            os.chmod(self.ledger, self.mode, follow_symlinks=False)
         os.utime(
             self.ledger,
             ns=(self.atime_ns, self.mtime_ns),
             follow_symlinks=False,
         )
+        if self.flags is not None:
+            final_flags = getattr(
+                self.ledger.stat(follow_symlinks=False), "st_flags", None
+            )
+            if final_flags != self.flags:
+                if not hasattr(os, "chflags"):
+                    raise RuntimeError(
+                        "results.tsv flags drifted and os.chflags is unavailable"
+                    )
+                os.chflags(self.ledger, self.flags, follow_symlinks=False)
         if identity_drift:
             directory_descriptor = os.open(self.ledger.parent, os.O_RDONLY)
             try:
@@ -310,6 +365,10 @@ def with_restored_ledger(snapshot: LedgerSnapshot, action):
         snapshot.restore()
 
 
+# ---------------------------------------------------------------------------
+# Trusted evaluator output parsing
+# ---------------------------------------------------------------------------
+
 def one_metric(label: str, pattern: str, output: str) -> str:
     matches = re.findall(pattern, output)
     if len(matches) != 1:
@@ -322,6 +381,8 @@ def parse_evaluator_row(
     before: bytes,
     after: bytes,
     returncode: int,
+    *,
+    expected_nonce: int,
 ) -> dict[str, str]:
     if not after.startswith(before):
         raise RuntimeError("results.tsv changed outside a canonical append")
@@ -336,7 +397,7 @@ def parse_evaluator_row(
         raise RuntimeError("evaluator appended a non-ASCII results row") from error
     if len(fields) != 8:
         raise RuntimeError(f"evaluator results row has {len(fields)} fields, expected 8")
-    timestamp, commit, avg_t, avg_cliff, qubits, n_ops, correct, _note = fields
+    timestamp, commit, avg_t, avg_cliff, qubits, n_ops, correct, note = fields
     canonical_fields = {
         "timestamp": (timestamp, r"[0-9]{1,20}"),
         "commit": (commit, r"(?:[0-9a-f]{7,40}|nogit)"),
@@ -351,6 +412,17 @@ def parse_evaluator_row(
             raise RuntimeError(f"noncanonical evaluator {label} field: {value!r}")
     if int(n_ops) != N_OPS:
         raise RuntimeError(f"evaluator row operation count {n_ops} != {N_OPS}")
+    expected_note = f"task5-parity-{expected_nonce}"
+    note_prefix, separator, note_suffix = note.partition(" | ")
+    if note.count("task5-parity-") != 1 or note_prefix != expected_note:
+        raise RuntimeError(
+            f"evaluator results row is not bound to requested nonce {expected_nonce}"
+        )
+    if correct == "OK":
+        if separator or note_suffix:
+            raise RuntimeError("successful evaluator row has a noncanonical note suffix")
+    elif not separator or not note_suffix:
+        raise RuntimeError("dirty evaluator row is missing its canonical failure suffix")
 
     classical = one_metric(
         "classical", r"classical mismatches\s*:\s*([0-9]+)", output
@@ -436,7 +508,13 @@ def trusted_evaluator_row(
     if run is None or post_bytes is None:
         raise RuntimeError("trusted evaluator produced no inspectable result")
     combined = run.stdout + "\n" + run.stderr
-    return parse_evaluator_row(combined, expected_ledger.data, post_bytes, run.returncode)
+    return parse_evaluator_row(
+        combined,
+        expected_ledger.data,
+        post_bytes,
+        run.returncode,
+        expected_nonce=nonce,
+    )
 
 
 def parse_cpu_rows(output: str, expected_nonces: Iterable[int]) -> dict[int, int]:
@@ -454,6 +532,10 @@ def parse_cpu_rows(output: str, expected_nonces: Iterable[int]) -> dict[int, int
         raise RuntimeError("CPU nonce join does not exactly match the predeclaration")
     return rows
 
+
+# ---------------------------------------------------------------------------
+# Source, artifact, and executable authority
+# ---------------------------------------------------------------------------
 
 def validate_regular_file(
     file_path: Path,
@@ -474,6 +556,18 @@ def validate_regular_file(
     if expected_sha256 is not None and digest != expected_sha256:
         raise RuntimeError(f"bad SHA-256 for {resolved}: {digest} != {expected_sha256}")
     return {"path": str(resolved), "size": metadata.st_size, "sha256": digest}
+
+
+def validate_executable(role: str, executable: Path) -> dict[str, str | int]:
+    try:
+        expected_sha256 = EXPECTED_EXECUTABLE_SHA256[role]
+    except KeyError as error:
+        raise RuntimeError(f"unknown executable role: {role}") from error
+    return validate_regular_file(
+        executable,
+        expected_sha256=expected_sha256,
+        executable=True,
+    )
 
 
 def validate_challenge(challenge: Path) -> dict[str, str]:
@@ -563,9 +657,9 @@ def authority_snapshot(
     owned_paths = validate_challenge(challenge)
     load_nonce_population(nonce_file)
     executables = {
-        "build_circuit": validate_regular_file(builder, executable=True),
-        "eval_circuit": validate_regular_file(evaluator, executable=True),
-        "pingpong_filter": validate_regular_file(filter_binary, executable=True),
+        "build_circuit": validate_executable("build_circuit", builder),
+        "eval_circuit": validate_executable("eval_circuit", evaluator),
+        "pingpong_filter": validate_executable("pingpong_filter", filter_binary),
     }
     release_directories = {Path(item["path"]).parent for item in executables.values()}
     if len(release_directories) != 1:
@@ -593,6 +687,10 @@ def authority_snapshot(
         ),
     }
 
+
+# ---------------------------------------------------------------------------
+# CPU/trusted collection
+# ---------------------------------------------------------------------------
 
 def run_cpu_filter(
     filter_binary: Path,
@@ -656,7 +754,7 @@ def run_builder(builder: Path, nonce: int, working_directory: Path) -> Path:
     count = int.from_bytes(header[8:], "little")
     if count != N_OPS:
         raise RuntimeError(f"builder emitted {count} ops for nonce {nonce}, expected {N_OPS}")
-    if nonce == 82505456522172:
+    if nonce == NEGATIVE_CONTROL_NONCE:
         validate_regular_file(
             built_ops,
             expected_size=OPS_SIZE,
@@ -701,7 +799,7 @@ def collect_pass(
                 f"{cpu_classical} != {trusted['eval_classical']}"
             )
         row = {
-            "set": "development" if index < 16 else "heldout",
+            "set": "development" if index < DEVELOPMENT_COUNT else "heldout",
             "nonce": str(nonce),
             "cpu_classical": str(cpu_classical),
             **trusted,
@@ -715,7 +813,7 @@ def collect_pass(
                 flush=True,
             )
     ledger_snapshot.assert_matches()
-    inherited = rows[15]
+    inherited = rows[NEGATIVE_CONTROL_INDEX]
     inherited_evidence = (
         inherited["eval_classical"],
         inherited["eval_phase"],
@@ -726,6 +824,10 @@ def collect_pass(
         raise RuntimeError(f"inherited negative control drifted: {inherited_evidence}")
     return rows
 
+
+# ---------------------------------------------------------------------------
+# Canonical evidence and pair-transactional publication
+# ---------------------------------------------------------------------------
 
 def canonical_tsv(rows: list[dict[str, str]]) -> bytes:
     lines = ["\t".join(TSV_COLUMNS)]
@@ -750,7 +852,7 @@ def canonical_manifest(
         for row in rows
     )
     statuses = Counter(row["status"] for row in rows)
-    inherited = rows[15]
+    inherited = rows[NEGATIVE_CONTROL_INDEX]
     manifest = {
         "schema": "pingpong-parity-v1",
         "predeclaration_commit": PREDECLARATION_COMMIT,
@@ -759,8 +861,8 @@ def canonical_manifest(
         "geometry": {"rounds_div": ROUNDS_DIV, "rounds_mul": ROUNDS_MUL},
         "collections": 2,
         "row_count": len(rows),
-        "development_rows": 16,
-        "heldout_rows": 16,
+        "development_rows": DEVELOPMENT_COUNT,
+        "heldout_rows": HELDOUT_COUNT,
         "cpu_evaluator_equalities": sum(
             row["cpu_classical"] == row["eval_classical"] for row in rows
         ),
@@ -787,7 +889,37 @@ def canonical_manifest(
     return (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode("ascii")
 
 
-def atomic_write(destination: Path, data: bytes) -> None:
+def publication_marker(tsv_path: Path) -> Path:
+    return tsv_path.with_name(f".{tsv_path.name}.task5-publishing")
+
+
+def path_entry_exists(path: Path) -> bool:
+    try:
+        path.stat(follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def regular_publication_target_exists(path: Path) -> bool:
+    try:
+        metadata = path.stat(follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(metadata.st_mode):
+        raise RuntimeError(f"publication target is not a regular file: {path}")
+    return True
+
+
+def fsync_directory(directory: Path) -> None:
+    descriptor = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def stage_bytes(destination: Path, data: bytes, mode: int) -> Path:
     destination.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{destination.name}.task5-",
@@ -796,18 +928,261 @@ def atomic_write(destination: Path, data: bytes) -> None:
     temporary = Path(temporary_name)
     try:
         with os.fdopen(descriptor, "wb") as output:
+            os.fchmod(output.fileno(), mode)
             output.write(data)
             output.flush()
             os.fsync(output.fileno())
-        os.replace(temporary, destination)
-        directory_descriptor = os.open(destination.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory_descriptor)
-        finally:
-            os.close(directory_descriptor)
-    finally:
+        return temporary
+    except BaseException:
         temporary.unlink(missing_ok=True)
+        raise
 
+
+class PublicationFileSnapshot:
+    def __init__(
+        self,
+        destination: Path,
+        data: bytes,
+        *,
+        mode: int,
+        uid: int,
+        gid: int,
+        atime_ns: int,
+        mtime_ns: int,
+        flags: int | None,
+    ) -> None:
+        self.destination = destination
+        self.data = data
+        self.mode = mode
+        self.uid = uid
+        self.gid = gid
+        self.atime_ns = atime_ns
+        self.mtime_ns = mtime_ns
+        self.flags = flags
+
+    @classmethod
+    def capture(cls, destination: Path) -> "PublicationFileSnapshot | None":
+        if not path_entry_exists(destination):
+            return None
+        metadata = destination.stat(follow_symlinks=False)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise RuntimeError(f"publication target is not a regular file: {destination}")
+        data = destination.read_bytes()
+        os.utime(
+            destination,
+            ns=(metadata.st_atime_ns, metadata.st_mtime_ns),
+            follow_symlinks=False,
+        )
+        return cls(
+            destination,
+            data,
+            mode=stat.S_IMODE(metadata.st_mode),
+            uid=metadata.st_uid,
+            gid=metadata.st_gid,
+            atime_ns=metadata.st_atime_ns,
+            mtime_ns=metadata.st_mtime_ns,
+            flags=getattr(metadata, "st_flags", None),
+        )
+
+    def restore(self) -> None:
+        temporary = stage_bytes(self.destination, self.data, self.mode)
+        try:
+            os.replace(temporary, self.destination)
+        finally:
+            temporary.unlink(missing_ok=True)
+        metadata = self.destination.stat(follow_symlinks=False)
+        if (metadata.st_uid, metadata.st_gid) != (self.uid, self.gid):
+            os.chown(
+                self.destination,
+                self.uid,
+                self.gid,
+                follow_symlinks=False,
+            )
+        os.chmod(self.destination, self.mode, follow_symlinks=False)
+        os.utime(
+            self.destination,
+            ns=(self.atime_ns, self.mtime_ns),
+            follow_symlinks=False,
+        )
+        if self.flags is not None:
+            current_flags = getattr(
+                self.destination.stat(follow_symlinks=False), "st_flags", None
+            )
+            if current_flags != self.flags:
+                if not hasattr(os, "chflags"):
+                    raise RuntimeError(
+                        "publication flags drifted and os.chflags is unavailable"
+                    )
+                os.chflags(self.destination, self.flags, follow_symlinks=False)
+        fsync_directory(self.destination.parent)
+
+
+def verify_pair_bytes(tsv: bytes, manifest_bytes: bytes) -> dict[str, object]:
+    try:
+        manifest = json.loads(manifest_bytes.decode("ascii"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise RuntimeError(f"invalid parity manifest: {error}") from error
+    if not isinstance(manifest, dict) or manifest.get("schema") != "pingpong-parity-v1":
+        raise RuntimeError("invalid parity manifest schema")
+    expected_tsv_sha256 = manifest.get("tsv_sha256")
+    if not isinstance(expected_tsv_sha256, str) or re.fullmatch(
+        r"[0-9a-f]{64}", expected_tsv_sha256
+    ) is None:
+        raise RuntimeError("invalid manifest TSV SHA-256 field")
+    actual_tsv_sha256 = sha256_bytes(tsv)
+    if actual_tsv_sha256 != expected_tsv_sha256:
+        raise RuntimeError(
+            f"parity TSV SHA-256 {actual_tsv_sha256} != manifest {expected_tsv_sha256}"
+        )
+    return manifest
+
+
+def verify_publication_state(
+    tsv_path: Path,
+    manifest_path: Path,
+    *,
+    allow_absent: bool,
+) -> dict[str, object] | None:
+    marker = publication_marker(tsv_path)
+    if path_entry_exists(marker):
+        raise RuntimeError(f"incomplete parity publication marker exists: {marker}")
+    tsv_exists = regular_publication_target_exists(tsv_path)
+    manifest_exists = regular_publication_target_exists(manifest_path)
+    if tsv_exists != manifest_exists:
+        raise RuntimeError("incomplete parity pair: TSV and manifest must both exist")
+    if not tsv_exists:
+        if allow_absent:
+            return None
+        raise RuntimeError("incomplete parity pair: TSV and manifest are absent")
+    return verify_pair_bytes(tsv_path.read_bytes(), manifest_path.read_bytes())
+
+
+def verify_published_pair(
+    tsv_path: Path,
+    manifest_path: Path,
+) -> dict[str, object]:
+    verified = verify_publication_state(tsv_path, manifest_path, allow_absent=False)
+    if verified is None:
+        raise RuntimeError("incomplete parity pair")
+    return verified
+
+
+def remove_for_rollback(destination: Path) -> None:
+    if not path_entry_exists(destination):
+        return
+    metadata = destination.stat(follow_symlinks=False)
+    if not stat.S_ISREG(metadata.st_mode):
+        raise RuntimeError(f"rollback target is not a regular file: {destination}")
+    destination.unlink()
+    fsync_directory(destination.parent)
+
+
+def restore_publication_target(
+    destination: Path,
+    snapshot: PublicationFileSnapshot | None,
+) -> None:
+    if snapshot is None:
+        remove_for_rollback(destination)
+    else:
+        snapshot.restore()
+
+
+def publish_pair_transactionally(
+    tsv_path: Path,
+    tsv: bytes,
+    manifest_path: Path,
+    manifest: bytes,
+) -> None:
+    if tsv_path.parent.resolve() != manifest_path.parent.resolve():
+        raise RuntimeError("TSV and manifest publication targets must be siblings")
+    if tsv_path.resolve() == manifest_path.resolve():
+        raise RuntimeError("TSV and manifest publication targets alias")
+    verify_pair_bytes(tsv, manifest)
+    verify_publication_state(tsv_path, manifest_path, allow_absent=True)
+
+    injection = os.environ.get(PUBLICATION_INJECTION_ENV)
+    if injection is not None and injection not in PUBLICATION_FAILURE_POINTS:
+        raise RuntimeError(f"unknown publication failure injection: {injection}")
+    old_tsv = PublicationFileSnapshot.capture(tsv_path)
+    old_manifest = PublicationFileSnapshot.capture(manifest_path)
+    tsv_mode = old_tsv.mode if old_tsv is not None else 0o644
+    manifest_mode = old_manifest.mode if old_manifest is not None else 0o644
+    marker = publication_marker(tsv_path)
+    marker_created = False
+    staged_tsv: Path | None = None
+    staged_manifest: Path | None = None
+
+    def inject(point: str) -> None:
+        if injection == point:
+            raise RuntimeError(f"injected publication failure {point}")
+
+    try:
+        marker_descriptor = os.open(
+            marker,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+            0o600,
+        )
+        with os.fdopen(marker_descriptor, "wb") as marker_output:
+            marker_output.write(b"Task5 parity pair publication incomplete\n")
+            marker_output.flush()
+            os.fsync(marker_output.fileno())
+        marker_created = True
+        fsync_directory(marker.parent)
+        inject("after_marker")
+
+        staged_tsv = stage_bytes(tsv_path, tsv, tsv_mode)
+        inject("after_tsv_stage")
+        staged_manifest = stage_bytes(manifest_path, manifest, manifest_mode)
+        inject("after_manifest_stage")
+
+        os.replace(staged_tsv, tsv_path)
+        staged_tsv = None
+        fsync_directory(tsv_path.parent)
+        inject("after_tsv_publish")
+        os.replace(staged_manifest, manifest_path)
+        staged_manifest = None
+        fsync_directory(manifest_path.parent)
+        inject("after_manifest_publish")
+
+        if tsv_path.read_bytes() != tsv or manifest_path.read_bytes() != manifest:
+            raise RuntimeError("published parity pair bytes failed exact verification")
+        verify_pair_bytes(tsv_path.read_bytes(), manifest_path.read_bytes())
+        marker.unlink()
+        marker_created = False
+        fsync_directory(marker.parent)
+        verify_published_pair(tsv_path, manifest_path)
+    except BaseException as publication_error:
+        rollback_error: BaseException | None = None
+        try:
+            restore_publication_target(tsv_path, old_tsv)
+            restore_publication_target(manifest_path, old_manifest)
+            if old_tsv is None and old_manifest is None:
+                if path_entry_exists(tsv_path) or path_entry_exists(manifest_path):
+                    raise RuntimeError("rollback failed to remove the new parity pair")
+            elif old_tsv is not None and old_manifest is not None:
+                verify_pair_bytes(tsv_path.read_bytes(), manifest_path.read_bytes())
+            if marker_created:
+                marker.unlink()
+                marker_created = False
+                fsync_directory(marker.parent)
+        except BaseException as error:
+            rollback_error = error
+        if rollback_error is not None:
+            raise RuntimeError(
+                f"{publication_error}; rollback failed: {rollback_error}; "
+                f"publication marker retained at {marker}"
+            ) from rollback_error
+        raise RuntimeError(str(publication_error)) from publication_error
+    finally:
+        if staged_tsv is not None:
+            staged_tsv.unlink(missing_ok=True)
+        if staged_manifest is not None:
+            staged_manifest.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------------------
+# CLI orchestration
+# ---------------------------------------------------------------------------
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
@@ -843,6 +1218,7 @@ def main() -> None:
         raise RuntimeError("ops/checkpoint paths differ from the exact Task3 authorities")
     if not 1 <= arguments.jobs <= 64:
         raise RuntimeError("--jobs must be in 1..64")
+    verify_publication_state(output, manifest_output, allow_absent=True)
 
     nonces = load_nonce_population(nonce_file)
     validate_predeclaration(nonce_file)
@@ -910,15 +1286,20 @@ def main() -> None:
         if final_authority != initial_authority:
             raise RuntimeError("source/artifact/executable authorities drifted during collection")
         ledger.assert_matches()
-        atomic_write(output, first_tsv)
-        atomic_write(manifest_output, first_manifest)
+        publish_pair_transactionally(
+            output,
+            first_tsv,
+            manifest_output,
+            first_manifest,
+        )
+        verify_published_pair(output, manifest_output)
         ledger.assert_matches()
         fcntl.flock(ledger_lock.fileno(), fcntl.LOCK_UN)
 
     elapsed = time.monotonic() - total_started
     print("collection=ok")
     print(f"rows={len(first_rows)}")
-    print("cpu_evaluator_equalities=32")
+    print(f"cpu_evaluator_equalities={len(EXPECTED_NONCES)}")
     print("double_collection=byte-identical")
     print("ledger_restored=exact")
     print(f"tsv_sha256={sha256_bytes(first_tsv)}")
