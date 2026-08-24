@@ -7,11 +7,12 @@ import inspect
 import json
 import os
 from pathlib import Path
-import shutil
 import stat
 import tempfile
 import textwrap
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -117,21 +118,26 @@ class CollectorUnitTests(unittest.TestCase):
             "RED: executable identities are not pin-validated",
         )
         self.assertEqual(collector.EXPECTED_EXECUTABLE_SHA256, EXECUTABLE_SHA256)
-        manifest = json.loads(MANIFEST.read_text("ascii"))
         with tempfile.TemporaryDirectory(prefix="task5-executable-mutation-") as temporary:
             directory = Path(temporary)
-            for role, expected_sha256 in EXECUTABLE_SHA256.items():
-                source = Path(manifest["executables"][role]["path"])
-                identity = collector.validate_executable(role, source)
-                self.assertEqual(identity["sha256"], expected_sha256)
-                mutant = directory / role
-                shutil.copy2(source, mutant)
-                data = bytearray(mutant.read_bytes())
-                data[-1] ^= 1
-                mutant.write_bytes(data)
-                mutant.chmod(source.stat().st_mode)
-                with self.assertRaisesRegex(RuntimeError, "bad SHA-256"):
-                    collector.validate_executable(role, mutant)
+            for role in EXECUTABLE_SHA256:
+                executable = directory / role
+                original = f"synthetic executable for {role}\n".encode("ascii")
+                executable.write_bytes(original)
+                executable.chmod(0o755)
+                synthetic_sha256 = hashlib.sha256(original).hexdigest()
+                with mock.patch.dict(
+                    collector.EXPECTED_EXECUTABLE_SHA256,
+                    {role: synthetic_sha256},
+                ):
+                    identity = collector.validate_executable(role, executable)
+                    self.assertEqual(identity["sha256"], synthetic_sha256)
+                    mutated = bytearray(original)
+                    mutated[-1] ^= 1
+                    executable.write_bytes(mutated)
+                    executable.chmod(0o755)
+                    with self.assertRaisesRegex(RuntimeError, "bad SHA-256"):
+                        collector.validate_executable(role, executable)
 
     def test_cpu_parser_requires_an_exact_unique_nonce_join(self) -> None:
         collector = load_collector(self)
@@ -288,6 +294,79 @@ class CollectorUnitTests(unittest.TestCase):
             restored = collector.LedgerSnapshot.capture(ledger)
             self.assertEqual(snapshot.differences(restored), [])
 
+    def test_ledger_restore_repairs_flags_owner_and_mode_before_read(self) -> None:
+        collector = load_collector(self)
+        events: list[str] = []
+        state = {"mode": 0, "uid": 999, "gid": 998, "flags": 2}
+
+        class OrderedLedger:
+            def __init__(self, parent: Path) -> None:
+                self.parent = parent
+
+            def stat(self, *, follow_symlinks: bool):
+                if follow_symlinks:
+                    raise AssertionError("ledger stat unexpectedly followed symlinks")
+                return SimpleNamespace(
+                    st_mode=stat.S_IFREG | state["mode"],
+                    st_dev=1,
+                    st_ino=2,
+                    st_nlink=1,
+                    st_uid=state["uid"],
+                    st_gid=state["gid"],
+                    st_atime_ns=3,
+                    st_mtime_ns=4,
+                    st_flags=state["flags"],
+                )
+
+            def read_bytes(self) -> bytes:
+                events.append("read")
+                if events[:4] != ["chflags", "chown", "chmod", "read"]:
+                    raise AssertionError(f"adverse metadata repair order: {events!r}")
+                return b"sealed\n"
+
+        with tempfile.TemporaryDirectory(prefix="task5-ledger-order-") as temporary:
+            ledger = OrderedLedger(Path(temporary))
+            snapshot = collector.LedgerSnapshot(
+                ledger,
+                b"sealed\n",
+                device=1,
+                inode=2,
+                links=1,
+                mode=0o640,
+                uid=501,
+                gid=20,
+                atime_ns=3,
+                mtime_ns=4,
+                flags=0,
+            )
+
+            def chflags(_path, flags: int, *, follow_symlinks: bool) -> None:
+                events.append("chflags")
+                state["flags"] = flags
+
+            def chown(_path, uid: int, gid: int, *, follow_symlinks: bool) -> None:
+                events.append("chown")
+                state["uid"] = uid
+                state["gid"] = gid
+
+            def chmod(_path, mode: int, *, follow_symlinks: bool) -> None:
+                events.append("chmod")
+                state["mode"] = mode
+
+            with (
+                mock.patch.object(collector.os, "chflags", create=True, side_effect=chflags),
+                mock.patch.object(collector.os, "chown", side_effect=chown),
+                mock.patch.object(collector.os, "chmod", side_effect=chmod),
+                mock.patch.object(collector.os, "utime"),
+                mock.patch.object(
+                    collector.LedgerSnapshot,
+                    "capture",
+                    return_value=snapshot,
+                ),
+            ):
+                snapshot.restore()
+            self.assertEqual(events[:4], ["chflags", "chown", "chmod", "read"])
+
     def test_pair_publication_rolls_back_every_injected_failure(self) -> None:
         collector = load_collector(self)
         for name in (
@@ -361,6 +440,49 @@ class CollectorUnitTests(unittest.TestCase):
                         collector.path_entry_exists(collector.publication_marker(absent_tsv))
                     )
 
+    def test_losing_marker_race_never_rolls_back_another_publisher(self) -> None:
+        collector = load_collector(self)
+        with tempfile.TemporaryDirectory(prefix="task5-publisher-race-") as temporary:
+            directory = Path(temporary)
+            tsv_path = directory / "parity.tsv"
+            manifest_path = directory / "parity.manifest.json"
+            old_tsv = b"old\n"
+            old_manifest = self.pair_manifest(old_tsv)
+            new_tsv = b"new\n"
+            new_manifest = self.pair_manifest(new_tsv)
+            collector.publish_pair_transactionally(
+                tsv_path,
+                old_tsv,
+                manifest_path,
+                old_manifest,
+            )
+            old_inodes = (tsv_path.stat().st_ino, manifest_path.stat().st_ino)
+            marker = collector.publication_marker(tsv_path)
+            real_verify = collector.verify_publication_state
+
+            def competing_publisher(*args, **kwargs):
+                verified = real_verify(*args, **kwargs)
+                marker.write_text("owned by competing publisher\n")
+                return verified
+
+            with mock.patch.object(
+                collector,
+                "verify_publication_state",
+                side_effect=competing_publisher,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "publication marker"):
+                    collector.publish_pair_transactionally(
+                        tsv_path,
+                        new_tsv,
+                        manifest_path,
+                        new_manifest,
+                    )
+            self.assertEqual((tsv_path.stat().st_ino, manifest_path.stat().st_ino), old_inodes)
+            self.assertEqual(tsv_path.read_bytes(), old_tsv)
+            self.assertEqual(manifest_path.read_bytes(), old_manifest)
+            self.assertEqual(marker.read_text(), "owned by competing publisher\n")
+            marker.unlink()
+
     def test_pair_verifier_rejects_marker_missing_half_and_hash_mismatch(self) -> None:
         collector = load_collector(self)
         self.assertTrue(
@@ -390,6 +512,22 @@ class CollectorUnitTests(unittest.TestCase):
             self.assertFalse(marker.exists(), "test requires a broken marker symlink")
             with self.assertRaisesRegex(RuntimeError, "publication marker"):
                 collector.verify_published_pair(tsv_path, manifest_path)
+            marker.unlink()
+
+            real_verify_bytes = collector.verify_pair_bytes
+
+            def marker_during_read(tsv_bytes: bytes, manifest_bytes: bytes):
+                verified = real_verify_bytes(tsv_bytes, manifest_bytes)
+                marker.write_text("publication began during verification\n")
+                return verified
+
+            with mock.patch.object(
+                collector,
+                "verify_pair_bytes",
+                side_effect=marker_during_read,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "publication marker"):
+                    collector.verify_published_pair(tsv_path, manifest_path)
             marker.unlink()
 
             manifest_path.unlink()

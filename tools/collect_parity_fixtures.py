@@ -39,6 +39,7 @@ EXPECTED_EXECUTABLE_SHA256 = {
     "pingpong_filter": "4953cd738a1978014e282e195d84b106d86804c5022125cae47ddfc09cca94e1",
 }
 PUBLICATION_INJECTION_ENV = "PINGPONG_PARITY_INJECT_PUBLICATION_FAILURE"
+PUBLICATION_MARKER_BYTES = b"Task5 parity pair publication incomplete\n"
 PUBLICATION_FAILURE_POINTS = (
     "after_marker",
     "after_tsv_stage",
@@ -1037,6 +1038,25 @@ def verify_pair_bytes(tsv: bytes, manifest_bytes: bytes) -> dict[str, object]:
     return manifest
 
 
+def read_publication_pair(
+    tsv_path: Path,
+    manifest_path: Path,
+    *,
+    allow_absent: bool,
+) -> tuple[bytes, bytes, dict[str, object]] | None:
+    tsv_exists = regular_publication_target_exists(tsv_path)
+    manifest_exists = regular_publication_target_exists(manifest_path)
+    if tsv_exists != manifest_exists:
+        raise RuntimeError("incomplete parity pair: TSV and manifest must both exist")
+    if not tsv_exists:
+        if allow_absent:
+            return None
+        raise RuntimeError("incomplete parity pair: TSV and manifest are absent")
+    tsv = tsv_path.read_bytes()
+    manifest = manifest_path.read_bytes()
+    return tsv, manifest, verify_pair_bytes(tsv, manifest)
+
+
 def verify_publication_state(
     tsv_path: Path,
     manifest_path: Path,
@@ -1046,15 +1066,19 @@ def verify_publication_state(
     marker = publication_marker(tsv_path)
     if path_entry_exists(marker):
         raise RuntimeError(f"incomplete parity publication marker exists: {marker}")
-    tsv_exists = regular_publication_target_exists(tsv_path)
-    manifest_exists = regular_publication_target_exists(manifest_path)
-    if tsv_exists != manifest_exists:
-        raise RuntimeError("incomplete parity pair: TSV and manifest must both exist")
-    if not tsv_exists:
-        if allow_absent:
-            return None
-        raise RuntimeError("incomplete parity pair: TSV and manifest are absent")
-    return verify_pair_bytes(tsv_path.read_bytes(), manifest_path.read_bytes())
+    first = read_publication_pair(tsv_path, manifest_path, allow_absent=allow_absent)
+    if path_entry_exists(marker):
+        raise RuntimeError(f"incomplete parity publication marker exists: {marker}")
+    second = read_publication_pair(tsv_path, manifest_path, allow_absent=allow_absent)
+    if path_entry_exists(marker):
+        raise RuntimeError(f"incomplete parity publication marker exists: {marker}")
+    if first is None or second is None:
+        if first is not second:
+            raise RuntimeError("parity publication changed during verification")
+        return None
+    if first[:2] != second[:2]:
+        raise RuntimeError("parity publication changed during verification")
+    return first[2]
 
 
 def verify_published_pair(
@@ -1098,17 +1122,38 @@ def publish_pair_transactionally(
     if tsv_path.resolve() == manifest_path.resolve():
         raise RuntimeError("TSV and manifest publication targets alias")
     verify_pair_bytes(tsv, manifest)
+    tsv_path.parent.mkdir(parents=True, exist_ok=True)
     verify_publication_state(tsv_path, manifest_path, allow_absent=True)
 
     injection = os.environ.get(PUBLICATION_INJECTION_ENV)
     if injection is not None and injection not in PUBLICATION_FAILURE_POINTS:
         raise RuntimeError(f"unknown publication failure injection: {injection}")
-    old_tsv = PublicationFileSnapshot.capture(tsv_path)
-    old_manifest = PublicationFileSnapshot.capture(manifest_path)
-    tsv_mode = old_tsv.mode if old_tsv is not None else 0o644
-    manifest_mode = old_manifest.mode if old_manifest is not None else 0o644
     marker = publication_marker(tsv_path)
-    marker_created = False
+    try:
+        marker_descriptor = os.open(
+            marker,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+            0o600,
+        )
+    except FileExistsError as error:
+        raise RuntimeError(f"publication marker already exists: {marker}") from error
+    try:
+        with os.fdopen(marker_descriptor, "wb") as marker_output:
+            marker_output.write(PUBLICATION_MARKER_BYTES)
+            marker_output.flush()
+            os.fsync(marker_output.fileno())
+        fsync_directory(marker.parent)
+    except BaseException:
+        # The exclusive marker is deliberately retained if its durable creation
+        # cannot be established; verifiers then fail closed.
+        raise
+
+    marker_created = True
+    old_tsv: PublicationFileSnapshot | None = None
+    old_manifest: PublicationFileSnapshot | None = None
+    snapshots_captured = False
+    tsv_published = False
+    manifest_published = False
     staged_tsv: Path | None = None
     staged_manifest: Path | None = None
 
@@ -1117,18 +1162,24 @@ def publish_pair_transactionally(
             raise RuntimeError(f"injected publication failure {point}")
 
     try:
-        marker_descriptor = os.open(
-            marker,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-            0o600,
-        )
-        with os.fdopen(marker_descriptor, "wb") as marker_output:
-            marker_output.write(b"Task5 parity pair publication incomplete\n")
-            marker_output.flush()
-            os.fsync(marker_output.fileno())
-        marker_created = True
-        fsync_directory(marker.parent)
         inject("after_marker")
+
+        prior_pair = read_publication_pair(tsv_path, manifest_path, allow_absent=True)
+        old_tsv = PublicationFileSnapshot.capture(tsv_path)
+        old_manifest = PublicationFileSnapshot.capture(manifest_path)
+        snapshots_captured = True
+        if prior_pair is None:
+            if old_tsv is not None or old_manifest is not None:
+                raise RuntimeError("parity publication changed while sealing rollback state")
+        elif (
+            old_tsv is None
+            or old_manifest is None
+            or old_tsv.data != prior_pair[0]
+            or old_manifest.data != prior_pair[1]
+        ):
+            raise RuntimeError("parity publication changed while sealing rollback state")
+        tsv_mode = old_tsv.mode if old_tsv is not None else 0o644
+        manifest_mode = old_manifest.mode if old_manifest is not None else 0o644
 
         staged_tsv = stage_bytes(tsv_path, tsv, tsv_mode)
         inject("after_tsv_stage")
@@ -1137,40 +1188,74 @@ def publish_pair_transactionally(
 
         os.replace(staged_tsv, tsv_path)
         staged_tsv = None
+        tsv_published = True
         fsync_directory(tsv_path.parent)
         inject("after_tsv_publish")
         os.replace(staged_manifest, manifest_path)
         staged_manifest = None
+        manifest_published = True
         fsync_directory(manifest_path.parent)
         inject("after_manifest_publish")
 
-        if tsv_path.read_bytes() != tsv or manifest_path.read_bytes() != manifest:
+        published = read_publication_pair(tsv_path, manifest_path, allow_absent=False)
+        if published is None or published[0] != tsv or published[1] != manifest:
             raise RuntimeError("published parity pair bytes failed exact verification")
-        verify_pair_bytes(tsv_path.read_bytes(), manifest_path.read_bytes())
         marker.unlink()
-        marker_created = False
         fsync_directory(marker.parent)
-        verify_published_pair(tsv_path, manifest_path)
+        marker_created = False
     except BaseException as publication_error:
         rollback_error: BaseException | None = None
         try:
-            restore_publication_target(tsv_path, old_tsv)
-            restore_publication_target(manifest_path, old_manifest)
-            if old_tsv is None and old_manifest is None:
-                if path_entry_exists(tsv_path) or path_entry_exists(manifest_path):
-                    raise RuntimeError("rollback failed to remove the new parity pair")
-            elif old_tsv is not None and old_manifest is not None:
-                verify_pair_bytes(tsv_path.read_bytes(), manifest_path.read_bytes())
+            if tsv_published:
+                restore_publication_target(tsv_path, old_tsv)
+            if manifest_published:
+                restore_publication_target(manifest_path, old_manifest)
+            if snapshots_captured:
+                restored = read_publication_pair(
+                    tsv_path,
+                    manifest_path,
+                    allow_absent=True,
+                )
+                if old_tsv is None and old_manifest is None:
+                    if restored is not None:
+                        raise RuntimeError("rollback failed to remove the new parity pair")
+                elif (
+                    old_tsv is None
+                    or old_manifest is None
+                    or restored is None
+                    or restored[0] != old_tsv.data
+                    or restored[1] != old_manifest.data
+                ):
+                    raise RuntimeError("rollback failed to restore the prior parity pair")
             if marker_created:
-                marker.unlink()
-                marker_created = False
+                marker.unlink(missing_ok=True)
                 fsync_directory(marker.parent)
+                marker_created = False
         except BaseException as error:
             rollback_error = error
         if rollback_error is not None:
+            marker_retention_error: BaseException | None = None
+            try:
+                if not path_entry_exists(marker):
+                    retained_descriptor = os.open(
+                        marker,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                        0o600,
+                    )
+                    with os.fdopen(retained_descriptor, "wb") as retained_output:
+                        retained_output.write(PUBLICATION_MARKER_BYTES)
+                        retained_output.flush()
+                        os.fsync(retained_output.fileno())
+                    fsync_directory(marker.parent)
+            except BaseException as error:
+                marker_retention_error = error
+            retention = (
+                f"; marker retention failed: {marker_retention_error}"
+                if marker_retention_error is not None
+                else f"; publication marker retained at {marker}"
+            )
             raise RuntimeError(
-                f"{publication_error}; rollback failed: {rollback_error}; "
-                f"publication marker retained at {marker}"
+                f"{publication_error}; rollback failed: {rollback_error}{retention}"
             ) from rollback_error
         raise RuntimeError(str(publication_error)) from publication_error
     finally:
