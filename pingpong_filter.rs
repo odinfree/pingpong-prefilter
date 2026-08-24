@@ -31,6 +31,15 @@
 #[path = "../point_add/mod.rs"]
 mod point_add;
 
+mod source_binding {
+    include!("pingpong_binding.rs");
+}
+use source_binding as bound;
+
+// Pinned to generated/522d002-694-693-binding.rs. The installer verifies the
+// selected binding bytes against this digest before placing the pair together.
+const BINDING_FILE_SHA256: &str = "82c6e68ef58a3420cda948da9c4125bfb2fadd757221d4d4299ad087cc2e3c12";
+
 #[allow(unused_imports)]
 use quantum_ecc::{circuit, sim, weierstrass_elliptic_curve};
 
@@ -582,97 +591,100 @@ fn u4_shl1(a: &U4) -> U4 {
     [a[0] << 1, (a[1] << 1) | (a[0] >> 63), (a[2] << 1) | (a[1] >> 63), (a[3] << 1) | (a[2] >> 63)]
 }
 
-/// Tuning knobs of the emitted circuit that have a CLASSICAL effect.
-/// Read from the same env vars `pingpong_div.rs` reads, so a build override
-/// moves the circuit and the model together.
+/// Exact source-bound geometry of the emitted circuit.
 struct Model {
     rounds_div: usize,
     rounds_mul: usize,
-    fold_w: u32,       // replay_fold_window()  (55)
+    fold_div: u32,
+    fold_mul: u32,
     flag_w: usize,     // replay_flag_compare()   -- PHASE channel only
     chunk_w: usize,    // replay_chunk_compare()  -- PHASE channel only
-    endpoint_m: usize, // m = last+2 for the endpoint const folds  (54)
+    endpoint_m: usize, // m = last+2 for the endpoint const folds
     seed_m: usize,     // m = last+2 for seed_round_one            (66)
     wid_div: Vec<usize>,
     wid_mul: Vec<usize>,
     masks: Vec<W5>, // indexed by width, 0..=VALUE_WIDTH
 }
 
-fn env_usize(name: &str, default: usize) -> usize {
-    std::env::var(name).ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(default)
+fn assert_exact_usize_env(name: &str, want: usize) {
+    if std::env::var_os(name).is_none() {
+        return;
+    }
+    let raw = std::env::var(name).unwrap_or_else(|_| panic!("{name} must be valid UTF-8"));
+    let got = raw.parse::<usize>().unwrap_or_else(|_| panic!("{name} must be an integer, got {raw:?}"));
+    assert_eq!(got, want, "{name} disagrees with generated binding");
+}
+
+fn require_exact_usize_env(name: &str, want: usize) {
+    if std::env::var_os(name).is_none() {
+        panic!("{name} must be set to {want} for the exact candidate binding");
+    }
+    assert_exact_usize_env(name, want);
+}
+
+fn reject_unsupported_geometry_env() {
+    for name in [
+        "SUB4_PP_SCHED_LINEAR",
+        "SUB4_PP_WSCHED_FILE",
+        "SUB4_PP_SCHED_BIAS",
+        "SUB4_PP_WIDTH_RESCALE",
+        "SUB4_PP_WIDTH_REPAIR",
+        "SUB4_PINGPONG_SEPARATE_LIFT",
+        "SUB4_PINGPONG_SEPARATE_ENDPOINT",
+        "SUB4_PINGPONG_SPLIT_ROUND0",
+        "SUB4_LEGACY_POINT_ADD",
+    ] {
+        if std::env::var_os(name).is_some() {
+            panic!("{name} is outside the exact source binding");
+        }
+    }
+    require_exact_usize_env("SUB4_PP_ROUNDS", bound::ROUNDS_DIV);
+    require_exact_usize_env("SUB4_PP_ROUNDS_MUL", bound::ROUNDS_MUL);
+    for (name, want) in [
+        ("SUB4_PP_REPLAY_FOLD_WINDOW", bound::FOLD_DIV),
+        ("SUB4_PP_REPLAY_FOLD_WINDOW_MUL", bound::FOLD_MUL),
+        ("SUB4_PP_ENDPOINT_FOLD_WINDOW", bound::ENDPOINT_FOLD),
+        ("SUB4_PP_REPLAY_FLAG_COMPARE", bound::FLAG_COMPARE),
+        ("SUB4_PP_REPLAY_CHUNK_COMPARE", bound::CHUNK_COMPARE),
+    ] {
+        assert_exact_usize_env(name, want);
+    }
+    if let Some(raw) = std::env::var_os("SUB4_PINGPONG_LOW56_FOLD") {
+        assert_eq!(raw, "1", "SUB4_PINGPONG_LOW56_FOLD disagrees with generated binding");
+    }
+}
+
+fn bound_width(round: usize, rounds_div: usize) -> usize {
+    if round == 0 {
+        return VALUE_WIDTH;
+    }
+    let index = round * (bound::ROUNDS_DEFAULT - 1) / (rounds_div - 1);
+    let repair = usize::from(bound::WIDTH_REPAIR.binary_search(&(index as u16)).is_ok());
+    (bound::WIDTH_SCHEDULE.get(index).copied().unwrap_or(8) as usize + repair).clamp(8, VALUE_WIDTH)
 }
 
 impl Model {
-    fn new() -> Self {
-        if std::env::var_os("SUB4_PINGPONG_SEPARATE_LIFT").is_some() {
-            eprintln!("pingpong_filter: SUB4_PINGPONG_SEPARATE_LIFT is not modelled; refusing to guess.");
-            std::process::exit(2);
+    fn from_binding() -> Self {
+        reject_unsupported_geometry_env();
+        assert!((36..=64).contains(&bound::FOLD_DIV));
+        assert!((36..=64).contains(&bound::FOLD_MUL));
+        let wid_div = (0..bound::ROUNDS_DIV).map(|r| bound_width(r, bound::ROUNDS_DIV)).collect();
+        // Source width_round_index() always uses the divide round count, even
+        // while constructing the multiply traversal.
+        let wid_mul = (0..bound::ROUNDS_MUL).map(|r| bound_width(r, bound::ROUNDS_DIV)).collect();
+        Self {
+            rounds_div: bound::ROUNDS_DIV,
+            rounds_mul: bound::ROUNDS_MUL,
+            fold_div: bound::FOLD_DIV as u32,
+            fold_mul: bound::FOLD_MUL as u32,
+            flag_w: bound::FLAG_COMPARE,
+            chunk_w: bound::CHUNK_COMPARE,
+            endpoint_m: 32 + bound::ENDPOINT_FOLD + 2,
+            seed_m: 66,
+            wid_div,
+            wid_mul,
+            masks: (0..=VALUE_WIDTH).map(mask_w).collect(),
         }
-        if std::env::var_os("SUB4_LEGACY_POINT_ADD").is_some() {
-            eprintln!("pingpong_filter: SUB4_LEGACY_POINT_ADD selects the trailmix circuit, not pingpong.");
-            std::process::exit(2);
-        }
-        // THESE DEFAULTS ARE PART OF THE CIRCUIT, NOT OF THIS FILTER.  Every one
-        // of them mirrors a `tuned_window(...)` / `rounds_for(...)` default in
-        // `src/point_add/pingpong_div.rs`; the circuit is the authority and a
-        // stale copy here is a silent FALSE-NEGATIVE source (the filter calls a
-        // shot clean that `eval_circuit` calls dirty, so a valid island is
-        // discarded).  Re-check all four against `pingpong_div.rs` after ANY
-        // change to that file.  Measured drift that this comment exists to
-        // prevent: at nonce 10 the previous copy (699 / 55 / 20) reported 10
-        // classical mismatches where eval_circuit reports 13.
-        //   pingpong_div.rs `rounds()`                 -> 700
-        //   pingpong_div.rs `rounds_for(Multiply)`     -> rounds() - 2
-        //   pingpong_div.rs `replay_fold_window()`     -> 54
-        //   pingpong_div.rs `endpoint_fold_window()`   -> 20
-        let rounds_div = env_usize("SUB4_PP_ROUNDS", 700);
-        let rounds_mul = env_usize("SUB4_PP_ROUNDS_MUL", rounds_div - 2);
-        let fold_w = env_usize("SUB4_PP_REPLAY_FOLD_WINDOW", 54);
-        let endpoint_w = env_usize("SUB4_PP_ENDPOINT_FOLD_WINDOW", 20);
-        // Phase-channel widths. These provably cannot change any classical value
-        // (compare.rs:421-448); they are carried ONLY for the phase predictor.
-        let flag_w = env_usize("SUB4_PP_REPLAY_FLAG_COMPARE", 24);
-        let chunk_w = env_usize("SUB4_PP_REPLAY_CHUNK_COMPARE", 21);
-        assert!(fold_w >= 36 && fold_w <= 64, "REPLAY_FOLD_WINDOW {fold_w} outside the modelled range");
-        let hsb_f = 32usize; // highest_set_bit(f) == highest_set_bit(f-1) == 32
-        let endpoint_m = (N - 2).min(hsb_f + endpoint_w) + 2;
-        let seed_m = (N - 2).min(hsb_f + 32) + 2;
-        assert!(endpoint_m >= 34 && seed_m >= 34);
-        let rescale = std::env::var_os("SUB4_PP_WIDTH_RESCALE").is_some();
-        let width_round_index = |round: usize, r: usize| -> usize {
-            if !rescale || r <= 1 {
-                round
-            } else {
-                round * (704 - 1) / (r - 1)
-            }
-        };
-        let value_width = |round: usize| -> usize {
-            const BREAK_1: usize = 40;
-            const BREAK_2: usize = 304;
-            const SLOPE_1: usize = 17;
-            const SLOPE_2: usize = 34;
-            const SLOPE_3: usize = 40;
-            const MARGIN: usize = 4;
-            let start = N + MARGIN;
-            let width = if round < BREAK_1 {
-                start.saturating_sub(SLOPE_1 * round / 100)
-            } else {
-                let at_first = start.saturating_sub(SLOPE_1 * BREAK_1 / 100);
-                if round < BREAK_2 {
-                    at_first.saturating_sub(SLOPE_2 * (round - BREAK_1) / 100)
-                } else {
-                    let at_second = at_first.saturating_sub(SLOPE_2 * (BREAK_2 - BREAK_1) / 100);
-                    at_second.saturating_sub(SLOPE_3 * (round - BREAK_2) / 100)
-                }
-            };
-            width.clamp(8, VALUE_WIDTH)
-        };
-        let wid_div = (0..rounds_div).map(|r| value_width(width_round_index(r, rounds_div))).collect();
-        // The multiply traversal shares `rounds()` for the width schedule
-        // (width_round_index uses rounds(), i.e. the DIVIDE round count).
-        let wid_mul = (0..rounds_mul).map(|r| value_width(width_round_index(r, rounds_div))).collect();
-        let masks = (0..=VALUE_WIDTH).map(mask_w).collect();
-        Model { rounds_div, rounds_mul, fold_w: fold_w as u32, flag_w, chunk_w, endpoint_m, seed_m, wid_div, wid_mul, masks }
     }
 }
 
@@ -822,6 +834,7 @@ fn walk_back_round_n<const NL: usize>(
     r: usize,
     sign: u64,
     w: usize,
+    fold_w: u32,
     m: &Model,
 ) {
     if w > w_prev {
@@ -829,7 +842,7 @@ fn walk_back_round_n<const NL: usize>(
         sign_extend(v, w_prev, w, &m.masks);
     }
     if r == 0 {
-        fused_lift_round0_reverse(v, sign, m.fold_w);
+        fused_lift_round0_reverse(v, sign, fold_w);
         return;
     }
     let even = r % 2 == 0;
@@ -848,13 +861,22 @@ fn walk_back_round_n<const NL: usize>(
 }
 
 #[inline]
-fn walk_back_round(u: &mut W5, v: &mut W5, w_prev: usize, r: usize, sign: u64, w: usize, m: &Model) {
+fn walk_back_round(
+    u: &mut W5,
+    v: &mut W5,
+    w_prev: usize,
+    r: usize,
+    sign: u64,
+    w: usize,
+    fold_w: u32,
+    m: &Model,
+) {
     match (w + 63) / 64 {
-        1 => walk_back_round_n::<1>(u, v, w_prev, r, sign, w, m),
-        2 => walk_back_round_n::<2>(u, v, w_prev, r, sign, w, m),
-        3 => walk_back_round_n::<3>(u, v, w_prev, r, sign, w, m),
-        4 => walk_back_round_n::<4>(u, v, w_prev, r, sign, w, m),
-        _ => walk_back_round_n::<5>(u, v, w_prev, r, sign, w, m),
+        1 => walk_back_round_n::<1>(u, v, w_prev, r, sign, w, fold_w, m),
+        2 => walk_back_round_n::<2>(u, v, w_prev, r, sign, w, fold_w, m),
+        3 => walk_back_round_n::<3>(u, v, w_prev, r, sign, w, fold_w, m),
+        4 => walk_back_round_n::<4>(u, v, w_prev, r, sign, w, fold_w, m),
+        _ => walk_back_round_n::<5>(u, v, w_prev, r, sign, w, fold_w, m),
     }
 }
 
@@ -898,7 +920,7 @@ fn fold_apply(acc: &mut U4, operand: u64, fold_w: u32) {
 fn fold_operand(minus_f: u64, plus_2f: u64, plus_f: u64, fold_w: u32) -> u64 {
     if minus_f == 1 {
         // `fold_w == 64` is inside the declared knob range (see the assert in
-        // `Model::new`), and `1u64 << 64` is a MASKED shift in release (it
+        // `Model::from_binding`), and `1u64 << 64` is a MASKED shift in release (it
         // evaluates to 1, not 2^64), which made the -f operand off by one and
         // corrupted every shot.  Compute the wrap width in u128 so the whole
         // declared range 36..=64 is exact.  fold_apply masks to fold_w anyway.
@@ -955,7 +977,6 @@ fn seed_round_one_inverse(sign: u64, src: &U4, tgt: &U4, m: &Model) -> U4 {
     u4_xor(&t, src)
 }
 
-#[inline]
 /// PHASE-CHANNEL PREDICATE (flag repair, pingpong_div.rs:1874 / :1989).
 ///
 /// The hmr'd wire is the TRUE carry-out of the 256-bit add, i.e. `sum < addend`.
@@ -966,8 +987,9 @@ fn seed_round_one_inverse(sign: u64, src: &U4, tgt: &U4, m: &Model) -> U4 {
 ///     truncated: S_top < D_top
 ///     residual:  S_top == D_top  AND  S_low < D_low
 ///
-/// Each residual flips its shot's phase lane with probability exactly 1/2, so a
-/// nonce with N residuals passes eval's phase check with probability 2^-N.
+/// This models one known residual family only. Its count is useful for ranking
+/// classically clean nonces, but it is not a complete phase oracle and must
+/// never be used as a rejection or admission gate.
 #[inline]
 fn flag_delta(sv: &U4, dv: &U4, w: usize) -> u64 {
     if w == 0 || w >= 256 { return 0; }
@@ -1118,7 +1140,7 @@ fn pingpong_divide(den: &U4, num: &U4, m: &Model, s: &mut Scratch, nphase: &mut 
         } else if r == 1 {
             mod_halve_pm(&seed_round_one(sign, &src, &tgt, m), m)
         } else {
-            smaph(sign, &src, &tgt, m.fold_w, m.flag_w, nphase)
+            smaph(sign, &src, &tgt, m.fold_div, m.flag_w, nphase)
         };
         if even {
             y = nt;
@@ -1135,7 +1157,7 @@ fn pingpong_divide(den: &U4, num: &U4, m: &Model, s: &mut Scratch, nphase: &mut 
     let mut wp = w;
     for r in (0..rounds).rev() {
         let wr = m.wid_div[r];
-        walk_back_round(&mut u, &mut v, wp, r, s.tape[r] as u64, wr, m);
+        walk_back_round(&mut u, &mut v, wp, r, s.tape[r] as u64, wr, m.fold_div, m);
         wp = wr;
         if let Some(rec) = s.rec.as_mut() {
             rec.push(("dback", r, [u[0], u[1], u[2], u[3]], [v[0], v[1], v[2], v[3]]));
@@ -1173,7 +1195,7 @@ fn pingpong_multiply(den: &U4, num: &U4, m: &Model, s: &mut Scratch, nphase: &mu
         let even = r % 2 == 0;
         let (src, tgt) = if even { (x, y) } else { (y, x) };
         let nt = if r > 1 {
-            smdapf(sign ^ 1, &src, &tgt, m.fold_w, m.flag_w, nphase)
+            smdapf(sign ^ 1, &src, &tgt, m.fold_mul, m.flag_w, nphase)
         } else {
             let t = mod_double_pm(&tgt, m);
             if r == 1 {
@@ -1195,7 +1217,7 @@ fn pingpong_multiply(den: &U4, num: &U4, m: &Model, s: &mut Scratch, nphase: &mu
     let mut wp = w;
     for r in (0..rounds).rev() {
         let wr = m.wid_mul[r];
-        walk_back_round(&mut u, &mut v, wp, r, s.tape[r] as u64, wr, m);
+        walk_back_round(&mut u, &mut v, wp, r, s.tape[r] as u64, wr, m.fold_div, m);
         wp = wr;
         if let Some(rec) = s.rec.as_mut() {
             rec.push(("mback", r, [u[0], u[1], u[2], u[3]], [v[0], v[1], v[2], v[3]]));
@@ -1259,14 +1281,9 @@ fn point_add_classical(tx: &U4, ty: &U4, ox: &U4, oy: &U4, m: &Model, s: &mut Sc
 // Fiat-Shamir: prefix checkpoint + per-nonce tail
 // ===========================================================================
 
-/// Op count of the circuit the model in `Model::new` was validated against
-/// (north / commit cc82b18, repo-default knobs).  The model hardcodes the
-/// circuit's tuned windows, so a circuit whose op stream differs may well need
-/// different windows -- and a stale window is a silent FALSE NEGATIVE (a valid
-/// island discarded).  Warn loudly rather than screen a circuit we were never
-/// checked against.  Re-validate against `eval_circuit` and update this
-/// constant when the circuit legitimately moves.
-const VALIDATED_OPS: usize = 13_324_385;
+/// Exact candidate op count at source 522d002 with the bound 694/693 geometry.
+/// Task 3 replaces this transitional warning with an artifact-identity gate.
+const VALIDATED_OPS: usize = 12_553_305;
 
 const TAIL_OPS: usize = 96;
 const ABSORB_BYTES_PER_OP: usize = 49;
@@ -1477,9 +1494,9 @@ fn screen_nonce(
         .map(|v| v.split(',').filter_map(|t| t.trim().parse().ok()).collect())
         .unwrap_or_default();
     let mut mismatches = 0usize;
-    // K = number of shots carrying >=1 predicted phase residual.
-    // eval's phase word has one lane per shot; a lane with any residual flips with
-    // probability exactly 1/2, so P(run phase-clean) = 2^-K and K==0 is a GUARANTEE.
+    // K = number of shots carrying >=1 residual from the modelled flag family.
+    // Other phase-residual families are not represented here, so K is ranking
+    // evidence only. Classical mismatch count is the sole rejection channel.
     let mut phase_shots = 0usize;
     for i in 0..n {
         let lam = fe_mul(&fe_sub(&s.oy[i], &s.ty[i]), &invs[i]);
@@ -1541,10 +1558,26 @@ fn screen_nonce(
 // main
 // ===========================================================================
 
+fn print_binding_info() {
+    println!("schema={}", bound::BINDING_SCHEMA);
+    println!("source_commit={}", bound::SOURCE_COMMIT);
+    println!("source_tree={}", bound::SOURCE_TREE);
+    println!("binding_sha256={BINDING_FILE_SHA256}");
+    println!("rounds_default={}", bound::ROUNDS_DEFAULT);
+    println!("rounds_div={}", bound::ROUNDS_DIV);
+    println!("rounds_mul={}", bound::ROUNDS_MUL);
+    println!("fold_div={}", bound::FOLD_DIV);
+    println!("fold_mul={}", bound::FOLD_MUL);
+    println!("endpoint_fold={}", bound::ENDPOINT_FOLD);
+    println!("flag_compare={}", bound::FLAG_COMPARE);
+    println!("chunk_compare={}", bound::CHUNK_COMPARE);
+}
+
 fn usage() -> ! {
     eprintln!("usage: pingpong_filter --from <nonce> --to <nonce> [--jobs N] [--verbose]");
     eprintln!("       [--selftest]                 run the built-in Fiat-Shamir + model KATs and exit");
     eprintln!("       [--dump-checkpoint <path>]   write the nonce-independent SHAKE256 prefix state");
+    eprintln!("       [--print-binding]            print the exact generated source/model binding");
     std::process::exit(2);
 }
 
@@ -1557,6 +1590,7 @@ fn main() {
     let mut selftest = false;
     let mut nonce_file: Option<String> = None;
     let mut dump: Option<String> = None;
+    let mut print_binding = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -1582,12 +1616,13 @@ fn main() {
                 i += 1;
                 dump = args.get(i).cloned();
             }
+            "--print-binding" => print_binding = true,
             _ => usage(),
         }
         i += 1;
     }
     let have_range = from.is_some() && to.is_some();
-    if !selftest && dump.is_none() && nonce_file.is_none() && !have_range {
+    if !selftest && dump.is_none() && nonce_file.is_none() && !have_range && !print_binding {
         usage();
     }
     let from = from.unwrap_or(0);
@@ -1596,6 +1631,15 @@ fn main() {
         usage();
     }
     let jobs = jobs.max(1);
+
+    if print_binding {
+        if selftest || dump.is_some() || nonce_file.is_some() || have_range {
+            usage();
+        }
+        print_binding_info();
+        return;
+    }
+    let m = Model::from_binding();
 
     let t_build = std::time::Instant::now();
     let ops = point_add::build();
@@ -1621,19 +1665,23 @@ fn main() {
     if n_ops != VALIDATED_OPS {
         eprintln!(
             "pingpong_filter: WARNING -- this circuit emits {n_ops} ops, but the classical model \
-             was validated against {VALIDATED_OPS}.  The tuned windows in `Model::new` mirror \
-             `pingpong_div.rs` defaults; if they moved, this filter will report FALSE NEGATIVES \
+             was validated against {VALIDATED_OPS}.  The generated source binding fixes the \
+             model geometry; a different op stream can report FALSE NEGATIVES \
              (islands silently discarded).  Re-validate against eval_circuit before trusting it."
         );
     }
 
-    let m = Model::new();
     if verbose {
-        // Printed so a stale copy of the circuit's tuned windows is visible
-        // rather than silent.  See the comment in `Model::new`.
         eprintln!(
-            "model windows: rounds_div={} rounds_mul={} replay_fold={} endpoint_fold={} (must match pingpong_div.rs)",
-            m.rounds_div, m.rounds_mul, m.fold_w, m.endpoint_m - 34
+            "model binding: rounds={}/{} folds={}/{} endpoint={} flag={} chunk={} source={}",
+            m.rounds_div,
+            m.rounds_mul,
+            m.fold_div,
+            m.fold_mul,
+            m.endpoint_m - 34,
+            m.flag_w,
+            m.chunk_w,
+            bound::SOURCE_COMMIT,
         );
     }
     let comb = CombTable::build();
@@ -1681,8 +1729,8 @@ fn main() {
 
     let count = to - from + 1;
     let next = AtomicU64::new(from);
-    // --phase / PF_PHASE appends K = predicted phase-residual shot count.
-    // P(run phase-clean) = 2^-K, so K==0 is a guaranteed phase pass.
+    // --phase / PF_PHASE appends K for ranking classically clean survivors.
+    // K is not a phase pass/fail prediction and never rejects a nonce.
     let show_phase = std::env::var_os("PF_PHASE").is_some();
     let results: Mutex<(std::collections::BTreeMap<u64, (usize, usize)>, u64)> =
         Mutex::new((std::collections::BTreeMap::new(), from));

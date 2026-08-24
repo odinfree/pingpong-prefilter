@@ -124,11 +124,13 @@ def check_source_structure(rust_source: str, cuda_source: str) -> None:
     assert cuda_point_add.count("coord_sub_circuit(") == 3
     assert cuda_point_add.count("coord_rsub_circuit(") == 1
 
-    # The generic correction must not import the historical circuit geometry.
-    assert 'env_usize("SUB4_PP_ROUNDS_MUL", rounds_div - 2)' in rust_source
-    assert 'env_usize("SUB4_PP_REPLAY_FOLD_WINDOW", 54)' in rust_source
-    assert "const BREAK_1: usize = 40;" in rust_source
-    assert "const VALIDATED_OPS: usize = 13_324_385;" in rust_source
+    # Coordinate folds stay independent of the CPU model's generated geometry;
+    # CUDA remains on the legacy schedule until its own source-binding task.
+    assert 'include!("pingpong_binding.rs")' in rust_source
+    assert "fn from_binding() -> Self" in rust_source
+    assert "fold_div: bound::FOLD_DIV as u32" in rust_source
+    assert "fold_mul: bound::FOLD_MUL as u32" in rust_source
+    assert "const VALIDATED_OPS: usize = 12_553_305;" in rust_source
     assert 'env_usize("SUB4_PP_ROUNDS_MUL", m.rounds_div - 2)' in cuda_source
     assert 'env_usize("SUB4_PP_REPLAY_FOLD_WINDOW", 54)' in cuda_source
     assert "const int BREAK_1=40" in cuda_source
