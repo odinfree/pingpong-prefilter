@@ -1,0 +1,930 @@
+#!/usr/bin/env python3
+"""Collect a sealed exact-522 CPU/trusted-evaluator parity fixture twice."""
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import stat
+import subprocess
+import tempfile
+import time
+from collections import Counter
+from pathlib import Path
+from typing import Iterable
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE_COMMIT = "522d00296ab014b0f4d128915b53851516f17f4d"
+SOURCE_TREE = "eab2326ce33549eceeb5c10aa64eae33f148b0ac"
+PREDECLARATION_COMMIT = "a635dace26df54bbea77de5d5bd95e41c311fac1"
+ROUNDS_DIV = 694
+ROUNDS_MUL = 693
+N_OPS = 12_553_305
+OPS_SIZE = 45_725_252
+OPS_SHA256 = "a4995dc4be4b7b314853d379941141b3b5753110412c07e8a2bc5d097d218ed1"
+CHECKPOINT_SIZE = 8_086
+CHECKPOINT_SHA256 = "d8a7179adefae378ce27cfdd1355078378b5457e720c481764309934ac07d22e"
+BINDING_SHA256 = "82c6e68ef58a3420cda948da9c4125bfb2fadd757221d4d4299ad087cc2e3c12"
+NONCE_SHA256 = "cbc0eaa39a4369482483d03b1bf1a8db0f2b6453aa2eeccc2c839ba428253eee"
+
+EXACT_CHALLENGE = Path(
+    "/Users/odin/Documents/coding with codin/ecdsafail-522-profile-codex"
+)
+EXACT_NONCES = ROOT / "tests/fixtures/522d002-694-693-nonces.txt"
+EXACT_OUTPUT = ROOT / "tests/fixtures/522d002-694-693-parity.tsv"
+EXACT_OPS = Path("/tmp/pingpong-task3-ops.qofsxc/ops.bin")
+EXACT_CHECKPOINT = Path("/tmp/pingpong-task3-ops.qofsxc/exact-v2.ckp")
+
+EXPECTED_NONCES = (
+    *range(15),
+    82505456522172,
+    *range(1_000_000_000, 1_000_000_016),
+)
+EXPECTED_NONCE_BYTES = (
+    "\n".join(str(nonce) for nonce in EXPECTED_NONCES) + "\n"
+).encode("ascii")
+TSV_COLUMNS = (
+    "set",
+    "nonce",
+    "cpu_classical",
+    "eval_classical",
+    "eval_phase",
+    "eval_ancilla",
+    "avg_t",
+    "status",
+)
+OWNED_PATH_HASHES = {
+    "Cargo.toml": "2d58635bb729a3bb7e04cf1cf4ce1fda28096b98dcc23754520c645d32290b8a",
+    "Cargo.lock": "a898022e584c7bba293bc5c459c7a02bcd88c498e9b2013c1498ee66df5ab7e2",
+    "src/bin/pingpong_filter.rs": "19be3f82b95c07978ec529d03562c483aa22b117691cf514624fbbfe9f3d46f8",
+    "src/bin/pingpong_binding.rs": BINDING_SHA256,
+}
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(file_path: Path) -> str:
+    digest = hashlib.sha256()
+    with file_path.open("rb") as source:
+        while block := source.read(1 << 20):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def exact_env(*, nonce: int | None = None) -> dict[str, str]:
+    environment = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", "/tmp"),
+        "SUB4_PP_ROUNDS": str(ROUNDS_DIV),
+        "SUB4_PP_ROUNDS_MUL": str(ROUNDS_MUL),
+    }
+    if nonce is not None:
+        environment["SUB4_PINGPONG_TAIL_NONCE"] = str(nonce)
+    return environment
+
+
+def git_bytes(repository: Path, *arguments: str) -> bytes:
+    run = subprocess.run(
+        ["git", "-C", str(repository), *arguments],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if run.returncode != 0:
+        raise RuntimeError(
+            f"git {' '.join(arguments)} failed: {run.stderr.decode(errors='replace').strip()}"
+        )
+    return run.stdout
+
+
+def git_text(repository: Path, *arguments: str) -> str:
+    return git_bytes(repository, *arguments).decode("utf-8").strip()
+
+
+def git_paths(repository: Path, *arguments: str) -> set[str]:
+    return {
+        os.fsdecode(item)
+        for item in git_bytes(repository, *arguments).split(b"\0")
+        if item
+    }
+
+
+def load_nonce_population(nonce_file: Path) -> tuple[int, ...]:
+    data = nonce_file.read_bytes()
+    if data != EXPECTED_NONCE_BYTES:
+        raise RuntimeError("nonce fixture bytes/order differ from the predeclaration")
+    if sha256_bytes(data) != NONCE_SHA256:
+        raise RuntimeError("nonce fixture SHA-256 differs from the predeclaration")
+    nonces = tuple(int(line) for line in data.decode("ascii").splitlines())
+    if nonces != EXPECTED_NONCES or len(set(nonces)) != 32:
+        raise RuntimeError("nonce fixture population/split is noncanonical")
+    return nonces
+
+
+def validate_predeclaration(nonce_file: Path) -> None:
+    if git_text(ROOT, "rev-parse", f"{PREDECLARATION_COMMIT}^{{commit}}") != PREDECLARATION_COMMIT:
+        raise RuntimeError("predeclaration commit is unavailable")
+    ancestry = subprocess.run(
+        ["git", "-C", str(ROOT), "merge-base", "--is-ancestor", PREDECLARATION_COMMIT, "HEAD"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if ancestry.returncode != 0:
+        raise RuntimeError("predeclaration commit is not an ancestor of Task5 HEAD")
+    relative = nonce_file.resolve().relative_to(ROOT).as_posix()
+    committed = git_bytes(ROOT, "show", f"{PREDECLARATION_COMMIT}:{relative}")
+    if committed != EXPECTED_NONCE_BYTES or nonce_file.read_bytes() != committed:
+        raise RuntimeError("working nonce fixture differs from the committed predeclaration")
+    parent_has_fixture = subprocess.run(
+        ["git", "-C", str(ROOT), "cat-file", "-e", f"{PREDECLARATION_COMMIT}^:{relative}"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if parent_has_fixture.returncode == 0:
+        raise RuntimeError("nonce fixture predates the declared predeclaration commit")
+
+
+class LedgerSnapshot:
+    """Restorable results.tsv bytes and metadata (excluding non-restorable ctime)."""
+
+    def __init__(
+        self,
+        ledger: Path,
+        data: bytes,
+        *,
+        device: int,
+        inode: int,
+        links: int,
+        mode: int,
+        uid: int,
+        gid: int,
+        atime_ns: int,
+        mtime_ns: int,
+        flags: int | None,
+    ) -> None:
+        self.ledger = ledger
+        self.data = data
+        self.device = device
+        self.inode = inode
+        self.links = links
+        self.mode = mode
+        self.uid = uid
+        self.gid = gid
+        self.atime_ns = atime_ns
+        self.mtime_ns = mtime_ns
+        self.flags = flags
+
+    @classmethod
+    def capture(cls, ledger: Path) -> "LedgerSnapshot":
+        ledger = ledger.resolve()
+        before = ledger.stat(follow_symlinks=False)
+        if not stat.S_ISREG(before.st_mode):
+            raise RuntimeError(f"results ledger is not a regular file: {ledger}")
+        data = ledger.read_bytes()
+        os.utime(ledger, ns=(before.st_atime_ns, before.st_mtime_ns), follow_symlinks=False)
+        return cls(
+            ledger,
+            data,
+            device=before.st_dev,
+            inode=before.st_ino,
+            links=before.st_nlink,
+            mode=stat.S_IMODE(before.st_mode),
+            uid=before.st_uid,
+            gid=before.st_gid,
+            atime_ns=before.st_atime_ns,
+            mtime_ns=before.st_mtime_ns,
+            flags=getattr(before, "st_flags", None),
+        )
+
+    def metadata(self) -> dict[str, int | str | None]:
+        return {
+            "path": str(self.ledger),
+            "sha256": sha256_bytes(self.data),
+            "size": len(self.data),
+            "device": self.device,
+            "inode": self.inode,
+            "links": self.links,
+            "mode": f"{self.mode:04o}",
+            "uid": self.uid,
+            "gid": self.gid,
+            "atime_ns": self.atime_ns,
+            "mtime_ns": self.mtime_ns,
+            "flags": self.flags,
+        }
+
+    def differences(self, actual: "LedgerSnapshot") -> list[str]:
+        fields = (
+            "data",
+            "device",
+            "inode",
+            "links",
+            "mode",
+            "uid",
+            "gid",
+            "atime_ns",
+            "mtime_ns",
+            "flags",
+        )
+        return [name for name in fields if getattr(self, name) != getattr(actual, name)]
+
+    def assert_matches(self) -> None:
+        actual = LedgerSnapshot.capture(self.ledger)
+        differences = self.differences(actual)
+        if "atime_ns" in differences:
+            # Access time is changed by integrity readers and may be updated by
+            # a delayed filesystem indexer. It is fully restorable, unlike
+            # content/identity drift, so repair it before the hard comparison.
+            os.utime(
+                self.ledger,
+                ns=(self.atime_ns, actual.mtime_ns),
+                follow_symlinks=False,
+            )
+            actual = LedgerSnapshot.capture(self.ledger)
+            differences = self.differences(actual)
+        if differences:
+            raise RuntimeError(f"results.tsv drifted: {', '.join(differences)}")
+
+    def restore(self) -> None:
+        identity_drift = False
+        current_data: bytes | None = None
+        try:
+            current = self.ledger.stat(follow_symlinks=False)
+            identity_drift = (current.st_dev, current.st_ino) != (self.device, self.inode)
+            current_data = self.ledger.read_bytes()
+        except FileNotFoundError:
+            identity_drift = True
+
+        self.ledger.parent.mkdir(parents=True, exist_ok=True)
+        content_changed = current_data != self.data
+        if content_changed:
+            with self.ledger.open("r+b" if self.ledger.exists() else "wb") as output:
+                output.seek(0)
+                output.write(self.data)
+                output.truncate()
+                output.flush()
+                os.fsync(output.fileno())
+        restored_stat = self.ledger.stat(follow_symlinks=False)
+        if stat.S_IMODE(restored_stat.st_mode) != self.mode:
+            os.chmod(self.ledger, self.mode, follow_symlinks=False)
+            restored_stat = self.ledger.stat(follow_symlinks=False)
+        if (restored_stat.st_uid, restored_stat.st_gid) != (self.uid, self.gid):
+            os.chown(self.ledger, self.uid, self.gid, follow_symlinks=False)
+        if self.flags is not None and getattr(restored_stat, "st_flags", None) != self.flags:
+            if not hasattr(os, "chflags"):
+                raise RuntimeError("results.tsv flags drifted and os.chflags is unavailable")
+            os.chflags(self.ledger, self.flags, follow_symlinks=False)
+        os.utime(
+            self.ledger,
+            ns=(self.atime_ns, self.mtime_ns),
+            follow_symlinks=False,
+        )
+        if identity_drift:
+            directory_descriptor = os.open(self.ledger.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory_descriptor)
+            finally:
+                os.close(directory_descriptor)
+
+        actual = LedgerSnapshot.capture(self.ledger)
+        differences = self.differences(actual)
+        if identity_drift and "inode" not in differences:
+            differences.append("inode was replaced during evaluation")
+        if differences:
+            raise RuntimeError(
+                f"failed to restore exact results.tsv bytes/metadata: {', '.join(differences)}"
+            )
+
+
+def with_restored_ledger(snapshot: LedgerSnapshot, action):
+    """Run an action that may stat/read the ledger, then restore it exactly."""
+    try:
+        return action()
+    finally:
+        snapshot.restore()
+
+
+def one_metric(label: str, pattern: str, output: str) -> str:
+    matches = re.findall(pattern, output)
+    if len(matches) != 1:
+        raise RuntimeError(f"expected exactly one {label} metric, found {len(matches)}")
+    return matches[0]
+
+
+def parse_evaluator_row(
+    output: str,
+    before: bytes,
+    after: bytes,
+    returncode: int,
+) -> dict[str, str]:
+    if not after.startswith(before):
+        raise RuntimeError("results.tsv changed outside a canonical append")
+    appended = after[len(before) :]
+    if not appended or not appended.endswith(b"\n") or appended.count(b"\n") != 1:
+        raise RuntimeError("evaluator must append exactly one LF-terminated results row")
+    if b"\r" in appended:
+        raise RuntimeError("evaluator appended a noncanonical CR byte")
+    try:
+        fields = appended[:-1].decode("ascii").split("\t")
+    except UnicodeDecodeError as error:
+        raise RuntimeError("evaluator appended a non-ASCII results row") from error
+    if len(fields) != 8:
+        raise RuntimeError(f"evaluator results row has {len(fields)} fields, expected 8")
+    timestamp, commit, avg_t, avg_cliff, qubits, n_ops, correct, _note = fields
+    canonical_fields = {
+        "timestamp": (timestamp, r"[0-9]{1,20}"),
+        "commit": (commit, r"(?:[0-9a-f]{7,40}|nogit)"),
+        "average Toffoli": (avg_t, r"[0-9]+\.[0-9]{3}"),
+        "average Clifford": (avg_cliff, r"[0-9]+\.[0-9]{3}"),
+        "qubits": (qubits, r"[0-9]+"),
+        "operation count": (n_ops, r"[0-9]+"),
+        "correct": (correct, r"(?:OK|FAIL)"),
+    }
+    for label, (value, pattern) in canonical_fields.items():
+        if re.fullmatch(pattern, value) is None:
+            raise RuntimeError(f"noncanonical evaluator {label} field: {value!r}")
+    if int(n_ops) != N_OPS:
+        raise RuntimeError(f"evaluator row operation count {n_ops} != {N_OPS}")
+
+    classical = one_metric(
+        "classical", r"classical mismatches\s*:\s*([0-9]+)", output
+    )
+    phase = one_metric(
+        "phase", r"phase-garbage batches\s*:\s*([0-9]+)", output
+    )
+    ancilla = one_metric(
+        "ancilla", r"ancilla-garbage batches\s*:\s*([0-9]+)", output
+    )
+    output_average = re.findall(r"avg executed Toffoli\s*:\s*([0-9]+\.[0-9]{3})", output)
+    if len(output_average) > 1:
+        raise RuntimeError("expected at most one stdout average Toffoli metric")
+    if output_average and output_average[0] != avg_t:
+        raise RuntimeError("stdout and results.tsv average Toffoli disagree")
+
+    ok_markers = output.count("=== experiment OK ===")
+    fail_markers = output.count("!! correctness FAILED:")
+    if returncode == 0:
+        if correct != "OK" or ok_markers != 1 or fail_markers != 0:
+            raise RuntimeError("successful evaluator status is internally inconsistent")
+    elif returncode == 1:
+        if correct != "FAIL" or ok_markers != 0 or fail_markers != 1:
+            raise RuntimeError("dirty evaluator status is internally inconsistent")
+    else:
+        raise RuntimeError(f"evaluator returned infrastructure status {returncode}")
+    return {
+        "eval_classical": classical,
+        "eval_phase": phase,
+        "eval_ancilla": ancilla,
+        "avg_t": avg_t,
+        "status": correct,
+    }
+
+
+def trusted_evaluator_row(
+    challenge: Path,
+    nonce: int,
+    evaluator: Path,
+    expected_ledger: LedgerSnapshot,
+    working_directory: Path | None = None,
+) -> dict[str, str]:
+    if working_directory is None:
+        with tempfile.TemporaryDirectory(prefix="pf-parity-eval-") as temporary:
+            return trusted_evaluator_row(
+                challenge,
+                nonce,
+                evaluator,
+                expected_ledger,
+                Path(temporary),
+            )
+
+    ledger = challenge / "results.tsv"
+    if ledger.resolve() != expected_ledger.ledger:
+        raise RuntimeError("trusted evaluator ledger path differs from the snapshot")
+    expected_ledger.assert_matches()
+    run: subprocess.CompletedProcess[str] | None = None
+    post_bytes: bytes | None = None
+    execution_error: BaseException | None = None
+    restore_error: BaseException | None = None
+    try:
+        run = subprocess.run(
+            [str(evaluator), f"--note=task5-parity-{nonce}"],
+            cwd=working_directory,
+            env=exact_env(nonce=nonce),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        post_bytes = ledger.read_bytes()
+    except BaseException as error:
+        execution_error = error
+    finally:
+        try:
+            expected_ledger.restore()
+        except BaseException as error:
+            restore_error = error
+    if restore_error is not None:
+        raise RuntimeError(f"results.tsv restoration failed: {restore_error}") from restore_error
+    if execution_error is not None:
+        raise RuntimeError(f"trusted evaluator execution failed: {execution_error}") from execution_error
+    if run is None or post_bytes is None:
+        raise RuntimeError("trusted evaluator produced no inspectable result")
+    combined = run.stdout + "\n" + run.stderr
+    return parse_evaluator_row(combined, expected_ledger.data, post_bytes, run.returncode)
+
+
+def parse_cpu_rows(output: str, expected_nonces: Iterable[int]) -> dict[int, int]:
+    expected = tuple(expected_nonces)
+    rows: dict[int, int] = {}
+    for line_number, line in enumerate(output.splitlines(), start=1):
+        fields = line.split()
+        if len(fields) != 2 or any(re.fullmatch(r"[0-9]+", field) is None for field in fields):
+            raise RuntimeError(f"malformed CPU row {line_number}: {line!r}")
+        nonce, count = map(int, fields)
+        if nonce in rows:
+            raise RuntimeError(f"duplicate CPU nonce {nonce}")
+        rows[nonce] = count
+    if set(rows) != set(expected) or len(rows) != len(expected):
+        raise RuntimeError("CPU nonce join does not exactly match the predeclaration")
+    return rows
+
+
+def validate_regular_file(
+    file_path: Path,
+    *,
+    expected_size: int | None = None,
+    expected_sha256: str | None = None,
+    executable: bool = False,
+) -> dict[str, str | int]:
+    resolved = file_path.resolve(strict=True)
+    metadata = resolved.stat()
+    if not stat.S_ISREG(metadata.st_mode):
+        raise RuntimeError(f"not a regular file: {resolved}")
+    if executable and not os.access(resolved, os.X_OK):
+        raise RuntimeError(f"not executable: {resolved}")
+    if expected_size is not None and metadata.st_size != expected_size:
+        raise RuntimeError(f"bad size for {resolved}: {metadata.st_size} != {expected_size}")
+    digest = sha256_file(resolved)
+    if expected_sha256 is not None and digest != expected_sha256:
+        raise RuntimeError(f"bad SHA-256 for {resolved}: {digest} != {expected_sha256}")
+    return {"path": str(resolved), "size": metadata.st_size, "sha256": digest}
+
+
+def validate_challenge(challenge: Path) -> dict[str, str]:
+    if challenge.resolve() != EXACT_CHALLENGE.resolve():
+        raise RuntimeError(f"challenge must be the exact diagnostic checkout {EXACT_CHALLENGE}")
+    if git_text(challenge, "rev-parse", "HEAD^{commit}") != SOURCE_COMMIT:
+        raise RuntimeError("challenge source commit drifted")
+    if git_text(challenge, "rev-parse", "HEAD^{tree}") != SOURCE_TREE:
+        raise RuntimeError("challenge source tree drifted")
+    if (challenge / ".pingpong-filter-installing").exists():
+        raise RuntimeError("incomplete pingpong-filter installation marker exists")
+
+    unstaged = git_paths(challenge, "diff", "--name-only", "-z")
+    staged = git_paths(challenge, "diff", "--cached", "--name-only", "-z")
+    untracked = git_paths(challenge, "ls-files", "--others", "--exclude-standard", "-z")
+    if unstaged != {"Cargo.toml", "Cargo.lock"}:
+        raise RuntimeError(f"unexpected challenge unstaged paths: {sorted(unstaged)}")
+    if staged:
+        raise RuntimeError(f"unexpected challenge staged paths: {sorted(staged)}")
+    expected_untracked = {
+        "src/bin/pingpong_filter.rs",
+        "src/bin/pingpong_binding.rs",
+    }
+    if untracked != expected_untracked:
+        raise RuntimeError(f"unexpected challenge untracked paths: {sorted(untracked)}")
+
+    actual_hashes: dict[str, str] = {}
+    for relative, expected_digest in OWNED_PATH_HASHES.items():
+        file_path = challenge / relative
+        digest = sha256_file(file_path)
+        if digest != expected_digest:
+            raise RuntimeError(
+                f"installer-owned bytes drifted at {relative}: {digest} != {expected_digest}"
+            )
+        actual_hashes[relative] = digest
+    return actual_hashes
+
+
+def inspect_checkpoint(filter_binary: Path, ops_bin: Path, checkpoint: Path) -> None:
+    run = subprocess.run(
+        [
+            str(filter_binary),
+            "--ops-bin",
+            str(ops_bin),
+            "--inspect-checkpoint",
+            str(checkpoint),
+        ],
+        env=exact_env(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    if run.returncode != 0:
+        raise RuntimeError(
+            f"checkpoint inspection failed:\nstdout={run.stdout}\nstderr={run.stderr}"
+        )
+    required = (
+        "checkpoint=ok\n",
+        f"n_ops={N_OPS}\n",
+        f"source_commit={SOURCE_COMMIT}\n",
+        f"source_tree={SOURCE_TREE}\n",
+        f"binding_sha256={BINDING_SHA256}\n",
+        f"ops_bin_sha256={OPS_SHA256}\n",
+        "rounds=694/693\n",
+        "folds=54/53\n",
+        "domains=54/53/58/66\n",
+        "flag_chunk=22/22\n",
+        "width_lengths=694/693\n",
+    )
+    for line in required:
+        if run.stdout.count(line) != 1:
+            raise RuntimeError(f"checkpoint inspection omitted or duplicated {line.strip()!r}")
+    if run.stderr:
+        raise RuntimeError(f"checkpoint inspection emitted stderr: {run.stderr}")
+
+
+def authority_snapshot(
+    challenge: Path,
+    filter_binary: Path,
+    builder: Path,
+    evaluator: Path,
+    ops_bin: Path,
+    checkpoint: Path,
+    nonce_file: Path,
+) -> dict[str, object]:
+    owned_paths = validate_challenge(challenge)
+    load_nonce_population(nonce_file)
+    executables = {
+        "build_circuit": validate_regular_file(builder, executable=True),
+        "eval_circuit": validate_regular_file(evaluator, executable=True),
+        "pingpong_filter": validate_regular_file(filter_binary, executable=True),
+    }
+    release_directories = {Path(item["path"]).parent for item in executables.values()}
+    if len(release_directories) != 1:
+        raise RuntimeError("builder, evaluator, and CPU filter are not from one release build")
+    ops_identity = validate_regular_file(
+        ops_bin,
+        expected_size=OPS_SIZE,
+        expected_sha256=OPS_SHA256,
+    )
+    checkpoint_identity = validate_regular_file(
+        checkpoint,
+        expected_size=CHECKPOINT_SIZE,
+        expected_sha256=CHECKPOINT_SHA256,
+    )
+    inspect_checkpoint(filter_binary, ops_bin, checkpoint)
+    return {
+        "owned_paths": owned_paths,
+        "executables": executables,
+        "ops_bin": ops_identity,
+        "checkpoint": checkpoint_identity,
+        "nonce_fixture": validate_regular_file(
+            nonce_file,
+            expected_size=len(EXPECTED_NONCE_BYTES),
+            expected_sha256=NONCE_SHA256,
+        ),
+    }
+
+
+def run_cpu_filter(
+    filter_binary: Path,
+    ops_bin: Path,
+    nonce_file: Path,
+    nonces: tuple[int, ...],
+    jobs: int,
+) -> dict[int, int]:
+    run = subprocess.run(
+        [
+            str(filter_binary),
+            "--ops-bin",
+            str(ops_bin),
+            "--nonces",
+            str(nonce_file),
+            "--jobs",
+            str(jobs),
+        ],
+        env=exact_env(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    if run.returncode != 0:
+        raise RuntimeError(
+            f"CPU filter failed:\nstdout={run.stdout}\nstderr={run.stderr}"
+        )
+    if run.stderr:
+        raise RuntimeError(f"CPU filter emitted stderr: {run.stderr}")
+    return parse_cpu_rows(run.stdout, nonces)
+
+
+def run_builder(builder: Path, nonce: int, working_directory: Path) -> Path:
+    run = subprocess.run(
+        [str(builder)],
+        cwd=working_directory,
+        env=exact_env(nonce=nonce),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    if run.returncode != 0:
+        raise RuntimeError(
+            f"builder failed for nonce {nonce}:\nstdout={run.stdout}\nstderr={run.stderr}"
+        )
+    emitted = re.findall(r"emitted ops\s*:\s*([0-9]+)", run.stdout)
+    if emitted != [str(N_OPS)] or run.stdout.count("=== build_circuit OK ===") != 1:
+        raise RuntimeError(f"builder output is noncanonical for nonce {nonce}")
+    if run.stderr:
+        raise RuntimeError(f"builder emitted stderr for nonce {nonce}: {run.stderr}")
+    contents = {entry.name for entry in working_directory.iterdir()}
+    if contents != {"ops.bin"}:
+        raise RuntimeError(f"builder working directory contains unexpected entries: {contents}")
+    built_ops = working_directory / "ops.bin"
+    with built_ops.open("rb") as source:
+        header = source.read(16)
+    if len(header) != 16 or header[:8] != b"QECCOPSZ":
+        raise RuntimeError(f"builder emitted bad ops header for nonce {nonce}")
+    count = int.from_bytes(header[8:], "little")
+    if count != N_OPS:
+        raise RuntimeError(f"builder emitted {count} ops for nonce {nonce}, expected {N_OPS}")
+    if nonce == 82505456522172:
+        validate_regular_file(
+            built_ops,
+            expected_size=OPS_SIZE,
+            expected_sha256=OPS_SHA256,
+        )
+    return built_ops
+
+
+def collect_pass(
+    pass_number: int,
+    challenge: Path,
+    filter_binary: Path,
+    builder: Path,
+    evaluator: Path,
+    ops_bin: Path,
+    nonce_file: Path,
+    nonces: tuple[int, ...],
+    ledger_snapshot: LedgerSnapshot,
+    jobs: int,
+) -> list[dict[str, str]]:
+    cpu_rows = run_cpu_filter(filter_binary, ops_bin, nonce_file, nonces, jobs)
+    rows: list[dict[str, str]] = []
+    started = time.monotonic()
+    for index, nonce in enumerate(nonces):
+        ledger_snapshot.assert_matches()
+        with tempfile.TemporaryDirectory(prefix="pf-parity-") as temporary:
+            working_directory = Path(temporary)
+            run_builder(builder, nonce, working_directory)
+            trusted = trusted_evaluator_row(
+                challenge,
+                nonce,
+                evaluator,
+                ledger_snapshot,
+                working_directory,
+            )
+            if {entry.name for entry in working_directory.iterdir()} != {"ops.bin"}:
+                raise RuntimeError("trusted evaluator created unexpected working-directory state")
+        cpu_classical = cpu_rows[nonce]
+        if cpu_classical != int(trusted["eval_classical"]):
+            raise RuntimeError(
+                f"CPU/evaluator classical mismatch for nonce {nonce}: "
+                f"{cpu_classical} != {trusted['eval_classical']}"
+            )
+        row = {
+            "set": "development" if index < 16 else "heldout",
+            "nonce": str(nonce),
+            "cpu_classical": str(cpu_classical),
+            **trusted,
+        }
+        rows.append(row)
+        if (index + 1) % 8 == 0 or index + 1 == len(nonces):
+            elapsed = time.monotonic() - started
+            print(
+                f"pass={pass_number} rows={index + 1}/{len(nonces)} "
+                f"elapsed_seconds={elapsed:.3f}",
+                flush=True,
+            )
+    ledger_snapshot.assert_matches()
+    inherited = rows[15]
+    inherited_evidence = (
+        inherited["eval_classical"],
+        inherited["eval_phase"],
+        inherited["eval_ancilla"],
+        inherited["avg_t"],
+    )
+    if inherited_evidence != ("17", "12", "0", "908692.614"):
+        raise RuntimeError(f"inherited negative control drifted: {inherited_evidence}")
+    return rows
+
+
+def canonical_tsv(rows: list[dict[str, str]]) -> bytes:
+    lines = ["\t".join(TSV_COLUMNS)]
+    for row in rows:
+        if set(row) != set(TSV_COLUMNS):
+            raise RuntimeError(f"parity row has noncanonical columns: {sorted(row)}")
+        values = [row[column] for column in TSV_COLUMNS]
+        if any("\t" in value or "\n" in value or "\r" in value for value in values):
+            raise RuntimeError("parity row contains a noncanonical control character")
+        lines.append("\t".join(values))
+    return ("\n".join(lines) + "\n").encode("ascii")
+
+
+def canonical_manifest(
+    rows: list[dict[str, str]],
+    tsv: bytes,
+    authority: dict[str, object],
+    ledger: LedgerSnapshot,
+) -> bytes:
+    triples = Counter(
+        f"{row['eval_classical']}/{row['eval_phase']}/{row['eval_ancilla']}"
+        for row in rows
+    )
+    statuses = Counter(row["status"] for row in rows)
+    inherited = rows[15]
+    manifest = {
+        "schema": "pingpong-parity-v1",
+        "predeclaration_commit": PREDECLARATION_COMMIT,
+        "source_commit": SOURCE_COMMIT,
+        "source_tree": SOURCE_TREE,
+        "geometry": {"rounds_div": ROUNDS_DIV, "rounds_mul": ROUNDS_MUL},
+        "collections": 2,
+        "row_count": len(rows),
+        "development_rows": 16,
+        "heldout_rows": 16,
+        "cpu_evaluator_equalities": sum(
+            row["cpu_classical"] == row["eval_classical"] for row in rows
+        ),
+        "evaluator_triples": dict(sorted(triples.items())),
+        "statuses": dict(sorted(statuses.items())),
+        "negative_control": {
+            "nonce": inherited["nonce"],
+            "classical": inherited["eval_classical"],
+            "phase": inherited["eval_phase"],
+            "ancilla": inherited["eval_ancilla"],
+            "avg_t": inherited["avg_t"],
+            "status": inherited["status"],
+        },
+        "ops_bin": authority["ops_bin"],
+        "checkpoint": authority["checkpoint"],
+        "nonce_fixture": authority["nonce_fixture"],
+        "owned_paths": authority["owned_paths"],
+        "executables": authority["executables"],
+        "ledger_original": ledger.metadata(),
+        "ledger_restored": True,
+        "tsv_columns": list(TSV_COLUMNS),
+        "tsv_sha256": sha256_bytes(tsv),
+    }
+    return (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode("ascii")
+
+
+def atomic_write(destination: Path, data: bytes) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{destination.name}.task5-",
+        dir=destination.parent,
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "wb") as output:
+            output.write(data)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, destination)
+        directory_descriptor = os.open(destination.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory_descriptor)
+        finally:
+            os.close(directory_descriptor)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--challenge", type=Path, required=True)
+    parser.add_argument("--filter", dest="filter_binary", type=Path, required=True)
+    parser.add_argument("--builder", type=Path)
+    parser.add_argument("--evaluator", type=Path)
+    parser.add_argument("--ops-bin", type=Path, default=EXACT_OPS)
+    parser.add_argument("--checkpoint", type=Path, default=EXACT_CHECKPOINT)
+    parser.add_argument("--nonces", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--jobs", type=int, default=12)
+    return parser.parse_args()
+
+
+def main() -> None:
+    arguments = parse_args()
+    challenge = arguments.challenge.resolve()
+    filter_binary = arguments.filter_binary.resolve()
+    builder = (arguments.builder or filter_binary.with_name("build_circuit")).resolve()
+    evaluator = (arguments.evaluator or filter_binary.with_name("eval_circuit")).resolve()
+    ops_bin = arguments.ops_bin.resolve()
+    checkpoint = arguments.checkpoint.resolve()
+    nonce_file = arguments.nonces.resolve()
+    output = arguments.output.resolve()
+    manifest_output = output.with_suffix(".manifest.json")
+
+    if nonce_file != EXACT_NONCES.resolve():
+        raise RuntimeError(f"nonce file must be the predeclared fixture {EXACT_NONCES}")
+    if output != EXACT_OUTPUT.resolve():
+        raise RuntimeError(f"output must be the exact Task5 fixture {EXACT_OUTPUT}")
+    if ops_bin != EXACT_OPS.resolve() or checkpoint != EXACT_CHECKPOINT.resolve():
+        raise RuntimeError("ops/checkpoint paths differ from the exact Task3 authorities")
+    if not 1 <= arguments.jobs <= 64:
+        raise RuntimeError("--jobs must be in 1..64")
+
+    nonces = load_nonce_population(nonce_file)
+    validate_predeclaration(nonce_file)
+    ledger_file = challenge / "results.tsv"
+    total_started = time.monotonic()
+    with ledger_file.open("rb") as ledger_lock:
+        fcntl.flock(ledger_lock.fileno(), fcntl.LOCK_EX)
+        ledger = LedgerSnapshot.capture(ledger_file)
+        initial_authority = with_restored_ledger(
+            ledger,
+            lambda: authority_snapshot(
+                challenge,
+                filter_binary,
+                builder,
+                evaluator,
+                ops_bin,
+                checkpoint,
+                nonce_file,
+            ),
+        )
+        first_rows = collect_pass(
+            1,
+            challenge,
+            filter_binary,
+            builder,
+            evaluator,
+            ops_bin,
+            nonce_file,
+            nonces,
+            ledger,
+            arguments.jobs,
+        )
+        first_tsv = canonical_tsv(first_rows)
+        first_manifest = canonical_manifest(first_rows, first_tsv, initial_authority, ledger)
+        second_rows = collect_pass(
+            2,
+            challenge,
+            filter_binary,
+            builder,
+            evaluator,
+            ops_bin,
+            nonce_file,
+            nonces,
+            ledger,
+            arguments.jobs,
+        )
+        second_tsv = canonical_tsv(second_rows)
+        second_manifest = canonical_manifest(second_rows, second_tsv, initial_authority, ledger)
+        if first_tsv != second_tsv:
+            raise RuntimeError("second trusted collection produced different TSV bytes")
+        if first_manifest != second_manifest:
+            raise RuntimeError("second trusted collection produced different manifest bytes")
+        final_authority = with_restored_ledger(
+            ledger,
+            lambda: authority_snapshot(
+                challenge,
+                filter_binary,
+                builder,
+                evaluator,
+                ops_bin,
+                checkpoint,
+                nonce_file,
+            ),
+        )
+        if final_authority != initial_authority:
+            raise RuntimeError("source/artifact/executable authorities drifted during collection")
+        ledger.assert_matches()
+        atomic_write(output, first_tsv)
+        atomic_write(manifest_output, first_manifest)
+        ledger.assert_matches()
+        fcntl.flock(ledger_lock.fileno(), fcntl.LOCK_UN)
+
+    elapsed = time.monotonic() - total_started
+    print("collection=ok")
+    print(f"rows={len(first_rows)}")
+    print("cpu_evaluator_equalities=32")
+    print("double_collection=byte-identical")
+    print("ledger_restored=exact")
+    print(f"tsv_sha256={sha256_bytes(first_tsv)}")
+    print(f"manifest_sha256={sha256_bytes(first_manifest)}")
+    print(f"elapsed_seconds={elapsed:.3f}")
+
+
+if __name__ == "__main__":
+    main()
