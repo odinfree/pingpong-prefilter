@@ -19,7 +19,7 @@ fi
 
 ARCH="${ARCH:-sm_89}"
 OUT="${OUT:-pingpong_gpu}"
-NVCC_FLAGS="-arch=$ARCH -O3 -lineinfo -Xptxas -v -Xptxas -O3 -allow-unsupported-compiler ${NVCC_EXTRA:-}"
+NVCC_FLAGS="-std=c++17 -arch=$ARCH -O3 -lineinfo -Xptxas -v -Xptxas -O3 -allow-unsupported-compiler ${NVCC_EXTRA:-}"
 
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*)

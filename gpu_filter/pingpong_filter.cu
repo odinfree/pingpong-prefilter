@@ -56,6 +56,7 @@ static const char EXACT_BINDING_SHA256[] = "82c6e68ef58a3420cda948da9c4125bfb2fa
 static const char EXACT_OPS_SHA256[] = "a4995dc4be4b7b314853d379941141b3b5753110412c07e8a2bc5d097d218ed1";
 static const char EXACT_CHECKPOINT_SHA256[] = "d8a7179adefae378ce27cfdd1355078378b5457e720c481764309934ac07d22e";
 static const u64 EXACT_N_OPS = 12553305ULL;
+static const u64 EXACT_NONCE_DOMAIN = 1ULL << 48;
 
 struct CheckpointV2 {
     u64 n_ops, residual_len, rounds_div, rounds_mul;
@@ -67,6 +68,55 @@ struct CheckpointV2 {
     std::array<u64, 25> state{};
     std::array<u8, RATE> residual{};
     std::array<u8, TAIL_OPS * ABSORB_BPO> tail{};
+};
+
+static u64 parse_decimal_u64(const char *name, const char *raw) {
+    if (!raw || !*raw) throw std::runtime_error(std::string(name) + " needs an integer");
+    u64 value = 0;
+    for (const char *p = raw; *p; ++p) {
+        if (*p < '0' || *p > '9') throw std::runtime_error(std::string("bad ") + name + " value");
+        unsigned digit = (unsigned)(*p - '0');
+        if (value > (ULLONG_MAX - digit) / 10ULL)
+            throw std::runtime_error(std::string(name) + " value is too large");
+        value = value * 10ULL + digit;
+    }
+    return value;
+}
+
+static void validate_nonce_range(u64 from, u64 to) {
+    if (to < from) throw std::runtime_error("nonce range ends before it starts");
+    if (from >= EXACT_NONCE_DOMAIN || to >= EXACT_NONCE_DOMAIN)
+        throw std::runtime_error("nonce range exceeds the exact 48-bit checkpoint tail domain");
+}
+
+struct BatchChunk { u64 start, count; };
+
+class BatchPlanner {
+    u64 next_, remaining_, batch_, total_;
+public:
+    BatchPlanner(u64 from, u64 to, u64 batch) : next_(from), remaining_(0), batch_(batch), total_(0) {
+        if (batch == 0) throw std::runtime_error("batch size must be positive");
+        if (to < from) throw std::runtime_error("batch range ends before it starts");
+        u64 distance = to - from;
+        if (distance == ULLONG_MAX) throw std::runtime_error("inclusive batch range overflows u64");
+        total_ = distance + 1;
+        remaining_ = total_;
+    }
+
+    u64 total() const { return total_; }
+
+    bool next(BatchChunk &chunk) {
+        if (remaining_ == 0) return false;
+        u64 take = remaining_ < batch_ ? remaining_ : batch_;
+        chunk = BatchChunk{next_, take};
+        remaining_ -= take;
+        if (remaining_ != 0) {
+            if (next_ > ULLONG_MAX - take)
+                throw std::runtime_error("batch start increment overflows u64");
+            next_ += take;
+        }
+        return true;
+    }
 };
 
 struct Cursor {
@@ -280,14 +330,28 @@ static void print_checkpoint_info(const CheckpointV2 &checkpoint) {
 
 #ifdef PPFS_CHECKPOINT_PARSER_ONLY
 int main(int argc, char **argv) {
-    if (argc != 3 || std::string(argv[1]) != "--inspect-checkpoint") {
-        fprintf(stderr, "usage: checkpoint_inspector --inspect-checkpoint <PPFSCKP2>\n");
-        return 2;
-    }
     try {
-        CheckpointV2 checkpoint = read_checkpoint_v2(argv[2]);
-        print_checkpoint_info(checkpoint);
-        return 0;
+        if (argc == 3 && std::string(argv[1]) == "--inspect-checkpoint") {
+            CheckpointV2 checkpoint = read_checkpoint_v2(argv[2]);
+            print_checkpoint_info(checkpoint);
+            return 0;
+        }
+        if (argc == 5 && std::string(argv[1]) == "--plan-batches") {
+            BatchPlanner planner(parse_decimal_u64("from", argv[2]),
+                                 parse_decimal_u64("to", argv[3]),
+                                 parse_decimal_u64("batch", argv[4]));
+            BatchChunk chunk{};
+            while (planner.next(chunk))
+                printf("%llu %llu\n", (unsigned long long)chunk.start,
+                       (unsigned long long)chunk.count);
+            return 0;
+        }
+        if (argc == 4 && std::string(argv[1]) == "--validate-nonce-range") {
+            validate_nonce_range(parse_decimal_u64("from", argv[2]),
+                                 parse_decimal_u64("to", argv[3]));
+            return 0;
+        }
+        throw std::runtime_error("usage: checkpoint_inspector --inspect-checkpoint <PPFSCKP2>");
     } catch (const std::exception &error) {
         fprintf(stderr, "pingpong_gpu: %s\n", error.what());
         return 2;
@@ -1429,16 +1493,14 @@ static void usage() {
     exit(2);
 }
 static long long parse_nonnegative(const char *name, const char *raw) {
-    if (!raw || !*raw) { fprintf(stderr, "pingpong_gpu: %s needs an integer\n", name); exit(2); }
-    unsigned long long value = 0;
-    for (const char *p = raw; *p; ++p) {
-        if (*p < '0' || *p > '9') { fprintf(stderr, "pingpong_gpu: bad %s value\n", name); exit(2); }
-        unsigned digit = (unsigned)(*p - '0');
-        if (value > ((unsigned long long)LLONG_MAX - digit) / 10ULL) {
-            fprintf(stderr, "pingpong_gpu: %s value is too large\n", name); exit(2);
-        }
-        value = value * 10ULL + digit;
+    u64 value = 0;
+    try {
+        value = parse_decimal_u64(name, raw);
+    } catch (const std::exception &error) {
+        fprintf(stderr, "pingpong_gpu: %s\n", error.what());
+        exit(2);
     }
+    if (value > (u64)LLONG_MAX) { fprintf(stderr, "pingpong_gpu: %s value is too large\n", name); exit(2); }
     return (long long)value;
 }
 static int parse_int(const char *name, const char *raw) {
@@ -1491,7 +1553,20 @@ int main(int argc, char **argv) {
         #undef NEXT
     }
     if (!ckpath) usage();
-    if (!selftest && (from < 0 || to < 0 || to < from)) usage();
+    if (!selftest) {
+        if (from < 0 || to < 0 || to < from) usage();
+        try {
+            validate_nonce_range((u64)from, (u64)to);
+        } catch (const std::exception &error) {
+            fprintf(stderr, "pingpong_gpu: %s\n", error.what());
+            return 2;
+        }
+        if (window <= 0 || (window & 31) || window > NUM_TESTS) {
+            fprintf(stderr, "pingpong_gpu: --window must be a positive multiple of 32, <= %d\n", NUM_TESTS);
+            return 2;
+        }
+        if (batch <= 0) usage();
+    }
 
     CheckpointV2 checkpoint;
     try {
@@ -1610,16 +1685,9 @@ int main(int argc, char **argv) {
         return (okx && oky) ? 0 : 1;
     }
 
-    if ((unsigned long long)to >= (1ULL << 48))
-        fprintf(stderr, "pingpong_gpu: WARNING -- the nonce tail absorbs only bits 0..47; "
-                        "nonces >= 2^48 alias to nonce mod 2^48.\n");
-    if (window <= 0 || (window & 31) || window > NUM_TESTS) {
-        fprintf(stderr, "pingpong_gpu: --window must be a positive multiple of 32, <= %d\n", NUM_TESTS); exit(2);
-    }
-    if (batch <= 0) usage();
-
-    long long total = to - from + 1;
-    if ((long long)batch > total) batch = (int)total;
+    BatchPlanner planner((u64)from, (u64)to, (u64)batch);
+    u64 total = planner.total();
+    if ((u64)batch > total) batch = (int)total;
 
     size_t win_words = (size_t)window * 8;
     u64 *d_nonces = 0, *d_xof = 0;
@@ -1641,9 +1709,11 @@ int main(int argc, char **argv) {
     std::vector<unsigned long long> hc(batch);
     double t0 = now_s();
 
-    for (long long b0 = from; b0 <= to; b0 += batch) {
-        int nb = (int)(((to - b0 + 1) < (long long)batch) ? (to - b0 + 1) : (long long)batch);
-        for (int i = 0; i < nb; ++i) hn[i] = (u64)(b0 + i);
+    BatchChunk chunk{};
+    while (planner.next(chunk)) {
+        u64 b0 = chunk.start;
+        int nb = (int)chunk.count;
+        for (int i = 0; i < nb; ++i) hn[i] = b0 + (u64)i;
         CUCHK(cudaMemcpy(d_nonces, hn.data(), (size_t)nb * 8, cudaMemcpyHostToDevice));
         CUCHK(cudaMemset(d_counts, 0, (size_t)nb * 8));
         CUCHK(cudaMemset(d_dead, 0, (size_t)nb * 4));
@@ -1663,12 +1733,13 @@ int main(int argc, char **argv) {
             CUCHK(cudaDeviceSynchronize());
         }
         CUCHK(cudaMemcpy(hc.data(), d_counts, (size_t)nb * 8, cudaMemcpyDeviceToHost));
-        for (int i = 0; i < nb; ++i) printf("%llu %llu\n", (unsigned long long)(b0 + i), hc[i]);
+        for (int i = 0; i < nb; ++i)
+            printf("%llu %llu\n", (unsigned long long)(b0 + (u64)i), hc[i]);
         fflush(stdout);
     }
     double dt = now_s() - t0;
-    if (verbose) fprintf(stderr, "screened %lld nonces in %.2fs = %.3f nonces/s\n",
-                         total, dt, (double)total / (dt > 0 ? dt : 1e-9));
+    if (verbose) fprintf(stderr, "screened %llu nonces in %.2fs = %.3f nonces/s\n",
+                         (unsigned long long)total, dt, (double)total / (dt > 0 ? dt : 1e-9));
     return 0;
 }
 

@@ -10,6 +10,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CUDA_SOURCE = ROOT / "gpu_filter/pingpong_filter.cu"
+BUILD_SCRIPT = ROOT / "gpu_filter/build.sh"
 RUST_BINARY = Path(
     os.environ.get(
         "PINGPONG_FILTER_BIN",
@@ -99,9 +100,24 @@ class CudaSourceContractTests(unittest.TestCase):
                 self.assertNotIn(forbidden, self.source)
 
     def test_checkpoint_is_parsed_before_any_cuda_runtime_call(self):
-        parser_call = self.source.index("read_checkpoint_v2(", self.source.index("int main("))
-        first_cuda_call = self.source.index("cudaSetDevice(", self.source.index("int main("))
+        production_main = self.source.rindex("int main(")
+        parser_call = self.source.index("read_checkpoint_v2(", production_main)
+        first_cuda_call = self.source.index("cudaSetDevice(", production_main)
         self.assertLess(parser_call, first_cuda_call)
+
+    def test_range_validation_and_checked_planner_precede_cuda(self):
+        production_main = self.source.rindex("int main(")
+        validation_call = self.source.index("validate_nonce_range(", production_main)
+        planner_call = self.source.index("BatchPlanner planner(", production_main)
+        first_cuda_call = self.source.index("cudaSetDevice(", production_main)
+        self.assertLess(validation_call, first_cuda_call)
+        self.assertGreater(planner_call, first_cuda_call)
+        self.assertNotIn("for (long long b0 = from; b0 <= to; b0 += batch)", self.source)
+        self.assertNotIn("WARNING -- the nonce tail", self.source)
+        self.assertNotIn("alias to nonce", self.source)
+
+    def test_normal_nvcc_build_pins_the_host_language_standard(self):
+        self.assertRegex(BUILD_SCRIPT.read_text(), r'NVCC_FLAGS="[^"]*-std=c\+\+17')
 
     def test_checkpoint_domains_drive_the_exact_device_paths(self):
         self.assertRegex(
@@ -226,6 +242,15 @@ class CudaCheckpointParserTests(unittest.TestCase):
             text=True,
         )
 
+    @classmethod
+    def run_host(cls, *args: str):
+        return subprocess.run(
+            [str(cls.inspector), *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
     def assert_rejected(self, blob: bytes, label: str) -> None:
         result = self.inspect(blob, label)
         self.assertNotEqual(result.returncode, 0, f"accepted {label}")
@@ -273,6 +298,40 @@ class CudaCheckpointParserTests(unittest.TestCase):
         result = self.inspect(self.blob, "mixed-mode", "--from", "0")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, "")
+
+    def test_checked_batch_planner_handles_boundary_ranges_exactly(self):
+        signed_max = (1 << 63) - 1
+        cases = (
+            (0, 33, 32, "0 32\n32 2\n"),
+            (
+                signed_max - 1022,
+                signed_max - 1,
+                1024,
+                f"{signed_max - 1022} 1022\n",
+            ),
+            (signed_max, signed_max, 1, f"{signed_max} 1\n"),
+        )
+        for start, end, batch, expected in cases:
+            with self.subTest(start=start, end=end, batch=batch):
+                result = self.run_host(
+                    "--plan-batches", str(start), str(end), str(batch)
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, expected)
+
+    def test_screen_range_rejects_nonce_alias_domain_fail_closed(self):
+        signed_max = (1 << 63) - 1
+        domain_max = (1 << 48) - 1
+        allowed = self.run_host(
+            "--validate-nonce-range", str(domain_max), str(domain_max)
+        )
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        self.assertEqual(allowed.stdout, "")
+
+        result = self.run_host("--validate-nonce-range", "0", str(signed_max))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("48-bit", result.stderr)
 
     def test_truncation_at_every_field_class_and_trailing_bytes_are_rejected(self):
         width_bytes = 2 * (ROUNDS_DIV + ROUNDS_MUL)
