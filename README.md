@@ -33,15 +33,29 @@ done once (~2.7 s), after which each nonce costs ~2 ms on CPU. The nonce only pe
 the SHAKE digest, so the circuit's function, Toffoli count and qubit count are all
 nonce-invariant; only the 9,024 test inputs change.
 
-## Build
+## Build the exact 522 diagnostic
 
-CPU (from the benchmark repo root):
+This branch's CPU model is bound to challenge commit
+`522d00296ab014b0f4d128915b53851516f17f4d` and tree
+`eab2326ce33549eceeb5c10aa64eae33f148b0ac`. Its only width schedule is the generated
+`generated/522d002-694-693-binding.rs` artifact. Install it with the fail-closed,
+idempotent installer from this repository root:
 
 ```bash
-cp pingpong_filter.rs src/bin/
-printf '\n[[bin]]\nname = "pingpong_filter"\npath = "src/bin/pingpong_filter.rs"\n' >> Cargo.toml
-cargo build --release
+python3 tools/install_into_challenge.py \
+  --challenge /path/to/exact-522-challenge \
+  --binding generated/522d002-694-693-binding.rs
+
+cd /path/to/exact-522-challenge
+SUB4_PP_ROUNDS=694 SUB4_PP_ROUNDS_MUL=693 \
+  cargo build --release --locked --offline --bin pingpong_filter
+./target/release/pingpong_filter --print-binding
 ```
+
+The installer accepts only that exact source commit/tree and either pristine `HEAD`
+bytes or its own exact installed bytes. It rejects unrelated staged, unstaged, and
+untracked dirt and rolls back an interrupted publication. A retained
+`.pingpong-filter-installing` marker makes the installed binary refuse to run.
 
 CUDA:
 
@@ -52,36 +66,39 @@ cd gpu_filter && bash build.sh      # nvcc -arch=sm_89 -O3 ...
 `build.sh` shells through `vcvars64.bat` on Windows — a bare `nvcc` from Git Bash fails
 with `nvcc fatal : Cannot find compiler 'cl.exe' in PATH`.
 
-## Use
+## Use the Task-2 CPU diagnostic
 
 ```bash
-# 1. fingerprint + checkpoint for THIS circuit configuration
-pingpong_filter --dump-checkpoint ck.bin        # prints the op count
+# The candidate round overrides are mandatory on every circuit-building path.
+SUB4_PP_ROUNDS=694 SUB4_PP_ROUNDS_MUL=693 \
+  ./target/release/pingpong_filter --selftest
 
-# 2. screen a range on the GPU (0 = classically clean)
-pingpong_gpu --checkpoint ck.bin --ops <count> --from A --to B \
-             --screen --batch 524288 --window 512
-
-# 3. confirm every survivor for real
-SUB4_PINGPONG_TAIL_NONCE=<n> build_circuit && SUB4_PINGPONG_TAIL_NONCE=<n> eval_circuit
+SUB4_PP_ROUNDS=694 SUB4_PP_ROUNDS_MUL=693 \
+  ./target/release/pingpong_filter --from 0 --to 1024
 ```
 
 Other modes: `--nonces <file>` scores an explicit list (the checkpoint cost is paid once,
 not per nonce); default mode prints exact counts and is diffable against the GPU;
-`PF_PHASE=1` adds the phase-ordering column described below.
+`PF_PHASE=1` adds the phase-ordering column described below. `--print-binding` is a
+metadata-only mode and therefore does not require the two runtime overrides.
+
+This Task-2 binding is a local CPU diagnostic, not a promoted result. Hard operation-
+stream and checkpoint-artifact fingerprinting is intentionally deferred to Task 3.
+Do not reuse the historical GPU/checkpoint instructions below for this exact binding
+until that gate is complete.
 
 ## The model must match your circuit
 
-The filter carries the divider's tuned windows as compiled-in defaults, overridable by
-the same env vars the circuit reads:
+For this binding, divide and multiply rounds are exactly 694/693. The effective
+divide/conditional-negate low domain is 54 bits, the multiply low domain is 53 bits,
+the fused round-1 low domain is 58 bits, and the seed domain is 66 bits. The generated
+schedule, exact environment guard map, and source/tree assertions are fail-closed.
 
-```
-SUB4_PP_ROUNDS  SUB4_PP_ROUNDS_MUL  SUB4_PP_REPLAY_FOLD_WINDOW  SUB4_PP_ENDPOINT_FOLD_WINDOW
-```
-
-It also hardcodes `value_width`'s schedule constants (`BREAK_1/2`, `SLOPE_1/2/3`, `MARGIN`).
-**These drift.** As shipped they match frontier commit `8d7051b` (`rounds_mul = rounds()-2`,
-`endpoint = 20`, `SLOPE_2 = 34`). A stale constant produces a silently wrong screen.
+`SUB4_PP_ROUNDS=694` and `SUB4_PP_ROUNDS_MUL=693` are required because the source's
+defaults differ from this candidate. All other circuit-affecting `SUB4_PP_*` and
+`SUB4_PINGPONG_*` knobs must be absent or equal the source-derived bound default;
+unsupported schedule and route toggles are rejected. `PF_PHASE` only changes ranking:
+the phase estimate never rejects a nonce.
 
 ### Circuit-exact coordinate folds
 
@@ -91,9 +108,9 @@ generic correction was isolated from historical commit `7204c6d` (corrected Rust
 SHA-256 `7a985f119df81b9be2150eea14480156bbf2da01652b2502eb02f861498ec115`)
 and ported onto upstream base `da0e5721` (pre-port Rust source SHA-256
 `bc01d12729be766a2a385e65db1c36df31904ee2e9afd3772828e7c9cb9d1593`). It changes
-neither rounds, schedules, fold widths, operation fingerprints, nor any other defaults:
-current upstream remains bound to `8d7051b` unless separately rebound, and the constants
-drift warning above still applies.
+neither rounds, schedules, fold widths, operation fingerprints, nor any other defaults.
+The exact-522 binding described above supersedes that historical upstream geometry for
+this branch.
 
 Historical commit `3be0bf0` qualified the corrected Rust source on 96 source-bound
 fixtures with 9,024 shots each. That receipt was not rerun for this port. It belongs

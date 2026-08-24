@@ -1,4 +1,5 @@
 import hashlib
+import os
 import re
 import subprocess
 import tempfile
@@ -13,6 +14,16 @@ CHALLENGE = Path("/Users/odin/Documents/coding with codin/ecdsafail-522-profile-
 
 
 class RustModelTests(unittest.TestCase):
+    def test_readme_documents_exact_522_binding_and_fail_closed_install(self):
+        readme = (ROOT / "README.md").read_text()
+        self.assertIn("522d00296ab014b0f4d128915b53851516f17f4d", readme)
+        self.assertIn("eab2326ce33549eceeb5c10aa64eae33f148b0ac", readme)
+        self.assertIn("tools/install_into_challenge.py", readme)
+        self.assertIn("SUB4_PP_ROUNDS=694", readme)
+        self.assertIn("SUB4_PP_ROUNDS_MUL=693", readme)
+        self.assertIn("--print-binding", readme)
+        self.assertNotIn("frontier commit `8d7051b`", readme)
+
     def test_generated_binding_is_the_only_schedule(self):
         src = (ROOT / "pingpong_filter.rs").read_text()
         self.assertIn('include!("pingpong_binding.rs")', src)
@@ -21,6 +32,12 @@ class RustModelTests(unittest.TestCase):
         self.assertNotIn("const BREAK_1: usize", src)
         self.assertNotIn('env_usize("SUB4_PP_ROUNDS", 700)', src)
         self.assertIn("WIDTH_REPAIR.binary_search", src)
+
+    def test_bound_width_fails_closed_on_generated_shape_or_index_drift(self):
+        src = (ROOT / "pingpong_filter.rs").read_text()
+        self.assertIn("assert_eq!(bound::WIDTH_SCHEDULE.len(), bound::ROUNDS_DEFAULT)", src)
+        self.assertIn("assert!(index < bound::WIDTH_SCHEDULE.len()", src)
+        self.assertNotIn("WIDTH_SCHEDULE.get(index).copied().unwrap_or(8)", src)
 
     def test_exact_env_guards_cover_bound_geometry(self):
         src = (ROOT / "pingpong_filter.rs").read_text()
@@ -80,8 +97,17 @@ class InstallerTests(unittest.TestCase):
             text=True,
         )
 
-    def run_installer(self, challenge: Path, binding: Path = BINDING):
+    def run_installer(
+        self,
+        challenge: Path,
+        binding: Path = BINDING,
+        *,
+        inject_failure: str | None = None,
+    ):
         self.assertTrue(INSTALLER.is_file(), f"missing installer: {INSTALLER}")
+        env = os.environ.copy()
+        if inject_failure is not None:
+            env["PINGPONG_INSTALL_INJECT_FAILURE"] = inject_failure
         return subprocess.run(
             [
                 "python3",
@@ -94,6 +120,7 @@ class InstallerTests(unittest.TestCase):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            env=env,
         )
 
     def test_exact_head_install_is_idempotent_and_dependency_neutral(self):
@@ -174,6 +201,101 @@ class InstallerTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("binding SHA-256", result.stderr)
             self.assertFalse((challenge / "src/bin/pingpong_filter.rs").exists())
+
+    def test_staged_and_unstaged_point_add_mutations_are_rejected(self):
+        for staged in (False, True):
+            with self.subTest(staged=staged), tempfile.TemporaryDirectory(
+                prefix="pingpong-install-dirty-source-"
+            ) as temporary:
+                challenge = Path(temporary) / "challenge"
+                self.clone_challenge(challenge)
+                source = challenge / "src/point_add/pingpong_div.rs"
+                original = source.read_bytes()
+                source.write_bytes(original + b"\n// installer dirt probe\n")
+                if staged:
+                    subprocess.run(
+                        [
+                            "git",
+                            "-C",
+                            str(challenge),
+                            "add",
+                            "src/point_add/pingpong_div.rs",
+                        ],
+                        check=True,
+                    )
+
+                result = self.run_installer(challenge)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("dirty challenge path", result.stderr)
+                self.assertEqual(source.read_bytes(), original + b"\n// installer dirt probe\n")
+                self.assertFalse((challenge / "src/bin/pingpong_filter.rs").exists())
+
+    def test_mutated_installer_owned_paths_are_rejected_without_overwrite(self):
+        for staged in (False, True):
+            for relative in (
+                "Cargo.toml",
+                "src/bin/pingpong_filter.rs",
+                "src/bin/pingpong_binding.rs",
+            ):
+                with self.subTest(
+                    relative=relative, staged=staged
+                ), tempfile.TemporaryDirectory(
+                    prefix="pingpong-install-owned-dirt-"
+                ) as temporary:
+                    challenge = Path(temporary) / "challenge"
+                    self.clone_challenge(challenge)
+                    installed = self.run_installer(challenge)
+                    self.assertEqual(installed.returncode, 0, installed.stderr)
+                    path = challenge / relative
+                    dirty = path.read_bytes() + b"\n# unexpected user dirt\n"
+                    path.write_bytes(dirty)
+                    if staged:
+                        subprocess.run(
+                            ["git", "-C", str(challenge), "add", relative],
+                            check=True,
+                        )
+
+                    result = self.run_installer(challenge)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("unexpected installer-owned bytes", result.stderr)
+                    self.assertEqual(path.read_bytes(), dirty)
+
+    def test_preexisting_install_marker_is_rejected_even_when_excluded(self):
+        with tempfile.TemporaryDirectory(prefix="pingpong-install-marker-") as temporary:
+            challenge = Path(temporary) / "challenge"
+            self.clone_challenge(challenge)
+            exclude = challenge / ".git/info/exclude"
+            exclude.write_text(exclude.read_text() + "\n.pingpong-filter-installing\n")
+            marker = challenge / ".pingpong-filter-installing"
+            marker.write_text("previous incomplete install\n")
+
+            result = self.run_installer(challenge)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("incomplete installation marker", result.stderr)
+            self.assertEqual(marker.read_text(), "previous incomplete install\n")
+            self.assertFalse((challenge / "src/bin/pingpong_filter.rs").exists())
+
+    def test_injected_publication_failure_rolls_back_every_output(self):
+        with tempfile.TemporaryDirectory(prefix="pingpong-install-rollback-") as temporary:
+            challenge = Path(temporary) / "challenge"
+            self.clone_challenge(challenge)
+            before = subprocess.check_output(
+                ["git", "-C", str(challenge), "status", "--porcelain"], text=True
+            )
+
+            result = self.run_installer(challenge, inject_failure="after-rust")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("injected publication failure after-rust", result.stderr)
+            self.assertEqual(
+                subprocess.check_output(
+                    ["git", "-C", str(challenge), "status", "--porcelain"],
+                    text=True,
+                ),
+                before,
+            )
+            self.assertFalse((challenge / ".pingpong-filter-installing").exists())
+            self.assertFalse((challenge / "src/bin/pingpong_filter.rs").exists())
+            self.assertFalse((challenge / "src/bin/pingpong_binding.rs").exists())
 
 
 if __name__ == "__main__":

@@ -28,8 +28,21 @@
 // The contestant circuit builder is compiled into this binary the same way
 // `build_circuit` does it (it is deliberately not part of the shared library).
 #[allow(dead_code)]
+#[cfg(not(test))]
 #[path = "../point_add/mod.rs"]
 mod point_add;
+
+// The exact source's own broad `#[cfg(test)]` module does not compile as a
+// dependency of this standalone bin. Keep model KATs isolated from those
+// unrelated source tests; release builds always take the path above.
+#[cfg(test)]
+mod point_add {
+    use quantum_ecc::circuit::Op;
+
+    pub(super) fn build() -> Vec<Op> {
+        panic!("point_add::build is unavailable in model-only unit tests")
+    }
+}
 
 mod source_binding {
     include!("pingpong_binding.rs");
@@ -39,6 +52,24 @@ use source_binding as bound;
 // Pinned to generated/522d002-694-693-binding.rs. The installer verifies the
 // selected binding bytes against this digest before placing the pair together.
 const BINDING_FILE_SHA256: &str = "82c6e68ef58a3420cda948da9c4125bfb2fadd757221d4d4299ad087cc2e3c12";
+const INSTALL_MARKER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/.pingpong-filter-installing");
+
+fn assert_install_complete() {
+    let assert_absent = |path: &std::path::Path| {
+        assert!(
+            !path.exists(),
+            "incomplete pingpong filter installation: {} exists",
+            path.display(),
+        );
+    };
+    assert_absent(std::path::Path::new(INSTALL_MARKER));
+    // Additive probe hook: it can only make execution fail closed and cannot
+    // bypass the compile-time marker. Runtime tests use a temporary path so
+    // they never create or remove state in the authoritative challenge tree.
+    if let Some(path) = std::env::var_os("PINGPONG_FILTER_ADDITIONAL_INSTALL_MARKER") {
+        assert_absent(std::path::Path::new(&path));
+    }
+}
 
 #[allow(unused_imports)]
 use quantum_ecc::{circuit, sim, weierstrass_elliptic_curve};
@@ -599,8 +630,10 @@ struct Model {
     fold_mul: u32,
     flag_w: usize,     // replay_flag_compare()   -- PHASE channel only
     chunk_w: usize,    // replay_chunk_compare()  -- PHASE channel only
-    endpoint_m: usize, // m = last+2 for the endpoint const folds
-    seed_m: usize,     // m = last+2 for seed_round_one            (66)
+    endpoint_div_m: usize,
+    endpoint_mul_m: usize,
+    round1_m: usize,
+    seed_m: usize,
     wid_div: Vec<usize>,
     wid_mul: Vec<usize>,
     masks: Vec<W5>, // indexed by width, 0..=VALUE_WIDTH
@@ -622,16 +655,39 @@ fn require_exact_usize_env(name: &str, want: usize) {
     assert_exact_usize_env(name, want);
 }
 
+fn assert_exact_string_env(name: &str, want: &str) {
+    if std::env::var_os(name).is_none() {
+        return;
+    }
+    let got = std::env::var(name).unwrap_or_else(|_| panic!("{name} must be valid UTF-8"));
+    assert_eq!(got, want, "{name} disagrees with generated binding");
+}
+
 fn reject_unsupported_geometry_env() {
+    // Complete source-derived map of ping-pong controls whose exact state is
+    // absence. Presence changes the circuit stream, classical route, builder
+    // behavior, or a source-internal diagnostic and is never inherited here.
     for name in [
         "SUB4_PP_SCHED_LINEAR",
         "SUB4_PP_WSCHED_FILE",
         "SUB4_PP_SCHED_BIAS",
         "SUB4_PP_WIDTH_RESCALE",
         "SUB4_PP_WIDTH_REPAIR",
+        "SUB4_PP_WALK_TOP_SKIP",
+        "SUB4_PP_NO_WALK_SPLIT",
+        "SUB4_PP_LEGACY_LADDER",
+        "SUB4_PP_NO_INTERLEAVE",
+        "SUB4_PP_LEGACY_CHUNK_ORDER",
+        "SUB4_PP_LOAN_ONE",
+        "SUB4_PP_SIGNED_REPAIR",
         "SUB4_PINGPONG_SEPARATE_LIFT",
         "SUB4_PINGPONG_SEPARATE_ENDPOINT",
         "SUB4_PINGPONG_SPLIT_ROUND0",
+        "SUB4_PINGPONG_UNFUSED_INVERSE",
+        "SUB4_PINGPONG_GENERIC_WALK",
+        "SUB4_PINGPONG_KEEP_ODD_LIFT",
+        "SUB4_PINGPONG_POINT_ADD_SELFTEST",
+        "SUB4_PINGPONG_TAIL_NONCE",
         "SUB4_LEGACY_POINT_ADD",
     ] {
         if std::env::var_os(name).is_some() {
@@ -640,7 +696,15 @@ fn reject_unsupported_geometry_env() {
     }
     require_exact_usize_env("SUB4_PP_ROUNDS", bound::ROUNDS_DIV);
     require_exact_usize_env("SUB4_PP_ROUNDS_MUL", bound::ROUNDS_MUL);
+    // These values are set by exact source `point_add::build`; a caller may
+    // omit them or repeat the exact default, but may not override it.
     for (name, want) in [
+        ("SUB4_PP_R1", 335),
+        ("SUB4_PP_R1_MUL", 315),
+        ("SUB4_PP_R2", 645),
+        ("SUB4_PP_PEAK", 1267),
+        ("SUB4_PP_WALK_PEAK", 1267),
+        ("SUB4_PP_REPLAY_CHUNK", 96),
         ("SUB4_PP_REPLAY_FOLD_WINDOW", bound::FOLD_DIV),
         ("SUB4_PP_REPLAY_FOLD_WINDOW_MUL", bound::FOLD_MUL),
         ("SUB4_PP_ENDPOINT_FOLD_WINDOW", bound::ENDPOINT_FOLD),
@@ -649,18 +713,27 @@ fn reject_unsupported_geometry_env() {
     ] {
         assert_exact_usize_env(name, want);
     }
-    if let Some(raw) = std::env::var_os("SUB4_PINGPONG_LOW56_FOLD") {
-        assert_eq!(raw, "1", "SUB4_PINGPONG_LOW56_FOLD disagrees with generated binding");
+    for (name, want) in [
+        ("SUB4_PINGPONG_LOW56_FOLD", "1"),
+        ("SUB4_PP_SIGNED_FRAME", "0"),
+        ("SUB4_PP_FUSE_ROUND1", "1"),
+        ("SUB4_PP_ROUND0_SPARSE_FWD", "1"),
+    ] {
+        assert_exact_string_env(name, want);
     }
 }
 
 fn bound_width(round: usize, rounds_div: usize) -> usize {
+    assert_eq!(bound::WIDTH_SCHEDULE.len(), bound::ROUNDS_DEFAULT);
+    assert!(rounds_div > 1 && rounds_div <= bound::ROUNDS_DEFAULT);
+    assert!(round < rounds_div, "bound round {round} is outside {rounds_div}");
     if round == 0 {
         return VALUE_WIDTH;
     }
     let index = round * (bound::ROUNDS_DEFAULT - 1) / (rounds_div - 1);
+    assert!(index < bound::WIDTH_SCHEDULE.len(), "bound width index {index} is out of range");
     let repair = usize::from(bound::WIDTH_REPAIR.binary_search(&(index as u16)).is_ok());
-    (bound::WIDTH_SCHEDULE.get(index).copied().unwrap_or(8) as usize + repair).clamp(8, VALUE_WIDTH)
+    (bound::WIDTH_SCHEDULE[index] as usize + repair).clamp(8, VALUE_WIDTH)
 }
 
 impl Model {
@@ -668,6 +741,25 @@ impl Model {
         reject_unsupported_geometry_env();
         assert!((36..=64).contains(&bound::FOLD_DIV));
         assert!((36..=64).contains(&bound::FOLD_MUL));
+        assert_eq!(bound::WIDTH_SCHEDULE.len(), bound::ROUNDS_DEFAULT);
+        assert!(bound::WIDTH_REPAIR.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(bound::WIDTH_REPAIR.iter().all(|&index| usize::from(index) < bound::ROUNDS_DEFAULT));
+
+        // The constant helper reaches at most two bits beyond its capped
+        // carry/borrow position. The replay targets are sliced first, so their
+        // 54/53-bit lengths dominate the nominal 60-bit endpoint cap.
+        const F_TOP_PLUS_ONE: usize = 32;
+        let endpoint_cap = F_TOP_PLUS_ONE + bound::ENDPOINT_FOLD + 2;
+        let endpoint_div_m = bound::FOLD_DIV.min(endpoint_cap);
+        let endpoint_mul_m = bound::FOLD_MUL.min(endpoint_cap);
+        // Fused walk round 1 uses an uncontrolled add/sub over exactly
+        // 32+endpoint bits, without the helper's extra two terminal positions.
+        let round1_m = (F_TOP_PLUS_ONE + bound::ENDPOINT_FOLD).min(VALUE_WIDTH);
+        let seed_m = N.min(F_TOP_PLUS_ONE + 32 + 2);
+        assert_eq!((endpoint_div_m, endpoint_mul_m, round1_m, seed_m), (54, 53, 58, 66));
+        assert_eq!(round1_m + 2, endpoint_cap);
+        assert!(endpoint_mul_m <= endpoint_div_m && endpoint_div_m <= round1_m);
+
         let wid_div = (0..bound::ROUNDS_DIV).map(|r| bound_width(r, bound::ROUNDS_DIV)).collect();
         // Source width_round_index() always uses the divide round count, even
         // while constructing the multiply traversal.
@@ -679,8 +771,10 @@ impl Model {
             fold_mul: bound::FOLD_MUL as u32,
             flag_w: bound::FLAG_COMPARE,
             chunk_w: bound::CHUNK_COMPARE,
-            endpoint_m: 32 + bound::ENDPOINT_FOLD + 2,
-            seed_m: 66,
+            endpoint_div_m,
+            endpoint_mul_m,
+            round1_m,
+            seed_m,
             wid_div,
             wid_mul,
             masks: (0..=VALUE_WIDTH).map(mask_w).collect(),
@@ -780,6 +874,78 @@ fn fused_lift_round0_reverse(v: &mut W5, a0: u64, fold_w: u32) {
     w_xor_bit(v, N + 2, not_a1);
 }
 
+const ROUND1_H: u64 = (FC - 1) >> 1;
+
+#[inline]
+fn xor_p_into_w(value: &mut W5) {
+    for (limb, p) in value[..4].iter_mut().zip(PMOD) {
+        *limb ^= p;
+    }
+}
+
+#[inline]
+fn add_one_to_high_slice(value: &mut W5, width: usize, subtract: bool) {
+    assert!(width > N);
+    let mut carry_or_borrow = 1u64;
+    for bit in N - 1..width {
+        let old = w_bit(value, bit);
+        let new = old ^ carry_or_borrow;
+        carry_or_borrow &= if subtract { 1 ^ old } else { old };
+        w_set_bit(value, bit, new);
+    }
+}
+
+/// Exact value-channel port of source `fused_round1_forward`.
+#[inline]
+fn fused_round1_forward(u: &mut W5, v: &W5, width: usize, low_width: usize) -> u64 {
+    assert!(width > N && low_width <= width);
+    let sign = w_bit(u, 1) ^ w_bit(v, 1);
+
+    // u is the classical p on the live path. Apply the source gates literally
+    // so the helper remains reversible and testable outside that precondition.
+    xor_p_into_w(u);
+    for bit in 0..width - 1 {
+        w_xor_bit(u, bit, w_bit(v, bit + 1));
+    }
+    w_xor_bit(u, width - 1, w_bit(v, width - 1));
+    if sign == 1 {
+        *u = w_xor(u, &mask_w(width));
+    }
+
+    let low = const_trunc(&[u[0], u[1], u[2], u[3]], ROUND1_H, low_width, true);
+    u[..4].copy_from_slice(&low);
+    add_one_to_high_slice(u, width, false);
+    *u = w_and(u, &mask_w(width));
+    sign
+}
+
+/// Exact inverse of [`fused_round1_forward`], including both dropped carries.
+#[inline]
+fn fused_round1_reverse(
+    u: &mut W5,
+    v: &W5,
+    sign: u64,
+    width: usize,
+    low_width: usize,
+) -> u64 {
+    assert!(width > N && low_width <= width);
+    add_one_to_high_slice(u, width, true);
+    let low = const_trunc(&[u[0], u[1], u[2], u[3]], ROUND1_H, low_width, false);
+    u[..4].copy_from_slice(&low);
+    if sign == 1 {
+        *u = w_xor(u, &mask_w(width));
+    }
+    w_xor_bit(u, width - 1, w_bit(v, width - 1));
+    for bit in (0..width - 1).rev() {
+        w_xor_bit(u, bit, w_bit(v, bit + 1));
+    }
+    xor_p_into_w(u);
+    // The source applies these two controls to the temporary sign and then
+    // `free(sign)` resets it. A residual one is non-classical garbage/phase
+    // evidence; it does not alter u or v and is not a classical rejection.
+    sign ^ w_bit(u, 1) ^ w_bit(v, 1)
+}
+
 
 #[inline(always)]
 fn walk_round_n<const NL: usize>(u: &mut W5, v: &mut W5, r: usize, w: usize, m: &Model) -> u64 {
@@ -788,6 +954,9 @@ fn walk_round_n<const NL: usize>(u: &mut W5, v: &mut W5, r: usize, w: usize, m: 
     *v = w_and_n::<NL>(v, mask);
     if r == 0 {
         return fused_lift_round0_forward(v);
+    }
+    if r == 1 {
+        return fused_round1_forward(u, v, w, m.round1_m);
     }
     let even = r % 2 == 0;
     let (src, tgt) = if even { (*u, *v) } else { (*v, *u) };
@@ -843,6 +1012,10 @@ fn walk_back_round_n<const NL: usize>(
     }
     if r == 0 {
         fused_lift_round0_reverse(v, sign, fold_w);
+        return;
+    }
+    if r == 1 {
+        fused_round1_reverse(u, v, sign, w, m.round1_m);
         return;
     }
     let even = r % 2 == 0;
@@ -939,7 +1112,7 @@ fn mod_halve_pm(t: &U4, m: &Model) -> U4 {
     let parity = t[0] & 1;
     let mut t = *t;
     if parity == 1 {
-        t = const_trunc(&t, FC, m.endpoint_m, true);
+        t = const_trunc(&t, FC, m.endpoint_div_m, true);
     }
     let d0 = t[0] & 1;
     let mut rot = u4_shr1(&t);
@@ -952,7 +1125,7 @@ fn mod_double_pm(t: &U4, m: &Model) -> U4 {
     let o = (t[3] >> 63) & 1;
     let mut t = u4_shl1(t);
     if o == 1 {
-        t = const_trunc(&t, FC, m.endpoint_m, false);
+        t = const_trunc(&t, FC, m.endpoint_mul_m, false);
     }
     t
 }
@@ -1059,7 +1232,7 @@ fn conditional_mod_negate(ctrl: u64, value: &U4, m: &Model) -> U4 {
         return *value;
     }
     let t = u4_not(value);
-    const_trunc(&t, FC - 1, m.endpoint_m, true)
+    const_trunc(&t, FC - 1, m.endpoint_div_m, true)
 }
 
 // BEGIN CIRCUIT-EXACT COORDINATE FOLDS
@@ -1578,10 +1751,12 @@ fn usage() -> ! {
     eprintln!("       [--selftest]                 run the built-in Fiat-Shamir + model KATs and exit");
     eprintln!("       [--dump-checkpoint <path>]   write the nonce-independent SHAKE256 prefix state");
     eprintln!("       [--print-binding]            print the exact generated source/model binding");
+    eprintln!("       [--check-runtime-binding]    validate the runtime environment and exit");
     std::process::exit(2);
 }
 
 fn main() {
+    assert_install_complete();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut from: Option<u64> = None;
     let mut to: Option<u64> = None;
@@ -1591,6 +1766,7 @@ fn main() {
     let mut nonce_file: Option<String> = None;
     let mut dump: Option<String> = None;
     let mut print_binding = false;
+    let mut check_runtime_binding = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -1617,12 +1793,19 @@ fn main() {
                 dump = args.get(i).cloned();
             }
             "--print-binding" => print_binding = true,
+            "--check-runtime-binding" => check_runtime_binding = true,
             _ => usage(),
         }
         i += 1;
     }
     let have_range = from.is_some() && to.is_some();
-    if !selftest && dump.is_none() && nonce_file.is_none() && !have_range && !print_binding {
+    if !selftest
+        && dump.is_none()
+        && nonce_file.is_none()
+        && !have_range
+        && !print_binding
+        && !check_runtime_binding
+    {
         usage();
     }
     let from = from.unwrap_or(0);
@@ -1633,10 +1816,18 @@ fn main() {
     let jobs = jobs.max(1);
 
     if print_binding {
-        if selftest || dump.is_some() || nonce_file.is_some() || have_range {
+        if selftest || dump.is_some() || nonce_file.is_some() || have_range || check_runtime_binding {
             usage();
         }
         print_binding_info();
+        return;
+    }
+    if check_runtime_binding {
+        if selftest || dump.is_some() || nonce_file.is_some() || have_range {
+            usage();
+        }
+        let _ = Model::from_binding();
+        println!("runtime_binding=ok");
         return;
     }
     let m = Model::from_binding();
@@ -1673,12 +1864,15 @@ fn main() {
 
     if verbose {
         eprintln!(
-            "model binding: rounds={}/{} folds={}/{} endpoint={} flag={} chunk={} source={}",
+            "model binding: rounds={}/{} folds={}/{} domains={}/{}/{} seed={} flag={} chunk={} source={}",
             m.rounds_div,
             m.rounds_mul,
             m.fold_div,
             m.fold_mul,
-            m.endpoint_m - 34,
+            m.endpoint_div_m,
+            m.endpoint_mul_m,
+            m.round1_m,
+            m.seed_m,
             m.flag_w,
             m.chunk_w,
             bound::SOURCE_COMMIT,
@@ -1838,4 +2032,157 @@ fn run_selftest(cp: &Checkpoint, comb: &CombTable, m: &Model) {
     let (gx, gy) = point_add_classical(&a[0].0, &a[0].1, &a[1].0, &a[1].1, m, &mut sc, &mut nph_st);
     eprintln!("gx = {}  {}", hexbe(&gx), if gx == ex { "OK" } else { "MISMATCH" });
     eprintln!("gy = {}  {}", hexbe(&gy), if gy == ey { "OK" } else { "MISMATCH" });
+}
+
+#[cfg(test)]
+mod model_tests {
+    use super::*;
+
+    const ROUND1_H: u64 = (FC - 1) >> 1;
+
+    fn model() -> Model {
+        Model::from_binding()
+    }
+
+    fn ref_halve(t: &U4, width: usize) -> U4 {
+        let parity = t[0] & 1;
+        let corrected = if parity == 1 {
+            const_trunc(t, FC, width, true)
+        } else {
+            *t
+        };
+        let d0 = corrected[0] & 1;
+        let mut out = u4_shr1(&corrected);
+        out[3] |= (d0 ^ parity) << 63;
+        out
+    }
+
+    fn ref_double(t: &U4, width: usize) -> U4 {
+        let overflow = (t[3] >> 63) & 1;
+        let doubled = u4_shl1(t);
+        if overflow == 1 {
+            const_trunc(&doubled, FC, width, false)
+        } else {
+            doubled
+        }
+    }
+
+    fn ref_conditional_negate(value: &U4, width: usize) -> U4 {
+        const_trunc(&u4_not(value), FC - 1, width, true)
+    }
+
+    fn xor_p(value: &mut W5) {
+        for (limb, p) in value[..4].iter_mut().zip(PMOD) {
+            *limb ^= p;
+        }
+    }
+
+    fn add_one_to_high_slice(value: &mut W5, width: usize, subtract: bool) {
+        let mut carry_or_borrow = 1u64;
+        for bit in N - 1..width {
+            let old = w_bit(value, bit);
+            let new = old ^ carry_or_borrow;
+            carry_or_borrow &= if subtract { 1 ^ old } else { old };
+            w_set_bit(value, bit, new);
+        }
+    }
+
+    fn ref_fused_round1_forward(u: &mut W5, v: &W5, width: usize, low_width: usize) -> u64 {
+        let sign = w_bit(u, 1) ^ w_bit(v, 1);
+        xor_p(u);
+        for bit in 0..width - 1 {
+            w_xor_bit(u, bit, w_bit(v, bit + 1));
+        }
+        w_xor_bit(u, width - 1, w_bit(v, width - 1));
+        if sign == 1 {
+            *u = w_xor(u, &mask_w(width));
+        }
+        let low = const_trunc(&[u[0], u[1], u[2], u[3]], ROUND1_H, low_width, true);
+        u[..4].copy_from_slice(&low);
+        add_one_to_high_slice(u, width, false);
+        *u = w_and(u, &mask_w(width));
+        sign
+    }
+
+    #[test]
+    fn endpoint_domains_drop_carry_and_borrow_at_exact_source_slices() {
+        let m = model();
+
+        let halve_input = [1, 0, 0, 0];
+        let halve_54 = ref_halve(&halve_input, 54);
+        assert_ne!(halve_54, ref_halve(&halve_input, 60));
+        assert_ne!(halve_54, ref_halve(&halve_input, 256));
+        assert_eq!(mod_halve_pm(&halve_input, &m), halve_54);
+
+        let double_input = [(1u64 << 52) - 1, 0, 0, 1u64 << 63];
+        let double_53 = ref_double(&double_input, 53);
+        assert_ne!(double_53, ref_double(&double_input, 60));
+        assert_ne!(double_53, ref_double(&double_input, 256));
+        assert_eq!(mod_double_pm(&double_input, &m), double_53);
+
+        let negate_input = [u64::MAX, u64::MAX, u64::MAX, u64::MAX];
+        let negate_54 = ref_conditional_negate(&negate_input, 54);
+        assert_ne!(negate_54, ref_conditional_negate(&negate_input, 60));
+        assert_eq!(conditional_mod_negate(1, &negate_input, &m), negate_54);
+
+        let seed_input = [u64::MAX, u64::MAX, u64::MAX, u64::MAX];
+        let seed_66 = const_trunc(&ZERO4, FC - 1, 66, true);
+        assert_ne!(seed_66, const_trunc(&ZERO4, FC - 1, 54, true));
+        assert_ne!(seed_66, const_trunc(&ZERO4, FC - 1, 60, true));
+        assert_ne!(seed_66, const_trunc(&ZERO4, FC - 1, 256, true));
+        assert_eq!(seed_round_one(1, &ZERO4, &seed_input, &m), seed_66);
+    }
+
+    #[test]
+    fn fused_round1_uses_low_58_and_round_trips_its_high_slice() {
+        let m = model();
+        let width = m.wid_div[1];
+        assert_eq!(width, 258);
+        let original_u = [PMOD[0], PMOD[1], PMOD[2], PMOD[3], 0];
+        let original_v = [2, 0, 0, 0, 0];
+
+        let mut expected_u = original_u;
+        let expected_sign = ref_fused_round1_forward(&mut expected_u, &original_v, width, 58);
+        let mut wrong_60 = original_u;
+        ref_fused_round1_forward(&mut wrong_60, &original_v, width, 60);
+        let mut wrong_full = original_u;
+        ref_fused_round1_forward(&mut wrong_full, &original_v, width, width);
+        assert_ne!(expected_u, wrong_60);
+        assert_ne!(expected_u, wrong_full);
+
+        let mut actual_u = original_u;
+        let mut actual_v = original_v;
+        let sign = walk_round(&mut actual_u, &mut actual_v, 1, width, &m);
+        assert_eq!(sign, expected_sign);
+        assert_eq!(actual_u, expected_u);
+        assert_eq!(actual_v, original_v);
+
+        walk_back_round(
+            &mut actual_u,
+            &mut actual_v,
+            width,
+            1,
+            sign,
+            width,
+            m.fold_div,
+            &m,
+        );
+        assert_eq!(actual_u, original_u);
+        assert_eq!(actual_v, original_v);
+    }
+
+    #[test]
+    fn fused_round1_reverse_resets_a_dirty_sign_without_rejecting_classical_state() {
+        let m = model();
+        let width = m.wid_div[1];
+        let mut u = [0u64; 5];
+        let v = [0u64; 5];
+
+        // The exact source uncomputes the sign controls and then `free(sign)`
+        // emits a reset. A residual one is phase/ancilla evidence, not a
+        // classical output rejection and must not abort this classical model.
+        let reset_input = fused_round1_reverse(&mut u, &v, 0, width, m.round1_m);
+        assert_eq!(reset_input, 1);
+        assert_eq!(w_bit(&u, 1), 1);
+    }
 }

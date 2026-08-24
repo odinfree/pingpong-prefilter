@@ -3,9 +3,10 @@
 
 import argparse
 import hashlib
+import os
 import re
-import shutil
 import subprocess
+import tempfile
 import tomllib
 from pathlib import Path
 
@@ -14,6 +15,12 @@ ROOT = Path(__file__).resolve().parents[1]
 BIN_BLOCK = (
     '\n[[bin]]\nname = "pingpong_filter"\n'
     'path = "src/bin/pingpong_filter.rs"\n'
+)
+MARKER_NAME = ".pingpong-filter-installing"
+OWNED_PATHS = (
+    "Cargo.toml",
+    "src/bin/pingpong_filter.rs",
+    "src/bin/pingpong_binding.rs",
 )
 
 
@@ -28,11 +35,158 @@ def extract_one(pattern: str, text: str, label: str) -> str:
     return matches[0]
 
 
-def copy_if_changed(source: Path, destination: Path) -> None:
-    if destination.is_file() and destination.read_bytes() == source.read_bytes():
+def git_object_bytes(challenge: Path, spec: str) -> bytes | None:
+    result = subprocess.run(
+        ["git", "-C", str(challenge), "show", spec],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    return result.stdout if result.returncode == 0 else None
+
+
+def git_paths(challenge: Path, *args: str) -> set[str]:
+    output = subprocess.check_output(
+        ["git", "-C", str(challenge), *args],
+        text=False,
+    )
+    return {os.fsdecode(item) for item in output.split(b"\0") if item}
+
+
+def worktree_bytes(path: Path) -> bytes | None:
+    return path.read_bytes() if path.is_file() else None
+
+
+def expected_cargo_bytes(pristine: bytes) -> bytes:
+    try:
+        cargo = pristine.decode()
+    except UnicodeDecodeError as error:
+        raise SystemExit("challenge Cargo.toml must be valid UTF-8") from error
+    try:
+        document = tomllib.loads(cargo)
+    except tomllib.TOMLDecodeError as error:
+        raise SystemExit(f"invalid challenge Cargo.toml: {error}") from error
+    matching_bins = [
+        entry for entry in document.get("bin", []) if entry.get("name") == "pingpong_filter"
+    ]
+    if len(matching_bins) > 1:
+        raise SystemExit("duplicate pingpong_filter bin")
+    if matching_bins and matching_bins[0].get("path") != "src/bin/pingpong_filter.rs":
+        raise SystemExit("pingpong_filter bin has an unexpected path")
+    if not matching_bins:
+        cargo += BIN_BLOCK
+    return cargo.encode()
+
+
+def validate_worktree(
+    challenge: Path,
+    expected: dict[str, bytes],
+) -> None:
+    marker = challenge / MARKER_NAME
+    if marker.exists():
+        raise SystemExit(f"incomplete installation marker exists: {marker}")
+
+    dirty = set()
+    dirty.update(git_paths(challenge, "diff", "--name-only", "-z"))
+    dirty.update(git_paths(challenge, "diff", "--cached", "--name-only", "-z"))
+    dirty.update(git_paths(challenge, "ls-files", "--others", "--exclude-standard", "-z"))
+    unexpected = sorted(dirty.difference(OWNED_PATHS))
+    if unexpected:
+        raise SystemExit(f"dirty challenge path(s): {', '.join(unexpected)}")
+
+    for relative in OWNED_PATHS:
+        head = git_object_bytes(challenge, f"HEAD:{relative}")
+        index = git_object_bytes(challenge, f":{relative}")
+        working = worktree_bytes(challenge / relative)
+        allowed = (head, expected[relative])
+        if index not in allowed:
+            raise SystemExit(f"unexpected installer-owned bytes in index: {relative}")
+        if working not in allowed:
+            raise SystemExit(f"unexpected installer-owned bytes in worktree: {relative}")
+
+
+def atomic_write(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(
+        prefix=f".{path.name}.rollback-",
+        dir=path.parent,
+    )
+    temporary_path = Path(temporary)
+    try:
+        with os.fdopen(descriptor, "wb") as output:
+            output.write(data)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary_path, path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
+def restore(path: Path, data: bytes | None) -> None:
+    if data is None:
+        path.unlink(missing_ok=True)
+    else:
+        atomic_write(path, data)
+
+
+def publish_transactionally(challenge: Path, expected: dict[str, bytes]) -> None:
+    destinations = {relative: challenge / relative for relative in OWNED_PATHS}
+    if all(worktree_bytes(destinations[name]) == data for name, data in expected.items()):
         return
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(source, destination)
+
+    injection = os.environ.get("PINGPONG_INSTALL_INJECT_FAILURE")
+    valid_injections = {"after-rust", "after-binding", "after-cargo"}
+    if injection is not None and injection not in valid_injections:
+        raise SystemExit(f"unknown publication failure injection: {injection}")
+
+    backups = {name: worktree_bytes(path) for name, path in destinations.items()}
+    marker = challenge / MARKER_NAME
+    with tempfile.TemporaryDirectory(
+        prefix=".pingpong-install-stage-",
+        dir=challenge,
+    ) as temporary:
+        stage = Path(temporary)
+        staged = {}
+        for relative, data in expected.items():
+            path = stage / Path(relative).name
+            path.write_bytes(data)
+            if path.read_bytes() != data:
+                raise SystemExit(f"failed to validate staged bytes for {relative}")
+            staged[relative] = path
+
+        marker.write_text(
+            "source_commit=522d00296ab014b0f4d128915b53851516f17f4d\n"
+            "binding_sha256=82c6e68ef58a3420cda948da9c4125bfb2fadd757221d4d4299ad087cc2e3c12\n"
+        )
+        published = (
+            ("src/bin/pingpong_filter.rs", "after-rust"),
+            ("src/bin/pingpong_binding.rs", "after-binding"),
+            ("Cargo.toml", "after-cargo"),
+        )
+        try:
+            for relative, failure_point in published:
+                destination = destinations[relative]
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(staged[relative], destination)
+                if injection == failure_point:
+                    raise RuntimeError(f"injected publication failure {failure_point}")
+            for relative, data in expected.items():
+                if worktree_bytes(destinations[relative]) != data:
+                    raise RuntimeError(f"installed bytes failed validation: {relative}")
+            marker.unlink()
+        except BaseException as error:
+            rollback_errors = []
+            for relative, destination in destinations.items():
+                try:
+                    restore(destination, backups[relative])
+                except BaseException as rollback_error:
+                    rollback_errors.append(f"{relative}: {rollback_error}")
+            if rollback_errors:
+                raise SystemExit(
+                    f"{error}; rollback failed ({'; '.join(rollback_errors)}); "
+                    f"runtime-invalid marker retained at {marker}"
+                ) from error
+            marker.unlink(missing_ok=True)
+            raise SystemExit(str(error)) from error
 
 
 def install(challenge: Path, binding_path: Path) -> None:
@@ -70,26 +224,16 @@ def install(challenge: Path, binding_path: Path) -> None:
     if got_tree != want_tree:
         raise SystemExit(f"challenge tree {got_tree} != binding {want_tree}")
 
-    cargo_path = challenge / "Cargo.toml"
-    cargo = cargo_path.read_text()
-    try:
-        document = tomllib.loads(cargo)
-    except tomllib.TOMLDecodeError as error:
-        raise SystemExit(f"invalid challenge Cargo.toml: {error}") from error
-    matching_bins = [
-        entry for entry in document.get("bin", []) if entry.get("name") == "pingpong_filter"
-    ]
-    if len(matching_bins) > 1:
-        raise SystemExit("duplicate pingpong_filter bin")
-    if matching_bins and matching_bins[0].get("path") != "src/bin/pingpong_filter.rs":
-        raise SystemExit("pingpong_filter bin has an unexpected path")
-    if not matching_bins:
-        cargo += BIN_BLOCK
-
-    copy_if_changed(rust_path, challenge / "src/bin/pingpong_filter.rs")
-    copy_if_changed(binding_path, challenge / "src/bin/pingpong_binding.rs")
-    if cargo_path.read_text() != cargo:
-        cargo_path.write_text(cargo)
+    pristine_cargo = git_object_bytes(challenge, "HEAD:Cargo.toml")
+    if pristine_cargo is None:
+        raise SystemExit("challenge HEAD has no Cargo.toml")
+    expected = {
+        "Cargo.toml": expected_cargo_bytes(pristine_cargo),
+        "src/bin/pingpong_filter.rs": rust_path.read_bytes(),
+        "src/bin/pingpong_binding.rs": binding_path.read_bytes(),
+    }
+    validate_worktree(challenge, expected)
+    publish_transactionally(challenge, expected)
 
 
 def main() -> None:
