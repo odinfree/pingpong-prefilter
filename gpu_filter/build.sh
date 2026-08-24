@@ -7,6 +7,16 @@
 # "Cannot find compiler 'cl.exe' in PATH".
 set -e
 cd "$(dirname "$0")"
+
+if [ "${1:-}" = "--host-parser" ]; then
+    CXX_BIN="${CXX:-c++}"
+    HOST_OUT="${OUT:-pingpong_checkpoint_inspector}"
+    "$CXX_BIN" -std=c++17 -O2 -Wall -Wextra -Werror \
+        -DPPFS_CHECKPOINT_PARSER_ONLY -x c++ pingpong_filter.cu -o "$HOST_OUT"
+    echo "built $HOST_OUT"
+    exit 0
+fi
+
 ARCH="${ARCH:-sm_89}"
 OUT="${OUT:-pingpong_gpu}"
 NVCC_FLAGS="-arch=$ARCH -O3 -lineinfo -Xptxas -v -Xptxas -O3 -allow-unsupported-compiler ${NVCC_EXTRA:-}"
@@ -38,6 +48,10 @@ BAT
     echo "built $OUT.exe"
     ;;
   *)
+    if ! command -v nvcc >/dev/null 2>&1; then
+      echo "BLOCKED_LOCAL_NVCC: nvcc not found in PATH; host/static checkpoint gates remain available via build.sh --host-parser" >&2
+      exit 77
+    fi
     echo "nvcc $NVCC_FLAGS -o $OUT pingpong_filter.cu"
     nvcc $NVCC_FLAGS -o "$OUT" pingpong_filter.cu
     echo "built $OUT"

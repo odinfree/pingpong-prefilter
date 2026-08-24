@@ -124,8 +124,8 @@ def check_source_structure(rust_source: str, cuda_source: str) -> None:
     assert cuda_point_add.count("coord_sub_circuit(") == 3
     assert cuda_point_add.count("coord_rsub_circuit(") == 1
 
-    # Coordinate folds stay independent of the CPU model's generated geometry;
-    # CUDA remains on the legacy schedule until its own source-binding task.
+    # Coordinate folds stay independent of the now checkpoint-owned CUDA
+    # geometry.  The sealed checkpoint supplies split folds and domains.
     assert 'include!("pingpong_binding.rs")' in rust_source
     assert "fn from_binding() -> Self" in rust_source
     assert "fold_div: bound::FOLD_DIV as u32" in rust_source
@@ -133,9 +133,13 @@ def check_source_structure(rust_source: str, cuda_source: str) -> None:
     assert "const EXACT_N_OPS: u64 = 12_553_305;" in rust_source
     assert 'const CHECKPOINT_MAGIC: &[u8; 8] = b"PPFSCKP2";' in rust_source
     assert "VALIDATED_OPS" not in rust_source
-    assert 'env_usize("SUB4_PP_ROUNDS_MUL", m.rounds_div - 2)' in cuda_source
-    assert 'env_usize("SUB4_PP_REPLAY_FOLD_WINDOW", 54)' in cuda_source
-    assert "const int BREAK_1=40" in cuda_source
+    assert "c_fold_div, c_fold_mul" in cuda_source
+    assert "c_endpoint_div_m, c_endpoint_mul_m, c_round1_m, c_seed_m" in cuda_source
+    assert "walk_back_round(u, v, wp, r, sign, wr, c_fold_div)" in cuda_source
+    assert "smdapf(nt, sign ^ 1ULL, x, y, c_fold_mul)" in cuda_source
+    assert "SUB4_PP_ROUNDS_MUL" not in cuda_source
+    assert "SUB4_PP_REPLAY_FOLD_WINDOW" not in cuda_source
+    assert "BREAK_1" not in cuda_source
 
 
 def check_pre_fix_mutations_are_rejected(rust_source: str, cuda_source: str) -> None:

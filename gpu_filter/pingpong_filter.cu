@@ -1,10 +1,11 @@
 // ===========================================================================
 // pingpong_gpu -- CUDA classical prefilter for the ping-pong divider circuit.
 //
-// A function-by-function transliteration of the VALIDATED CPU reference
-//   src/bin/pingpong_filter.rs   (md5 f35c70fe1d0859c9124a568b97b0d269)
-// against circuit commit cc82b18.  Every device function below names the Rust
-// line it mirrors; when in doubt, the Rust file is the authority.
+// A function-by-function transliteration of the admitted CPU reference and its
+// sealed PPFSCKP2 wire authority for source 522d00296ab014b0f4d128915b53851516f17f4d
+// / tree eab2326ce33549eceeb5c10aa64eae33f148b0ac.  Every device function below
+// names the Rust function it mirrors; the committed Rust implementation and
+// mutation tests are authoritative.
 //
 // SCOPE: CLASSICAL CHANNELS ONLY.  The chunk-boundary and flag comparators of
 // the circuit fail through the PHASE channel and are invisible to any purely
@@ -12,7 +13,7 @@
 // eval_circuit phase-confirm.  See README.md.
 //
 // LIMB CHOICE: 64-bit limbs throughout, word-for-word with the Rust reference.
-// This is deliberate for v1: the width-adaptive walk masks and truncates at
+// This is deliberate: the width-adaptive walk masks and truncates at
 // 64*NL boundaries, and moving those boundaries is a documented FALSE-NEGATIVE
 // hazard.  A 32-bit-limb rewrite is a measured-speedup follow-up, not a
 // correctness prerequisite.
@@ -23,24 +24,18 @@
 #include <cstring>
 #include <cstdint>
 #include <chrono>
+#include <array>
+#include <climits>
+#include <stdexcept>
 #include <vector>
 #include <string>
-#include <cuda_runtime.h>
-#ifdef _WIN32
-#include <io.h>
-#include <fcntl.h>
-#endif
 
 typedef unsigned long long u64;
 typedef unsigned int       u32;
 typedef unsigned char      u8;
 
-#define CUCHK(x) do { cudaError_t _e = (x); if (_e != cudaSuccess) { \
-    fprintf(stderr, "pingpong_gpu: CUDA error at %s:%d (%s): %s\n", __FILE__, __LINE__, #x, \
-            cudaGetErrorString(_e)); exit(3);} } while (0)
-
 // ---------------------------------------------------------------------------
-// shape constants (mirror pingpong_filter.rs)
+// Exact source/checkpoint authority and shape constants.
 // ---------------------------------------------------------------------------
 #define N_BITS       256
 #define VALUE_WIDTH  259          // N + 3
@@ -48,11 +43,267 @@ typedef unsigned char      u8;
 #define RATE         136          // SHAKE256 rate
 #define TAIL_OPS     96
 #define ABSORB_BPO   49
-#define CKP_SIZE     5064
+#define CKP_SIZE     8086
+#define CKP_PAYLOAD  8070
 #define MAX_ROUNDS   1024
 #define MAX_BLK      64
 #define FCV          0x1000003d1ULL
 #define TAPE_WORDS   (MAX_ROUNDS / 32)
+
+static const char EXACT_SOURCE_COMMIT[] = "522d00296ab014b0f4d128915b53851516f17f4d";
+static const char EXACT_SOURCE_TREE[] = "eab2326ce33549eceeb5c10aa64eae33f148b0ac";
+static const char EXACT_BINDING_SHA256[] = "82c6e68ef58a3420cda948da9c4125bfb2fadd757221d4d4299ad087cc2e3c12";
+static const char EXACT_OPS_SHA256[] = "a4995dc4be4b7b314853d379941141b3b5753110412c07e8a2bc5d097d218ed1";
+static const char EXACT_CHECKPOINT_SHA256[] = "d8a7179adefae378ce27cfdd1355078378b5457e720c481764309934ac07d22e";
+static const u64 EXACT_N_OPS = 12553305ULL;
+
+struct CheckpointV2 {
+    u64 n_ops, residual_len, rounds_div, rounds_mul;
+    int fold_div, fold_mul, endpoint_div_m, endpoint_mul_m, round1_m, seed_m;
+    int flag_w, chunk_w;
+    std::string source_commit, source_tree;
+    std::array<u8, 32> binding_sha256{}, ops_sha256{};
+    std::vector<unsigned short> wid_div, wid_mul;
+    std::array<u64, 25> state{};
+    std::array<u8, RATE> residual{};
+    std::array<u8, TAIL_OPS * ABSORB_BPO> tail{};
+};
+
+struct Cursor {
+    const std::vector<u8> &bytes;
+    size_t pos = 0;
+
+    const u8 *take(size_t n) {
+        if (pos > bytes.size() || n > bytes.size() - pos)
+            throw std::runtime_error("truncated checkpoint");
+        const u8 *out = bytes.data() + pos;
+        pos += n;
+        return out;
+    }
+
+    u64 u64le() {
+        const u8 *p = take(8);
+        u64 out = 0;
+        for (int i = 0; i < 8; ++i) out |= (u64)p[i] << (8 * i);
+        return out;
+    }
+
+    unsigned short u16le() {
+        const u8 *p = take(2);
+        return (unsigned short)((unsigned)p[0] | ((unsigned)p[1] << 8));
+    }
+};
+
+static u32 rotr32(u32 x, unsigned n) { return (x >> n) | (x << (32 - n)); }
+
+static std::array<u8, 32> sha256_bytes(const std::vector<u8> &input) {
+    static const u32 K[64] = {
+        0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+        0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+        0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+        0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+        0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+        0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+        0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+        0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u };
+    u32 h[8] = { 0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
+                 0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u };
+    std::vector<u8> padded(input);
+    const u64 bit_len = (u64)input.size() * 8ULL;
+    padded.push_back(0x80);
+    while ((padded.size() & 63u) != 56u) padded.push_back(0);
+    for (int i = 7; i >= 0; --i) padded.push_back((u8)(bit_len >> (8 * i)));
+
+    for (size_t off = 0; off < padded.size(); off += 64) {
+        u32 w[64];
+        for (int i = 0; i < 16; ++i) {
+            const u8 *p = padded.data() + off + (size_t)i * 4;
+            w[i] = ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | (u32)p[3];
+        }
+        for (int i = 16; i < 64; ++i) {
+            u32 s0 = rotr32(w[i-15], 7) ^ rotr32(w[i-15], 18) ^ (w[i-15] >> 3);
+            u32 s1 = rotr32(w[i-2], 17) ^ rotr32(w[i-2], 19) ^ (w[i-2] >> 10);
+            w[i] = w[i-16] + s0 + w[i-7] + s1;
+        }
+        u32 a=h[0],b=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],hh=h[7];
+        for (int i = 0; i < 64; ++i) {
+            u32 s1 = rotr32(e,6) ^ rotr32(e,11) ^ rotr32(e,25);
+            u32 ch = (e & f) ^ ((~e) & g);
+            u32 t1 = hh + s1 + ch + K[i] + w[i];
+            u32 s0 = rotr32(a,2) ^ rotr32(a,13) ^ rotr32(a,22);
+            u32 maj = (a & b) ^ (a & c) ^ (b & c);
+            u32 t2 = s0 + maj;
+            hh=g; g=f; f=e; e=d+t1; d=c; c=b; b=a; a=t1+t2;
+        }
+        h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=hh;
+    }
+    std::array<u8, 32> out{};
+    for (int i = 0; i < 8; ++i) {
+        out[4*i]=(u8)(h[i]>>24); out[4*i+1]=(u8)(h[i]>>16);
+        out[4*i+2]=(u8)(h[i]>>8); out[4*i+3]=(u8)h[i];
+    }
+    return out;
+}
+
+static std::string hex_bytes(const u8 *bytes, size_t len) {
+    static const char H[] = "0123456789abcdef";
+    std::string out(len * 2, '0');
+    for (size_t i = 0; i < len; ++i) {
+        out[2*i] = H[bytes[i] >> 4];
+        out[2*i+1] = H[bytes[i] & 15];
+    }
+    return out;
+}
+
+static std::vector<u8> read_exact_checkpoint_file(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) throw std::runtime_error(std::string("cannot open checkpoint ") + path);
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); throw std::runtime_error("cannot size checkpoint"); }
+    long file_size = ftell(f);
+    if (file_size < 0) { fclose(f); throw std::runtime_error("cannot size checkpoint"); }
+    if (file_size != CKP_SIZE) {
+        fclose(f);
+        throw std::runtime_error("noncanonical checkpoint file size " + std::to_string(file_size) +
+                                 ", expected " + std::to_string(CKP_SIZE));
+    }
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); throw std::runtime_error("cannot rewind checkpoint"); }
+    std::vector<u8> bytes(CKP_SIZE);
+    size_t got = fread(bytes.data(), 1, bytes.size(), f);
+    int extra = fgetc(f);
+    int close_result = fclose(f);
+    if (got != bytes.size() || extra != EOF || close_result != 0)
+        throw std::runtime_error("failed to read exact checkpoint bytes");
+    return bytes;
+}
+
+static void require_u64(const char *name, u64 got, u64 expected) {
+    if (got != expected)
+        throw std::runtime_error(std::string("bad ") + name + " " + std::to_string(got) +
+                                 ", expected " + std::to_string(expected));
+}
+
+static CheckpointV2 read_checkpoint_v2(const char *path) {
+    std::vector<u8> bytes = read_exact_checkpoint_file(path);
+    Cursor c{bytes};
+    if (memcmp(c.take(8), "PPFSCKP2", 8) != 0)
+        throw std::runtime_error("bad checkpoint magic: expected PPFSCKP2");
+    u64 payload_len = c.u64le();
+    require_u64("checkpoint payload size", payload_len, CKP_PAYLOAD);
+    if (payload_len != (u64)(bytes.size() - c.pos))
+        throw std::runtime_error("noncanonical checkpoint payload length");
+
+    CheckpointV2 out{};
+    out.n_ops = c.u64le();
+    out.residual_len = c.u64le();
+    out.source_commit.assign((const char *)c.take(40), 40);
+    out.source_tree.assign((const char *)c.take(40), 40);
+    memcpy(out.binding_sha256.data(), c.take(32), 32);
+    memcpy(out.ops_sha256.data(), c.take(32), 32);
+    out.rounds_div = c.u64le();
+    out.rounds_mul = c.u64le();
+    u64 fold_div = c.u64le(), fold_mul = c.u64le();
+    u64 endpoint_div_m = c.u64le(), endpoint_mul_m = c.u64le();
+    u64 round1_m = c.u64le(), seed_m = c.u64le();
+    u64 flag_w = c.u64le(), chunk_w = c.u64le();
+    u64 wid_div_len = c.u64le(), wid_mul_len = c.u64le();
+
+    require_u64("operation count", out.n_ops, EXACT_N_OPS);
+    require_u64("residual length", out.residual_len, 83);
+    if (out.source_commit != EXACT_SOURCE_COMMIT) throw std::runtime_error("bad source commit");
+    if (out.source_tree != EXACT_SOURCE_TREE) throw std::runtime_error("bad source tree");
+    if (hex_bytes(out.binding_sha256.data(), 32) != EXACT_BINDING_SHA256)
+        throw std::runtime_error("bad binding SHA-256");
+    if (hex_bytes(out.ops_sha256.data(), 32) != EXACT_OPS_SHA256)
+        throw std::runtime_error("bad ops SHA-256");
+    require_u64("divide rounds", out.rounds_div, 694);
+    require_u64("multiply rounds", out.rounds_mul, 693);
+    require_u64("divide fold", fold_div, 54);
+    require_u64("multiply fold", fold_mul, 53);
+    require_u64("divide endpoint domain", endpoint_div_m, 54);
+    require_u64("multiply endpoint domain", endpoint_mul_m, 53);
+    require_u64("round-one domain", round1_m, 58);
+    require_u64("seed domain", seed_m, 66);
+    require_u64("flag width", flag_w, 22);
+    require_u64("chunk width", chunk_w, 22);
+    require_u64("divide width-array length", wid_div_len, out.rounds_div);
+    require_u64("multiply width-array length", wid_mul_len, out.rounds_mul);
+    if (wid_div_len > MAX_ROUNDS || wid_mul_len > MAX_ROUNDS)
+        throw std::runtime_error("width-array length exceeds compiled maximum");
+    if (wid_div_len > (bytes.size() - c.pos) / 2 ||
+        wid_mul_len > (bytes.size() - c.pos - (size_t)wid_div_len * 2) / 2)
+        throw std::runtime_error("width-array byte length exceeds checkpoint");
+
+    out.fold_div=(int)fold_div; out.fold_mul=(int)fold_mul;
+    out.endpoint_div_m=(int)endpoint_div_m; out.endpoint_mul_m=(int)endpoint_mul_m;
+    out.round1_m=(int)round1_m; out.seed_m=(int)seed_m;
+    out.flag_w=(int)flag_w; out.chunk_w=(int)chunk_w;
+    out.wid_div.reserve((size_t)wid_div_len);
+    out.wid_mul.reserve((size_t)wid_mul_len);
+    for (u64 i = 0; i < wid_div_len; ++i) out.wid_div.push_back(c.u16le());
+    for (u64 i = 0; i < wid_mul_len; ++i) out.wid_mul.push_back(c.u16le());
+    for (unsigned short width : out.wid_div)
+        if (width < 8 || width > VALUE_WIDTH) throw std::runtime_error("bad divide width");
+    for (unsigned short width : out.wid_mul)
+        if (width < 8 || width > VALUE_WIDTH) throw std::runtime_error("bad multiply width");
+    for (u64 &lane : out.state) lane = c.u64le();
+    memcpy(out.residual.data(), c.take(RATE), RATE);
+    for (size_t i = (size_t)out.residual_len; i < RATE; ++i)
+        if (out.residual[i] != 0) throw std::runtime_error("noncanonical residual padding");
+    memcpy(out.tail.data(), c.take(TAIL_OPS * ABSORB_BPO), TAIL_OPS * ABSORB_BPO);
+    if (c.pos != bytes.size()) throw std::runtime_error("trailing checkpoint bytes");
+
+    std::array<u8, 32> digest = sha256_bytes(bytes);
+    if (hex_bytes(digest.data(), digest.size()) != EXACT_CHECKPOINT_SHA256)
+        throw std::runtime_error("checkpoint SHA-256 does not match pinned exact digest");
+    return out;
+}
+
+static void print_checkpoint_info(const CheckpointV2 &checkpoint) {
+    printf("checkpoint=ok\n");
+    printf("checkpoint_sha256=%s\n", EXACT_CHECKPOINT_SHA256);
+    printf("n_ops=%llu\n", (unsigned long long)checkpoint.n_ops);
+    printf("source_commit=%s\n", checkpoint.source_commit.c_str());
+    printf("source_tree=%s\n", checkpoint.source_tree.c_str());
+    printf("binding_sha256=%s\n", hex_bytes(checkpoint.binding_sha256.data(), 32).c_str());
+    printf("ops_bin_sha256=%s\n", hex_bytes(checkpoint.ops_sha256.data(), 32).c_str());
+    printf("rounds=%llu/%llu\n", (unsigned long long)checkpoint.rounds_div,
+           (unsigned long long)checkpoint.rounds_mul);
+    printf("folds=%d/%d\n", checkpoint.fold_div, checkpoint.fold_mul);
+    printf("domains=%d/%d/%d/%d\n", checkpoint.endpoint_div_m, checkpoint.endpoint_mul_m,
+           checkpoint.round1_m, checkpoint.seed_m);
+    printf("flag_chunk=%d/%d\n", checkpoint.flag_w, checkpoint.chunk_w);
+    printf("width_lengths=%zu/%zu\n", checkpoint.wid_div.size(), checkpoint.wid_mul.size());
+    printf("checkpoint_bytes=%d\n", CKP_SIZE);
+    printf("payload_bytes=%d\n", CKP_PAYLOAD);
+    printf("residual_len=%llu\n", (unsigned long long)checkpoint.residual_len);
+}
+
+#ifdef PPFS_CHECKPOINT_PARSER_ONLY
+int main(int argc, char **argv) {
+    if (argc != 3 || std::string(argv[1]) != "--inspect-checkpoint") {
+        fprintf(stderr, "usage: checkpoint_inspector --inspect-checkpoint <PPFSCKP2>\n");
+        return 2;
+    }
+    try {
+        CheckpointV2 checkpoint = read_checkpoint_v2(argv[2]);
+        print_checkpoint_info(checkpoint);
+        return 0;
+    } catch (const std::exception &error) {
+        fprintf(stderr, "pingpong_gpu: %s\n", error.what());
+        return 2;
+    }
+}
+#else
+
+#include <cuda_runtime.h>
+#ifdef _WIN32
+#include <io.h>
+#include <fcntl.h>
+#endif
+
+#define CUCHK(x) do { cudaError_t _e = (x); if (_e != cudaSuccess) { \
+    fprintf(stderr, "pingpong_gpu: CUDA error at %s:%d (%s): %s\n", __FILE__, __LINE__, #x, \
+            cudaGetErrorString(_e)); exit(3);} } while (0)
 
 // ===========================================================================
 // Keccak-f[1600]                                     (pingpong_filter.rs:57)
@@ -349,7 +600,10 @@ __host__ __device__ void jac_add_affine(Jac *o, const Jac *p, const u64 qx[4], c
 __constant__ u64 c_masks[VALUE_WIDTH + 1][5];
 __constant__ unsigned short c_wid_div[MAX_ROUNDS];
 __constant__ unsigned short c_wid_mul[MAX_ROUNDS];
-__constant__ int c_rounds_div, c_rounds_mul, c_fold_w, c_endpoint_m, c_seed_m;
+__constant__ int c_rounds_div, c_rounds_mul;
+__constant__ int c_fold_div, c_fold_mul;
+__constant__ int c_endpoint_div_m, c_endpoint_mul_m, c_round1_m, c_seed_m;
+__constant__ int c_flag_w, c_chunk_w;
 __constant__ u64 c_state0[25];
 __constant__ u64 c_stream[MAX_BLK * 17];
 __constant__ u32 c_patch[TAIL_OPS];   // blk:8 | lane:5 | shift:6 | noncebit:6
@@ -503,6 +757,58 @@ __device__ __forceinline__ void fused_lift_round0_reverse(u64 v[5], u64 a0, int 
     w_xor_bit(v, N_BITS + 2, not_a1);
 }
 
+__device__ __forceinline__ void const_trunc(u64 out[4], const u64 acc[4], u64 c,
+                                            int mbits, int sub);
+
+__device__ __forceinline__ void xor_p_into_w(u64 value[5]) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) value[i] ^= c_PMOD[i];
+}
+
+__device__ __forceinline__ void add_one_to_high_slice(u64 value[5], int width, int subtract) {
+    u64 carry_or_borrow = 1;
+    for (int bit = N_BITS - 1; bit < width; ++bit) {
+        u64 old = w_bit(value, bit);
+        w_set_bit(value, bit, old ^ carry_or_borrow);
+        carry_or_borrow &= subtract ? (1ULL ^ old) : old;
+    }
+}
+
+__device__ __forceinline__ u64 fused_round1_forward(u64 u[5], const u64 v[5],
+                                                    int width, int low_width) {
+    u64 sign = w_bit(u, 1) ^ w_bit(v, 1);
+    xor_p_into_w(u);
+    for (int bit = 0; bit < width - 1; ++bit) w_xor_bit(u, bit, w_bit(v, bit + 1));
+    w_xor_bit(u, width - 1, w_bit(v, width - 1));
+    if (sign == 1) {
+#pragma unroll
+        for (int i = 0; i < 5; ++i) u[i] ^= c_masks[width][i];
+    }
+    u64 low[4] = {u[0], u[1], u[2], u[3]};
+    const_trunc(low, low, (FCV - 1) >> 1, low_width, 1);
+    u[0]=low[0]; u[1]=low[1]; u[2]=low[2]; u[3]=low[3];
+    add_one_to_high_slice(u, width, 0);
+#pragma unroll
+    for (int i = 0; i < 5; ++i) u[i] &= c_masks[width][i];
+    return sign;
+}
+
+__device__ __forceinline__ u64 fused_round1_reverse(u64 u[5], const u64 v[5], u64 sign,
+                                                    int width, int low_width) {
+    add_one_to_high_slice(u, width, 1);
+    u64 low[4] = {u[0], u[1], u[2], u[3]};
+    const_trunc(low, low, (FCV - 1) >> 1, low_width, 0);
+    u[0]=low[0]; u[1]=low[1]; u[2]=low[2]; u[3]=low[3];
+    if (sign == 1) {
+#pragma unroll
+        for (int i = 0; i < 5; ++i) u[i] ^= c_masks[width][i];
+    }
+    w_xor_bit(u, width - 1, w_bit(v, width - 1));
+    for (int bit = width - 2; bit >= 0; --bit) w_xor_bit(u, bit, w_bit(v, bit + 1));
+    xor_p_into_w(u);
+    return sign ^ w_bit(u, 1) ^ w_bit(v, 1);
+}
+
 // ===========================================================================
 // forward walk                                      (pingpong_filter.rs:766)
 // ===========================================================================
@@ -525,6 +831,7 @@ __device__ __forceinline__ u64 walk_round_n(u64 u[5], u64 v[5], int r, int w) {
     w_and_n<NL>(u, u, mask);
     w_and_n<NL>(v, v, mask);
     if (r == 0) return fused_lift_round0_forward(v);
+    if (r == 1) return fused_round1_forward(u, v, w, c_round1_m);
     if ((r & 1) == 0) return walk_core<NL>(u, v, w);   // even: src=u, tgt=v
     else              return walk_core<NL>(v, u, w);   // odd : src=v, tgt=u
 }
@@ -561,6 +868,7 @@ __device__ __forceinline__ void walk_back_round_n(u64 u[5], u64 v[5], int w_prev
                                                   int r, u64 sign, int w, int fold_w) {
     if (w > w_prev) { sign_extend(u, w_prev, w); sign_extend(v, w_prev, w); }
     if (r == 0) { fused_lift_round0_reverse(v, sign, fold_w); return; }
+    if (r == 1) { (void)fused_round1_reverse(u, v, sign, w, c_round1_m); return; }
     if ((r & 1) == 0) walk_back_core<NL>(u, v, sign, w);
     else              walk_back_core<NL>(v, u, sign, w);
 }
@@ -715,7 +1023,6 @@ __host__ __device__ __forceinline__ void coord_rsub_circuit(
 __device__ void pingpong_divide(u64 dxr[4], u64 lam[4], const u64 den[4], const u64 num[4],
                                 u32 *tape) {
     const int rounds = c_rounds_div;
-    const int fold_w = c_fold_w, endpoint_m = c_endpoint_m, seed_m = c_seed_m;
     u64 u[5] = { c_PMOD[0], c_PMOD[1], c_PMOD[2], c_PMOD[3], 0 };
     u64 v[5] = { den[0], den[1], den[2], den[3], 0 };
     for (int r = 0; r < rounds; ++r) {
@@ -736,22 +1043,22 @@ __device__ void pingpong_divide(u64 dxr[4], u64 lam[4], const u64 den[4], const 
         u64 sign = (tape[r >> 5] >> (r & 31)) & 1u;
         u64 nt[4];
         if ((r & 1) == 0) {                 // even: src = x, tgt = y
-            if (r == 0) mod_halve_pm(nt, y, endpoint_m);
-            else        smaph(nt, sign, x, y, fold_w);
+            if (r == 0) mod_halve_pm(nt, y, c_endpoint_div_m);
+            else        smaph(nt, sign, x, y, c_fold_div);
             u4_copy(y, nt);
         } else {                             // odd:  src = y, tgt = x
-            if (r == 1) { u64 s[4]; seed_round_one(s, sign, y, x, seed_m);
-                          mod_halve_pm(nt, s, endpoint_m); }
-            else        smaph(nt, sign, y, x, fold_w);
+            if (r == 1) { u64 s[4]; seed_round_one(s, sign, y, x, c_seed_m);
+                          mod_halve_pm(nt, s, c_endpoint_div_m); }
+            else        smaph(nt, sign, y, x, c_fold_div);
             u4_copy(x, nt);
         }
     }
-    conditional_mod_negate(y, sv, y, endpoint_m);
+    conditional_mod_negate(y, sv, y, c_endpoint_div_m);
     int wp = w;
     for (int r = rounds - 1; r >= 0; --r) {
         int wr = (int)c_wid_div[r];
         u64 sign = (tape[r >> 5] >> (r & 31)) & 1u;
-        walk_back_round(u, v, wp, r, sign, wr, fold_w);
+        walk_back_round(u, v, wp, r, sign, wr, c_fold_div);
         wp = wr;
     }
     if (wp < VALUE_WIDTH) sign_extend(v, wp, VALUE_WIDTH);
@@ -763,7 +1070,6 @@ __device__ void pingpong_divide(u64 dxr[4], u64 lam[4], const u64 den[4], const 
 __device__ void pingpong_multiply(u64 xout[4], u64 yout[4], const u64 den[4], const u64 num[4],
                                   u32 *tape) {
     const int rounds = c_rounds_mul;
-    const int fold_w = c_fold_w, endpoint_m = c_endpoint_m, seed_m = c_seed_m;
     u64 u[5] = { c_PMOD[0], c_PMOD[1], c_PMOD[2], c_PMOD[3], 0 };
     u64 v[5] = { den[0], den[1], den[2], den[3], 0 };
     for (int r = 0; r < rounds; ++r) {
@@ -779,19 +1085,21 @@ __device__ void pingpong_multiply(u64 xout[4], u64 yout[4], const u64 den[4], co
         v[i] = sv ? c_masks[w][i] : ((i == 0) ? 1ULL : 0ULL);
     }
     u64 x[4], y[4];
-    conditional_mod_negate(x, su, num, endpoint_m);
-    conditional_mod_negate(y, sv, num, endpoint_m);
+    // Source conditional_mod_negate is a divide-domain (54-bit) helper even
+    // when preparing multiply coefficients; only mod_double uses domain 53.
+    conditional_mod_negate(x, su, num, c_endpoint_div_m);
+    conditional_mod_negate(y, sv, num, c_endpoint_div_m);
     for (int r = rounds - 1; r >= 0; --r) {
         u64 sign = (tape[r >> 5] >> (r & 31)) & 1u;
         u64 nt[4];
         if ((r & 1) == 0) {                 // even: src = x, tgt = y
-            if (r > 1) smdapf(nt, sign ^ 1ULL, x, y, fold_w);
-            else       mod_double_pm(nt, y, endpoint_m);            // r == 0
+            if (r > 1) smdapf(nt, sign ^ 1ULL, x, y, c_fold_mul);
+            else       mod_double_pm(nt, y, c_endpoint_mul_m);       // r == 0
             u4_copy(y, nt);
         } else {                             // odd:  src = y, tgt = x
-            if (r > 1) smdapf(nt, sign ^ 1ULL, y, x, fold_w);
-            else { u64 t[4]; mod_double_pm(t, x, endpoint_m);        // r == 1
-                   seed_round_one_inverse(nt, sign, y, t, seed_m); }
+            if (r > 1) smdapf(nt, sign ^ 1ULL, y, x, c_fold_mul);
+            else { u64 t[4]; mod_double_pm(t, x, c_endpoint_mul_m);  // r == 1
+                   seed_round_one_inverse(nt, sign, y, t, c_seed_m); }
             u4_copy(x, nt);
         }
     }
@@ -799,7 +1107,7 @@ __device__ void pingpong_multiply(u64 xout[4], u64 yout[4], const u64 den[4], co
     for (int r = rounds - 1; r >= 0; --r) {
         int wr = (int)c_wid_mul[r];
         u64 sign = (tape[r >> 5] >> (r & 31)) & 1u;
-        walk_back_round(u, v, wp, r, sign, wr, fold_w);
+        walk_back_round(u, v, wp, r, sign, wr, c_fold_div);
         wp = wr;
     }
     if (wp < VALUE_WIDTH) sign_extend(v, wp, VALUE_WIDTH);
@@ -1108,84 +1416,35 @@ static void build_comb(std::vector<u64> &pts) {
     h_batch_to_affine(jacs, pts);
 }
 
-// Model::new                                        (pingpong_filter.rs:604)
-struct HModel {
-    int rounds_div, rounds_mul, fold_w, endpoint_w, endpoint_m, seed_m;
-    std::vector<unsigned short> wid_div, wid_mul;
-};
-static long env_usize(const char *n, long dflt) {
-    const char *v = getenv(n);
-    if (!v || !*v) return dflt;
-    char *e = 0; long r = strtol(v, &e, 10);
-    return (e && *e == 0) ? r : dflt;
-}
-static int satsub(int a, int b) { return (a > b) ? (a - b) : 0; }
-static int value_width(int round) {
-    const int BREAK_1=40, BREAK_2=304, SLOPE_1=17, SLOPE_2=34, SLOPE_3=40, MARGIN=4;
-    int start = N_BITS + MARGIN, width;
-    if (round < BREAK_1) width = satsub(start, SLOPE_1 * round / 100);
-    else {
-        int at_first = satsub(start, SLOPE_1 * BREAK_1 / 100);
-        if (round < BREAK_2) width = satsub(at_first, SLOPE_2 * (round - BREAK_1) / 100);
-        else {
-            int at_second = satsub(at_first, SLOPE_2 * (BREAK_2 - BREAK_1) / 100);
-            width = satsub(at_second, SLOPE_3 * (round - BREAK_2) / 100);
-        }
-    }
-    if (width < 8) width = 8;
-    if (width > VALUE_WIDTH) width = VALUE_WIDTH;
-    return width;
-}
-static HModel build_model(int verbose) {
-    if (getenv("SUB4_PINGPONG_SEPARATE_LIFT")) {
-        fprintf(stderr, "pingpong_gpu: SUB4_PINGPONG_SEPARATE_LIFT is not modelled; refusing to guess.\n"); exit(2);
-    }
-    if (getenv("SUB4_LEGACY_POINT_ADD")) {
-        fprintf(stderr, "pingpong_gpu: SUB4_LEGACY_POINT_ADD selects the trailmix circuit, not pingpong.\n"); exit(2);
-    }
-    HModel m;
-    m.rounds_div = (int)env_usize("SUB4_PP_ROUNDS", 700);
-    m.rounds_mul = (int)env_usize("SUB4_PP_ROUNDS_MUL", m.rounds_div - 2);
-    m.fold_w     = (int)env_usize("SUB4_PP_REPLAY_FOLD_WINDOW", 54);
-    m.endpoint_w = (int)env_usize("SUB4_PP_ENDPOINT_FOLD_WINDOW", 20);
-    if (m.fold_w < 36 || m.fold_w > 64) {
-        fprintf(stderr, "pingpong_gpu: REPLAY_FOLD_WINDOW %d outside the modelled range\n", m.fold_w); exit(2);
-    }
-    if (m.rounds_div > MAX_ROUNDS || m.rounds_mul > MAX_ROUNDS || m.rounds_div < 3 || m.rounds_mul < 3) {
-        fprintf(stderr, "pingpong_gpu: round count outside the compiled range (max %d)\n", MAX_ROUNDS); exit(2);
-    }
-    const int hsb_f = 32;
-    m.endpoint_m = ((hsb_f + m.endpoint_w) > (N_BITS - 2) ? (N_BITS - 2) : (hsb_f + m.endpoint_w)) + 2;
-    m.seed_m     = ((hsb_f + 32)           > (N_BITS - 2) ? (N_BITS - 2) : (hsb_f + 32))           + 2;
-    int rescale = getenv("SUB4_PP_WIDTH_RESCALE") ? 1 : 0;
-    m.wid_div.resize(m.rounds_div);
-    for (int r = 0; r < m.rounds_div; ++r) {
-        int idx = (!rescale || m.rounds_div <= 1) ? r : (r * (704 - 1) / (m.rounds_div - 1));
-        m.wid_div[r] = (unsigned short)value_width(idx);
-    }
-    m.wid_mul.resize(m.rounds_mul);
-    for (int r = 0; r < m.rounds_mul; ++r) {
-        int idx = (!rescale || m.rounds_div <= 1) ? r : (r * (704 - 1) / (m.rounds_div - 1));
-        m.wid_mul[r] = (unsigned short)value_width(idx);
-    }
-    if (verbose)
-        fprintf(stderr, "model windows: rounds_div=%d rounds_mul=%d replay_fold=%d endpoint_fold=%d "
-                        "(must match pingpong_div.rs)\n",
-                m.rounds_div, m.rounds_mul, m.fold_w, m.endpoint_m - 34);
-    return m;
-}
-
 static void usage() {
     fprintf(stderr,
-      "usage: pingpong_gpu --checkpoint <blob> --ops <count> --from <n> --to <n>\n"
+      "usage: pingpong_gpu --checkpoint <PPFSCKP2> --from <n> --to <n>\n"
       "       [--device N] [--batch N] [--window N] [--screen] [--selftest] [--verbose]\n"
-      "       [--allow-op-mismatch]\n"
+      "       pingpong_gpu --inspect-checkpoint <PPFSCKP2>\n"
       "stdout: one \"<nonce> <classical_mismatch_count>\" line per nonce, ascending.\n"
       "Default is EXACT mode (full count; diffable against pingpong_filter).\n"
       "--screen enables first-mismatch early exit; count is then 0 (clean) or 1 (dirty).\n"
       "THIS IS A SCREEN, NOT A VALIDATOR: phase-channel failures are invisible here, so\n"
       "every clean nonce still needs a CPU eval_circuit confirm.\n");
     exit(2);
+}
+static long long parse_nonnegative(const char *name, const char *raw) {
+    if (!raw || !*raw) { fprintf(stderr, "pingpong_gpu: %s needs an integer\n", name); exit(2); }
+    unsigned long long value = 0;
+    for (const char *p = raw; *p; ++p) {
+        if (*p < '0' || *p > '9') { fprintf(stderr, "pingpong_gpu: bad %s value\n", name); exit(2); }
+        unsigned digit = (unsigned)(*p - '0');
+        if (value > ((unsigned long long)LLONG_MAX - digit) / 10ULL) {
+            fprintf(stderr, "pingpong_gpu: %s value is too large\n", name); exit(2);
+        }
+        value = value * 10ULL + digit;
+    }
+    return (long long)value;
+}
+static int parse_int(const char *name, const char *raw) {
+    long long value = parse_nonnegative(name, raw);
+    if (value > INT_MAX) { fprintf(stderr, "pingpong_gpu: %s value is too large\n", name); exit(2); }
+    return (int)value;
 }
 static void hexbe(char *dst, const u64 a[4]) {
     sprintf(dst, "%016llx%016llx%016llx%016llx", a[3], a[2], a[1], a[0]);
@@ -1200,76 +1459,60 @@ int main(int argc, char **argv) {
     // `diff` against the CPU filter, which writes bare LF.
     _setmode(_fileno(stdout), _O_BINARY);
 #endif
+    if (argc >= 2 && std::string(argv[1]) == "--inspect-checkpoint") {
+        if (argc != 3) usage();
+        try {
+            CheckpointV2 checkpoint = read_checkpoint_v2(argv[2]);
+            print_checkpoint_info(checkpoint);
+            return 0;
+        } catch (const std::exception &error) {
+            fprintf(stderr, "pingpong_gpu: %s\n", error.what());
+            return 2;
+        }
+    }
+
     const char *ckpath = 0;
-    long long want_ops = -1, from = -1, to = -1;
-    int device = 0, batch = 1024, window = 1024, screen = 0, selftest = 0, verbose = 0, allow_mm = 0;
+    long long from = -1, to = -1;
+    int device = 0, batch = 1024, window = 1024, screen = 0, selftest = 0, verbose = 0;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         #define NEXT() (((i + 1) < argc) ? argv[++i] : (usage(), (char*)0))
-        if      (a == "--checkpoint") ckpath = NEXT();
-        else if (a == "--ops")     want_ops = atoll(NEXT());
-        else if (a == "--from")    from = atoll(NEXT());
-        else if (a == "--to")      to = atoll(NEXT());
-        else if (a == "--device")  device = atoi(NEXT());
-        else if (a == "--batch")   batch = atoi(NEXT());
-        else if (a == "--window")  window = atoi(NEXT());
+        if      (a == "--checkpoint") { if (ckpath) usage(); ckpath = NEXT(); }
+        else if (a == "--from")    { if (from >= 0) usage(); from = parse_nonnegative("--from", NEXT()); }
+        else if (a == "--to")      { if (to >= 0) usage(); to = parse_nonnegative("--to", NEXT()); }
+        else if (a == "--device")  device = parse_int("--device", NEXT());
+        else if (a == "--batch")   batch = parse_int("--batch", NEXT());
+        else if (a == "--window")  window = parse_int("--window", NEXT());
         else if (a == "--screen")  screen = 1;
         else if (a == "--selftest") selftest = 1;
         else if (a == "--verbose" || a == "-v") verbose = 1;
-        else if (a == "--allow-op-mismatch") allow_mm = 1;
         else usage();
         #undef NEXT
     }
     if (!ckpath) usage();
     if (!selftest && (from < 0 || to < 0 || to < from)) usage();
-    if (want_ops < 0) {
-        fprintf(stderr, "pingpong_gpu: --ops <count> is REQUIRED (it is the circuit fingerprint).\n");
-        exit(2);
-    }
 
-    // ---- checkpoint ----
-    FILE *f = fopen(ckpath, "rb");
-    if (!f) { fprintf(stderr, "pingpong_gpu: cannot open %s\n", ckpath); exit(2); }
-    std::vector<u8> blob(CKP_SIZE + 1);
-    size_t got = fread(blob.data(), 1, CKP_SIZE + 1, f);
-    fclose(f);
-    if (got != (size_t)CKP_SIZE) {
-        fprintf(stderr, "pingpong_gpu: %s is %zu bytes, expected %d\n", ckpath, got, CKP_SIZE); exit(2);
-    }
-    if (memcmp(blob.data(), "PPFSCKP1", 8) != 0) {
-        fprintf(stderr, "pingpong_gpu: bad magic in %s (expected PPFSCKP1)\n", ckpath); exit(2);
-    }
-    u64 n_ops = 0, residual_len = 0;
-    memcpy(&n_ops, blob.data() + 8, 8);
-    memcpy(&residual_len, blob.data() + 16, 8);
-    u64 h_state[25];
-    memcpy(h_state, blob.data() + 24, 200);
-    const u8 *residual = blob.data() + 224;
-    const u8 *tail     = blob.data() + 360;
-    if (residual_len >= RATE) {
-        fprintf(stderr, "pingpong_gpu: residual_len %llu out of range\n", (unsigned long long)residual_len); exit(2);
-    }
-    if ((long long)n_ops != want_ops) {
-        fprintf(stderr,
-            "pingpong_gpu: REFUSING TO RUN -- the checkpoint was produced by a circuit with %llu ops "
-            "but --ops says %lld.  Screening a circuit other than the one you grind silently discards "
-            "valid islands.  Regenerate the checkpoint from the circuit you are grinding.\n",
-            (unsigned long long)n_ops, want_ops);
-        if (!allow_mm) return 4;
-        fprintf(stderr, "pingpong_gpu: --allow-op-mismatch given; continuing. RESULTS ARE UNTRUSTED.\n");
+    CheckpointV2 checkpoint;
+    try {
+        checkpoint = read_checkpoint_v2(ckpath);
+    } catch (const std::exception &error) {
+        fprintf(stderr, "pingpong_gpu: %s\n", error.what());
+        return 2;
     }
     if (verbose) fprintf(stderr, "checkpoint: %llu ops, residual_len=%llu\n",
-                         (unsigned long long)n_ops, (unsigned long long)residual_len);
+                         (unsigned long long)checkpoint.n_ops,
+                         (unsigned long long)checkpoint.residual_len);
 
     // ---- padded absorb stream + per-nonce patch table ----
-    size_t L = (size_t)residual_len + (size_t)TAIL_OPS * ABSORB_BPO;
+    size_t residual_len = (size_t)checkpoint.residual_len;
+    size_t L = residual_len + (size_t)TAIL_OPS * ABSORB_BPO;
     size_t full = L / RATE;
     size_t nblk = full + 1;
     if (nblk > MAX_BLK) { fprintf(stderr, "pingpong_gpu: absorb stream too long (%zu blocks)\n", nblk); exit(2); }
     std::vector<u8> S(nblk * RATE, 0);
-    memcpy(S.data(), residual, (size_t)residual_len);
-    memcpy(S.data() + residual_len, tail, (size_t)TAIL_OPS * ABSORB_BPO);
+    memcpy(S.data(), checkpoint.residual.data(), residual_len);
+    memcpy(S.data() + residual_len, checkpoint.tail.data(), (size_t)TAIL_OPS * ABSORB_BPO);
     std::vector<u32> patch(TAIL_OPS);
     for (int k = 0; k < TAIL_OPS; ++k) {
         size_t off = (size_t)residual_len + (size_t)k * ABSORB_BPO + 17;
@@ -1293,28 +1536,31 @@ int main(int argc, char **argv) {
     if (verbose) fprintf(stderr, "device %d: %s, %d SMs, sm_%d%d\n",
                          device, prop.name, prop.multiProcessorCount, prop.major, prop.minor);
 
-    HModel M = build_model(verbose);
     std::vector<u64> masks((VALUE_WIDTH + 1) * 5, 0);
     for (int w = 0; w <= VALUE_WIDTH; ++w)
         for (int i = 0; i < 5; ++i) {
             int lo = 64 * i;
             masks[w*5 + i] = (w >= lo + 64) ? ~0ULL : ((w > lo) ? ((1ULL << (w - lo)) - 1ULL) : 0ULL);
         }
-    std::vector<unsigned short> wd(MAX_ROUNDS, 0), wm(MAX_ROUNDS, 0);
-    for (int r = 0; r < M.rounds_div; ++r) wd[r] = M.wid_div[r];
-    for (int r = 0; r < M.rounds_mul; ++r) wm[r] = M.wid_mul[r];
+    int rounds_div = (int)checkpoint.rounds_div;
+    int rounds_mul = (int)checkpoint.rounds_mul;
 
     CUCHK(cudaMemcpyToSymbol(c_RC,   H_RC,   sizeof(H_RC)));
     CUCHK(cudaMemcpyToSymbol(c_PMOD, H_PMOD, sizeof(H_PMOD)));
     CUCHK(cudaMemcpyToSymbol(c_masks, masks.data(), masks.size() * 8));
-    CUCHK(cudaMemcpyToSymbol(c_wid_div, wd.data(), wd.size() * 2));
-    CUCHK(cudaMemcpyToSymbol(c_wid_mul, wm.data(), wm.size() * 2));
-    CUCHK(cudaMemcpyToSymbol(c_rounds_div, &M.rounds_div, 4));
-    CUCHK(cudaMemcpyToSymbol(c_rounds_mul, &M.rounds_mul, 4));
-    CUCHK(cudaMemcpyToSymbol(c_fold_w, &M.fold_w, 4));
-    CUCHK(cudaMemcpyToSymbol(c_endpoint_m, &M.endpoint_m, 4));
-    CUCHK(cudaMemcpyToSymbol(c_seed_m, &M.seed_m, 4));
-    CUCHK(cudaMemcpyToSymbol(c_state0, h_state, sizeof(h_state)));
+    CUCHK(cudaMemcpyToSymbol(c_wid_div, checkpoint.wid_div.data(), checkpoint.wid_div.size() * 2));
+    CUCHK(cudaMemcpyToSymbol(c_wid_mul, checkpoint.wid_mul.data(), checkpoint.wid_mul.size() * 2));
+    CUCHK(cudaMemcpyToSymbol(c_rounds_div, &rounds_div, 4));
+    CUCHK(cudaMemcpyToSymbol(c_rounds_mul, &rounds_mul, 4));
+    CUCHK(cudaMemcpyToSymbol(c_fold_div, &checkpoint.fold_div, 4));
+    CUCHK(cudaMemcpyToSymbol(c_fold_mul, &checkpoint.fold_mul, 4));
+    CUCHK(cudaMemcpyToSymbol(c_endpoint_div_m, &checkpoint.endpoint_div_m, 4));
+    CUCHK(cudaMemcpyToSymbol(c_endpoint_mul_m, &checkpoint.endpoint_mul_m, 4));
+    CUCHK(cudaMemcpyToSymbol(c_round1_m, &checkpoint.round1_m, 4));
+    CUCHK(cudaMemcpyToSymbol(c_seed_m, &checkpoint.seed_m, 4));
+    CUCHK(cudaMemcpyToSymbol(c_flag_w, &checkpoint.flag_w, 4));
+    CUCHK(cudaMemcpyToSymbol(c_chunk_w, &checkpoint.chunk_w, 4));
+    CUCHK(cudaMemcpyToSymbol(c_state0, checkpoint.state.data(), checkpoint.state.size() * 8));
     CUCHK(cudaMemcpyToSymbol(c_stream, stream.data(), stream.size() * 8));
     CUCHK(cudaMemcpyToSymbol(c_patch, patch.data(), patch.size() * 4));
     { int nb = (int)nblk; CUCHK(cudaMemcpyToSymbol(c_nblk, &nb, 4)); }
@@ -1425,3 +1671,5 @@ int main(int argc, char **argv) {
                          total, dt, (double)total / (dt > 0 ? dt : 1e-9));
     return 0;
 }
+
+#endif  // PPFS_CHECKPOINT_PARSER_ONLY
