@@ -1,198 +1,186 @@
-# `pingpong_filter` — a classical prefilter for grinding the tail nonce
+# `pingpong_filter`: exact-522 classical prefilter
 
-The ping-pong point-add circuit is built with a Fiat–Shamir tail nonce
-(`SUB4_PINGPONG_TAIL_NONCE`, `src/point_add/mod.rs`). `eval_circuit` demands a
-*perfect* run — 0 classical mismatches, 0 phase-garbage batches, 0 ancilla-garbage
-batches across all 9,024 draws — so landing a submission means grinding nonces until
-one comes up clean.
+This branch is a source-, artifact-, and checkpoint-bound classical prefilter for
+one ECDSA.fail diagnostic only. Its local P0-P2 evidence is admitted. It has not
+completed P3 GPU device compilation/parity, a P4 pilot, a paid hunt, candidate
+validation, promotion, or submission.
 
-Done blind, that is ~0.06 nonces/s (a full `build_circuit` + `eval_circuit` each).
-This tool predicts a nonce's **`classical mismatches` count exactly**, without building
-or simulating the 13.0M-op stream:
+`submit=CLOSED`. A screen is never a validator.
 
-| pipeline | nonces/s | vs blind |
-|---|---|---|
-| blind `build_circuit` + `eval_circuit` | 0.06 | 1× |
-| `pingpong_filter` (CPU, 16 threads) | ~13 | ~215× |
-| `pingpong_gpu --screen` (one RTX 4090) | ~12,800 | ~210,000× |
+## Exact authority
 
-## It is a SCREEN, not a VALIDATOR
+| field | admitted value |
+|---|---|
+| challenge commit | `522d00296ab014b0f4d128915b53851516f17f4d` |
+| challenge tree | `eab2326ce33549eceeb5c10aa64eae33f148b0ac` |
+| effective geometry | divide `694`, multiply `693` |
+| peak qubits | `1266` |
+| generated binding SHA-256 | `82c6e68ef58a3420cda948da9c4125bfb2fadd757221d4d4299ad087cc2e3c12` |
+| operation count | `12,553,305` |
+| compressed `QECCOPSZ` size | `45,725,252` bytes |
+| compressed `QECCOPSZ` SHA-256 | `a4995dc4be4b7b314853d379941141b3b5753110412c07e8a2bc5d097d218ed1` |
+| checkpoint schema | `PPFSCKP2` |
+| checkpoint size / payload | `8,086` / `8,070` bytes |
+| checkpoint residual length | `83` bytes |
+| checkpoint SHA-256 | `d8a7179adefae378ce27cfdd1355078378b5457e720c481764309934ac07d22e` |
 
-It models the **classical** channel only. The **phase** channel is invisible to it, so
-every classically-clean survivor still needs a real `eval_circuit` confirm. In our runs
-roughly 1 survivor in 300 was a true island at the configuration we shipped.
+The exact coefficient-replay fold widths are divide `54` and multiply `53`.
+Both value-walk round-zero reverse paths use fold `54`; multiply fold `53` is
+used only by multiply coefficient replay. The effective arithmetic domains are
+divide endpoint `54`, multiply endpoint `53`, fused round one `58`, and seed
+`66`. Flag and chunk compare widths are both `22`.
 
-Practically: use the GPU to reduce millions of nonces to hundreds of candidates, then
-confirm those candidates properly.
+The checkpoint binds the full commit/tree, binding and operation-artifact
+digests, `694/693` rounds, `54/53` folds, `54/53/58/66` domains, both width
+arrays, SHAKE state, canonical residual bytes, and the 96-record tail. The CPU
+inspector authenticates it independently against both the exact compressed
+artifact and a fresh `point_add::build()` operation stream. The CUDA parser pins
+the complete 8,086-byte checkpoint digest and consumes its geometry; CUDA no
+longer owns a separate schedule formula.
 
-## How it works
+## Local P0-P2 evidence
 
-It ports the divider's classical value model (walk, fold, replay, round-0 lift) and
-reuses a **nonce-independent SHAKE256 prefix checkpoint** — the expensive sponge work is
-done once (~2.7 s), after which each nonce costs ~2 ms on CPU. The nonce only perturbs
-the SHAKE digest, so the circuit's function, Toffoli count and qubit count are all
-nonce-invariant; only the 9,024 test inputs change.
+P0 source/model/artifact closure:
 
-## Build the exact 522 diagnostic
+- generated exact-source binding: `cd7bcee0236f3613cfb3af9a7449d7b5eb799f86`;
+- exact CPU model and installer: `fa8e6876eb5e6dbf17a2f9f09e4fcbcf0b13e83a`;
+- exact artifact-derived checkpoint v2: `ca17320b36d36fbf3be7ea01c3950e4b09b9aa17`.
 
-This branch's CPU model is bound to challenge commit
-`522d00296ab014b0f4d128915b53851516f17f4d` and tree
-`eab2326ce33549eceeb5c10aa64eae33f148b0ac`. Its only width schedule is the generated
-`generated/522d002-694-693-binding.rs` artifact. Install it with the fail-closed,
-idempotent installer from this repository root:
+P1 host/static CUDA closure:
+
+- checkpoint-owned CUDA implementation: `79454001fb2f61478f7b27432cd63a4e1c859bba`;
+- overflow-safe exact 48-bit batch planner: `c7090f07dea6db5fe766d171bdb8fd6f12387266`;
+- host-only parser compilation and static/device-path tests are admitted;
+- local device compilation remains `BLOCKED_LOCAL_NVCC` because this Mac has no
+  `nvcc`. This is a hard boundary, not a bypass.
+
+P2 CPU/trusted-evaluator closure used a population fixed before collection:
+
+- predeclared nonce fixture SHA-256:
+  `cbc0eaa39a4369482483d03b1bf1a8db0f2b6453aa2eeccc2c839ba428253eee`;
+- parity TSV SHA-256:
+  `30b28bccbb50a31f1e71e1db2b285d7659caa11d27ab16682bcb9ec36c516df4`;
+- manifest SHA-256:
+  `4a23c7a5d63104e6ec68cc8fdef3bc56394e292ad6f019f454c371d162d15415`;
+- two deterministic collections, 64 trusted evaluator executions total, and a
+  32/32 exact CPU/evaluator join in each collection;
+- all 32 fixed nonces were dirty; no candidate was produced;
+- inherited nonce `82505456522172` reproduced trusted `17/12/0` and average
+  T `908692.614`, as the required negative control.
+
+The integrated Task-5 commits are `6b9fb52`, `182bf05`, `ea0e079`, and
+`66257e9`. P0-P2 provider spend was `$0`.
+
+## Install and build the CPU diagnostic
+
+Use only a detached, exact-522 challenge checkout. The installer accepts the
+exact commit/tree and exactly four installer-owned paths. It rejects unrelated
+staged, unstaged, or untracked dirt, byte drift, and an incomplete publication
+marker; publication and rollback cover all four files transactionally.
 
 ```bash
 python3 tools/install_into_challenge.py \
-  --challenge /path/to/exact-522-challenge \
+  --challenge /absolute/path/to/exact-522-challenge \
   --binding generated/522d002-694-693-binding.rs
 
-cd /path/to/exact-522-challenge
 SUB4_PP_ROUNDS=694 SUB4_PP_ROUNDS_MUL=693 \
-  cargo build --release --locked --offline --bin pingpong_filter
-./target/release/pingpong_filter --print-binding
+  cargo build --release --locked --offline --bin pingpong_filter \
+  --manifest-path /absolute/path/to/exact-522-challenge/Cargo.toml
+
+/absolute/path/to/exact-522-challenge/target/release/pingpong_filter \
+  --print-binding
 ```
 
-The installer accepts only that exact source commit/tree and either pristine `HEAD`
-bytes or its own exact installed bytes. It rejects unrelated staged, unstaged, and
-untracked dirt and rolls back an interrupted publication. A retained
-`.pingpong-filter-installing` marker makes the installed binary refuse to run.
-
-CUDA:
+Inspect the pre-existing exact artifact and sealed checkpoint; do not create a
+legacy checkpoint in the hunt path:
 
 ```bash
-cd gpu_filter && bash build.sh      # nvcc -arch=sm_89 -O3 ...
+SUB4_PP_ROUNDS=694 SUB4_PP_ROUNDS_MUL=693 \
+  /absolute/path/to/exact-522-challenge/target/release/pingpong_filter \
+  --ops-bin /absolute/path/to/ops.bin \
+  --inspect-checkpoint /absolute/path/to/exact.ppfsckp2
+
+SUB4_PP_ROUNDS=694 SUB4_PP_ROUNDS_MUL=693 \
+  /absolute/path/to/exact-522-challenge/target/release/pingpong_filter \
+  --ops-bin /absolute/path/to/ops.bin --selftest
 ```
 
-`build.sh` shells through `vcvars64.bat` on Windows — a bare `nvcc` from Git Bash fails
-with `nvcc fatal : Cannot find compiler 'cl.exe' in PATH`.
-
-## Use the Task-2 CPU diagnostic
+The host-only CUDA checkpoint parser is available without a GPU:
 
 ```bash
-# The candidate round overrides are mandatory on every circuit-building path.
-SUB4_PP_ROUNDS=694 SUB4_PP_ROUNDS_MUL=693 \
-  ./target/release/pingpong_filter --selftest
-
-SUB4_PP_ROUNDS=694 SUB4_PP_ROUNDS_MUL=693 \
-  ./target/release/pingpong_filter --from 0 --to 1024
+OUT=/absolute/output/checkpoint_inspector bash gpu_filter/build.sh --host-parser
 ```
 
-Other modes: `--nonces <file>` scores an explicit list (the checkpoint cost is paid once,
-not per nonce); default mode prints exact counts and is diffable against the GPU;
-`PF_PHASE=1` adds the phase-ordering column described below. `--print-binding` is a
-metadata-only mode and therefore does not require the two runtime overrides.
+The real P3 device build requires NVCC:
 
-This Task-2 binding is a local CPU diagnostic, not a promoted result. Hard operation-
-stream and checkpoint-artifact fingerprinting is intentionally deferred to Task 3.
-Do not reuse the historical GPU/checkpoint instructions below for this exact binding
-until that gate is complete.
-
-## The model must match your circuit
-
-For this binding, divide and multiply rounds are exactly 694/693. The effective
-divide/conditional-negate low domain is 54 bits, the multiply low domain is 53 bits,
-the fused round-1 low domain is 58 bits, and the seed domain is 66 bits. The generated
-schedule, exact environment guard map, and source/tree assertions are fail-closed.
-
-`SUB4_PP_ROUNDS=694` and `SUB4_PP_ROUNDS_MUL=693` are required because the source's
-defaults differ from this candidate. All other circuit-affecting `SUB4_PP_*` and
-`SUB4_PINGPONG_*` knobs must be absent or equal the source-derived bound default;
-unsupported schedule and route toggles are rejected. `PF_PHASE` only changes ranking:
-the phase estimate never rejects a nonce.
-
-### Circuit-exact coordinate folds
-
-The coordinate subtraction and default fused reverse-subtraction cells now mirror the
-circuit's low-53 complemented `+F` fold, including its deliberately dropped carry. This
-generic correction was isolated from historical commit `7204c6d` (corrected Rust source
-SHA-256 `7a985f119df81b9be2150eea14480156bbf2da01652b2502eb02f861498ec115`)
-and ported onto upstream base `da0e5721` (pre-port Rust source SHA-256
-`bc01d12729be766a2a385e65db1c36df31904ee2e9afd3772828e7c9cb9d1593`). It changes
-neither rounds, schedules, fold widths, operation fingerprints, nor any other defaults.
-The exact-522 binding described above supersedes that historical upstream geometry for
-this branch.
-
-Historical commit `3be0bf0` qualified the corrected Rust source on 96 source-bound
-fixtures with 9,024 shots each. That receipt was not rerun for this port. It belongs
-to its historical b523/Q1276 circuit; it does not establish compatibility with current
-J3 or this upstream/CUDA build. The standalone regression checks the Rust and CUDA
-arithmetic on deterministic
-boundary, carry, and complement cases, but fresh CPU/CUDA/evaluator parity is still
-required before screening. This remains a screen, not a validator; every survivor still
-needs `eval_circuit`.
-
-The compare widths (`SUB4_PP_REPLAY_CHUNK_COMPARE`, `SUB4_PP_REPLAY_FLAG_COMPARE`) are
-deliberately **absent** from the model: they feed `cmp_lt_phase_conditioned` off an `hmr`
-residual and are provably value-preserving (`arith/compare.rs`), so they cannot change a
-classical count. Measured flat across 8 configurations at n=300 nonces each.
-
-## Guards — please actually use these
-
-Each of these caught a real, silent failure for us:
-
-1. **Assert the commit.** `git checkout` of a commit your clone does not have *fails
-   without stopping your script*. We swept an entire knob matrix against the wrong head
-   before noticing the peak qubit count was 4 too high.
-2. **Cross-check GPU against CPU on ~32 nonces and abort on mismatch**, before every
-   screen. It costs about a second. It is the only thing that catches a patched-but-not-
-   rebuilt `.cu` — the model constants live in both the source *and* the compiled binary.
-3. **Treat the `--ops` fingerprint as a hard error, not a warning.** The checkpoint is
-   valid only for the exact circuit that produced it.
-4. **Sanity-check the survivor count against `e^-λ_c`.** A factor-of-two miss means the
-   model is wrong. That is how we caught guard 2 failing.
-
-**Islands never survive a configuration change.** Any knob edit changes the op stream,
-which reseeds SHAKE256, which redraws all 9,024 inputs. Regenerate the checkpoint and
-re-grind after any edit — and never compare per-nonce counts between two configurations,
-because they share zero test inputs.
-
-## Optional: phase-ordering (`PF_PHASE=1`)
-
-The phase channel is deterministic — the simulator's `phase` is a plain `u64`, one lane
-per shot, mutated only by XOR of Boolean functions of classical values. An `hmr`'s random
-outcome is stored in a classical bit and the paired fixup is gated on that same bit, so
-the pair's net phase is zero exactly when a purely classical predicate holds. The
-randomness cancels.
-
-For the two flag-repair sites that gives, with `S` the raw 256-bit sum, `D` the addend and
-`w` the compare width:
-
-```
-residual = 1  iff  S[256-w..] == D[256-w..]  AND  S[..256-w] < D[..256-w]
+```bash
+bash gpu_filter/build.sh
 ```
 
-`PF_PHASE=1` emits `K` = the number of shots carrying at least one predicted residual.
-**Confirm survivors in ascending K.** Validated on 565 survivors with 4 known islands: all
-four sat at K ≤ 3, the bottom 22% of the distribution (p ≈ 0.002 against the null) — a
-~4.6× cut in confirms. On a later run the island surfaced in the first 24 of 296 confirms.
+If NVCC is absent, `build.sh` exits `77` with `BLOCKED_LOCAL_NVCC`. The wrapper
+also hard-blocks before screening when the GPU binary is absent.
 
-Two cautions:
+## Fail-closed P3/P4 entrypoint
 
-- **Do not turn this into a rejection filter.** Each residual flips its lane with
-  probability exactly ½, so `P(batch clean | k residuals) = 2^-k`. Rejecting any nonce
-  with a predicted residual is a *superset* screen with acceptance `e^(-2λ_p)` instead of
-  `e^(-λ_p)` — dramatically worse. Use K for **ranking only**.
-- **K is an undercount.** It covers the flag sites but not the chunk-erase sites
-  (`pingpong_div.rs`, the `erase` closure in `add_chunked_measured_with`), so `2^-K`
-  overstates the pass rate and islands come back at K = 2–3 rather than 0. The chunk
-  boundaries are derived from the interleaving plan rather than the data, so they are
-  identical for every nonce and shot and can be dumped once — that is the natural way to
-  finish the predictor.
+Run `hunt.sh` only from a clean, committed prefilter checkout after producing
+the CUDA binary. The challenge checkout must remain at the exact source/tree
+with only the four exact installer-owned paths. The operation artifact and
+checkpoint are copied into a validated private workspace and rechecked by size
+and full SHA-256 before use.
 
-A walk-shrink predicate is **not** worth adding: the width-shrink frees a wire after
-`cx(u[lu-2], u[lu-1])`, which looks like a dirty-free source, but `walk_round` writes
-`top = bit(w-1) ^ bit(w-2)` on every step, so the walk keeps itself sign-extended and the
-freed wire is always clean. We implemented it and measured exactly zero contribution.
+```bash
+bash hunt.sh \
+  --repo /absolute/path/to/exact-522-challenge \
+  --ops-bin /absolute/path/to/ops.bin \
+  --checkpoint /absolute/path/to/exact.ppfsckp2 \
+  --from 0 \
+  --count 1 \
+  --provider runpod \
+  --instance pod-or-instance-id \
+  --spend-usd 0 \
+  --receipt /absolute/new/path/run-receipt.json
+```
 
-## Validation
+The wrapper:
 
-- **Zero false negatives.** 5,563 nonces cross-checked in both directions in an
-  independent audit, plus 200/200 and 44/44 exact GPU-vs-CPU agreement on the shipped
-  configuration. The fatal direction (screen says dirty, truth says clean — discarding a
-  good nonce) has never been observed.
-- **Chain closed against `eval_circuit`.** `classical mismatches` equalled the prediction
-  in every cross-checked evaluator run, including across three different circuits whose
-  knob changes moved the op stream.
-- **Known imperfection:** ~7 of 565 survivors in one run had nonzero classical mismatches
-  under `eval_circuit` — false *positives* (wasted confirms, not lost islands). Not yet
-  characterised.
+1. parses `from` and `count` as decimal unsigned integers, requires `count > 0`,
+   computes inclusive `to = from + count - 1`, and rejects overflow or any
+   nonce outside the exact 48-bit domain;
+2. rejects inherited circuit-affecting environment variables and invokes every
+   circuit path through a clean allowlisted environment containing only
+   `SUB4_PP_ROUNDS=694`, `SUB4_PP_ROUNDS_MUL=693`, and the selected nonce where
+   applicable;
+3. requires CPU checkpoint inspection, the fatal CPU selftest, and a byte-exact
+   match to the sealed 32-row CPU fixture before invoking the GPU;
+4. requires GPU checkpoint inspection and exact GPU/CPU counts on that same
+   predeclared 32-row population before any requested range;
+5. validates exactly `count` ascending GPU rows. An empty survivor list is a
+   successful bounded result;
+6. uses phase `K` only to rank every survivor. It never rejects on `K`;
+7. serializes trusted confirmations, verifies every rebuilt operation artifact,
+   locks and restores `results.tsv` bytes and metadata after every evaluator,
+   and terminates an active evaluator before trap-backed restoration;
+8. atomically emits a JSON receipt binding source/tree, prefilter commit/tree,
+   all binary/artifact/checkpoint hashes, inclusive range, UTC and Zurich dates,
+   provider, instance, elapsed time, reported spend, survivor count, and every
+   trusted `(classical, phase, ancilla)` triple.
+
+The wrapper accepts no count-only operation fingerprint, mismatch override, or
+legacy checkpoint-creation path. It contains no submission action. A reported
+`0/0/0` is still only a locally trusted confirmation; the separately gated full
+candidate validation and promotion flow remains mandatory.
+
+## Current boundary and exact next action
+
+- `ADMIT_PREFILTER_LOCAL`: P0-P2 evidence is source-bound and locally closed.
+- `BLOCKED_LOCAL_NVCC`: no local CUDA device build or device parity has run.
+- P3, P4, paid screening, full candidate validation, promotion, and submission
+  are incomplete.
+- `submit=CLOSED`.
+
+The next action is P3 on an authorized GPU host: build `pingpong_gpu` with NVCC,
+then run the wrapper on a minimal bounded range so its checkpoint inspection and
+sealed 32-row exact parity gate execute before any pilot. Provider orchestration
+must separately enforce the combined RunPod/Vast ceiling of USD 500 per
+Europe/Zurich calendar day; the wrapper records spend but does not launch or
+purchase compute.
