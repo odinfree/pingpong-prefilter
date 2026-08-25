@@ -1782,7 +1782,7 @@ import datetime, hashlib, json, os, re, stat, sys
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
 (path, source_commit, source_tree, source_parent_commit, source_parent_tree,
- candidate_nonce, authority_namespace, ops_name, checkpoint_name, prefilter_commit, prefilter_tree,
+ candidate_nonce, authority_namespace, ops_name, ops_size, checkpoint_name, prefilter_commit, prefilter_tree,
  ops_sha, checkpoint_sha, population_sha, rust_toolchain_sha, challenge_manifest_sha,
  prefilter_manifest_sha, p4_instance, current_machine_sha, current_host_fingerprint, output_name) = sys.argv[1:]
 before = os.lstat(path)
@@ -1860,7 +1860,8 @@ if document.get("geometry") != {"rounds_div": 694, "rounds_mul": 693, "qubits": 
 if document.get("arithmetic") != {"fold_div": 54, "fold_mul": 53, "endpoint_div": 54, "endpoint_mul": 53, "round1": 58, "seed": 66} or any(type(value) is not int for value in document["arithmetic"].values()): raise SystemExit(2)
 ops = document.get("ops")
 exact_keys(ops, {"name", "path", "sha256", "size", "count"})
-if ops["name"] != ops_name or not is_absolute(ops["path"]) or ops["sha256"] != ops_sha or type(ops["size"]) is not int or ops["size"] != 45761654 or type(ops["count"]) is not int or ops["count"] != 12550038: raise SystemExit(2)
+if re.fullmatch(r"[1-9][0-9]*", ops_size) is None: raise SystemExit(2)
+if ops["name"] != ops_name or not is_absolute(ops["path"]) or ops["sha256"] != ops_sha or type(ops["size"]) is not int or ops["size"] != int(ops_size) or type(ops["count"]) is not int or ops["count"] != 12550038: raise SystemExit(2)
 checkpoint = document.get("checkpoint")
 exact_keys(checkpoint, {"name", "path", "sha256", "size", "schema"})
 if checkpoint["name"] != checkpoint_name or not is_absolute(checkpoint["path"]) or checkpoint["sha256"] != checkpoint_sha or type(checkpoint["size"]) is not int or checkpoint["size"] != 8086 or checkpoint["schema"] != "PPFSCKP2": raise SystemExit(2)
@@ -1962,7 +1963,7 @@ with open(output_name, "x", encoding="ascii", newline="\n") as output:
   verify_p3_receipt() {
     p3_verify_label=$1
     p3_verify_identity=$2
-    run_tracked "$W/$p3_verify_label.out" "$W/$p3_verify_label.err" - "${EXACT_ENV[@]}" "$CORE_PYTHON" -I -c "$P3_VERIFY_CODE" "$P3_RECEIPT" "$SOURCE_COMMIT" "$SOURCE_TREE" "$SOURCE_PARENT_COMMIT" "$SOURCE_PARENT_TREE" "$CANDIDATE_NONCE" "$AUTHORITY_NAMESPACE" "$OPS_NAME" "$CHECKPOINT_NAME" "$PREFILTER_COMMIT" "$PREFILTER_TREE" "$OPS_SHA256" "$CHECKPOINT_SHA256" "$P3_NONCES_SHA256" "$RUST_TOOLCHAIN_SHA256" "$CHALLENGE_SOURCE_MANIFEST_SHA256" "$PREFILTER_SOURCE_MANIFEST_SHA256" "$INSTANCE" "$HOST_MACHINE_ID_SHA256" "$HOST_FINGERPRINT_SHA256" "$p3_verify_identity" || die "--p3-receipt failed strict qualification verification"
+    run_tracked "$W/$p3_verify_label.out" "$W/$p3_verify_label.err" - "${EXACT_ENV[@]}" "$CORE_PYTHON" -I -c "$P3_VERIFY_CODE" "$P3_RECEIPT" "$SOURCE_COMMIT" "$SOURCE_TREE" "$SOURCE_PARENT_COMMIT" "$SOURCE_PARENT_TREE" "$CANDIDATE_NONCE" "$AUTHORITY_NAMESPACE" "$OPS_NAME" "$OPS_SIZE" "$CHECKPOINT_NAME" "$PREFILTER_COMMIT" "$PREFILTER_TREE" "$OPS_SHA256" "$CHECKPOINT_SHA256" "$P3_NONCES_SHA256" "$RUST_TOOLCHAIN_SHA256" "$CHALLENGE_SOURCE_MANIFEST_SHA256" "$PREFILTER_SOURCE_MANIFEST_SHA256" "$INSTANCE" "$HOST_MACHINE_ID_SHA256" "$HOST_FINGERPRINT_SHA256" "$p3_verify_identity" || die "--p3-receipt failed strict qualification verification"
     [ ! -s "$W/$p3_verify_label.out" ] && [ ! -s "$W/$p3_verify_label.err" ] || die "--p3-receipt verification emitted unexpected output"
   }
   verify_p3_receipt p3-verify "$W/p3.identity"
@@ -3683,7 +3684,7 @@ p = {key[2:].replace("-", "_"): value for key, value in pairs}
 required = {
     "path", "identity_name", "mode", "source_commit", "source_tree", "source_parent_commit", "source_parent_tree",
     "candidate_nonce", "authority_namespace", "prefilter_commit", "prefilter_tree",
-    "ops_name", "ops_path", "ops_sha", "checkpoint_name", "checkpoint_path", "checkpoint_sha", "cpu_path", "cpu_sha", "gpu_path", "gpu_sha",
+    "ops_name", "ops_size", "ops_path", "ops_sha", "checkpoint_name", "checkpoint_path", "checkpoint_sha", "cpu_path", "cpu_sha", "gpu_path", "gpu_sha",
     "build_path", "build_sha", "eval_path", "eval_sha", "cargo_stdout_sha", "cargo_stderr_sha",
     "gpu_stdout_sha", "gpu_stderr_sha", "gpu_sass_sha", "rust_toolchain", "rust_channel", "rust_toolchain_sha",
     "rust_sysroot", "rust_host", "bounded_path", "cargo_home", "rustup_home", "cuda_visible", "nvidia_visible", "cuda_order",
@@ -3704,6 +3705,8 @@ for helper in helper_names:
     required.update({f"helper_{helper}_logical", f"helper_{helper}_resolved", f"helper_{helper}_sha"})
 if set(p) != required or p["mode"] not in ("p3", "p4"): raise SystemExit(2)
 mode_p3 = p["mode"] == "p3"
+if re.fullmatch(r"[1-9][0-9]*", p["ops_size"]) is None: raise SystemExit(2)
+ops_size = int(p["ops_size"])
 def unique_object(pairs):
     result = {}
     for key, value in pairs:
@@ -4077,7 +4080,7 @@ document = {
   "prefilter_commit": p["prefilter_commit"], "prefilter_tree": p["prefilter_tree"],
   "geometry": {"rounds_div": 694, "rounds_mul": 693, "qubits": 1263},
   "arithmetic": {"fold_div": 54, "fold_mul": 53, "endpoint_div": 54, "endpoint_mul": 53, "round1": 58, "seed": 66},
-  "ops": {"name": p["ops_name"], "path": p["ops_path"], "sha256": p["ops_sha"], "size": 45761654, "count": 12550038},
+  "ops": {"name": p["ops_name"], "path": p["ops_path"], "sha256": p["ops_sha"], "size": ops_size, "count": 12550038},
   "checkpoint": {"name": p["checkpoint_name"], "path": p["checkpoint_path"], "sha256": p["checkpoint_sha"], "size": 8086, "schema": "PPFSCKP2"},
   "physical_host": physical_host,
   "binaries": binaries,
@@ -4250,7 +4253,7 @@ run_tracked "$W/receipt.out" "$W/receipt.err" - "${EXACT_ENV[@]}" "$CORE_PYTHON"
   --candidate-nonce "$CANDIDATE_NONCE" --authority-namespace "$AUTHORITY_NAMESPACE" --prefilter-commit "$PREFILTER_COMMIT" --prefilter-tree "$PREFILTER_TREE" \
   --challenge-source-manifest-sha "$CHALLENGE_SOURCE_MANIFEST_SHA256" --prefilter-source-manifest-sha "$PREFILTER_SOURCE_MANIFEST_SHA256" --physical-host-name "$W/physical-host.json" --physical-host-sha "$PHYSICAL_HOST_FINAL_SHA256" \
   --eval-overlay-name "$W/eval-runtime-overlay.json" --eval-overlay-identity-sha "$EVAL_RUNTIME_OVERLAY_IDENTITY_SHA256" \
-  --ops-name "$OPS_NAME" --ops-path "$OPS_BIN" --ops-sha "$OPS_SHA256" --checkpoint-name "$CHECKPOINT_NAME" --checkpoint-path "$CHECKPOINT" --checkpoint-sha "$CHECKPOINT_SHA256" \
+  --ops-name "$OPS_NAME" --ops-size "$OPS_SIZE" --ops-path "$OPS_BIN" --ops-sha "$OPS_SHA256" --checkpoint-name "$CHECKPOINT_NAME" --checkpoint-path "$CHECKPOINT" --checkpoint-sha "$CHECKPOINT_SHA256" \
   --cpu-path private-cargo-target/release/pingpong_filter --cpu-sha "$FLT_SHA256" --gpu-path private-gpu-build/sm_89/pingpong_gpu --gpu-sha "$GPU_SHA256" \
   --build-path private-cargo-target/release/build_circuit --build-sha "$BUILD_SHA256" --eval-path private-cargo-target/release/eval_circuit --eval-sha "$EVAL_SHA256" \
   --cargo-stdout-sha "$CARGO_BUILD_STDOUT_SHA256" --cargo-stderr-sha "$CARGO_BUILD_STDERR_SHA256" --gpu-stdout-sha "$GPU_BUILD_STDOUT_SHA256" --gpu-stderr-sha "$GPU_BUILD_STDERR_SHA256" --gpu-sass-sha "$GPU_SASS_SHA256" \

@@ -32,6 +32,7 @@ P3_NONCES = ROOT / "tests/fixtures/7eae186-694-693-p3-nonces-256.txt"
 P3_NONCES_SHA256 = "558218012f4b52afd8a64be7f0c09aef6c85a64ee11ef1463685ce25558667df"
 OPS_SHA256 = "fa85021cc75985dbec0516d62f4c73a75b3a1c56d0e4a0184cd96d1e0536dbc2"
 CHECKPOINT_SHA256 = "f10b365b3523cf5262a2f94b81f886f3fb82304ffb4b10bc1559b96f0a344b63"
+OPS_SIZE = 45_761_652
 QUBITS = 1263
 CANDIDATE_NONCE = 1_200_595_782_693
 OPS_NAME = "candidate-tree-35f7f7d-nonce-1200595782693.ops.bin"
@@ -146,7 +147,7 @@ class SyntheticHunt:
             shutil.copy2(ROOT / "tests/fixtures" / name, self.prefilter / "tests/fixtures" / name)
 
         self.ops.touch()
-        os.truncate(self.ops, 45_761_652)
+        os.truncate(self.ops, OPS_SIZE)
         with self.ops.open("r+b") as artifact:
             artifact.write(b"QECCOPSZ" + struct.pack("<Q", 12_550_038))
         self.checkpoint.touch()
@@ -287,7 +288,7 @@ fn main() {
                 "name": OPS_NAME,
                 "path": str(self.ops),
                 "sha256": SYNTHETIC_OPS_SHA256,
-                "size": 45_761_652,
+                "size": OPS_SIZE,
                 "count": 12_550_038,
             },
             "checkpoint": {
@@ -326,7 +327,7 @@ fn main() {
                         "bash": "/bin/bash",
                         "env": "/usr/bin/env",
                         "python3": "/usr/bin/python3",
-                        "git": "/usr/bin/git",
+                        "git": str(self.fakebin / "git"),
                     }.items()
                 },
                 "toolchains": toolchains,
@@ -414,7 +415,7 @@ if '--inspect-checkpoint' in args:
             raise SystemExit(2)
         size = info.st_size
         digest = {{
-            45_761_652: {SYNTHETIC_OPS_SHA256!r},
+            {OPS_SIZE}: {SYNTHETIC_OPS_SHA256!r},
             45_761_598: {SYNTHETIC_VARYING_OPS_SHA256!r},
         }}.get(size)
         if digest is None:
@@ -777,13 +778,13 @@ elif 'status --porcelain' in joined or 'diff --quiet' in joined:
 """
         executable(self.fakebin / "git", git_source)
 
-        shasum_source = """#!/bin/sh
+        shasum_source = f"""#!/bin/sh
 path=$3
 case "$path" in
   */confirms/*/ops.bin)
     size=$(wc -c < "$path" | tr -d '[:space:]')
     case "$size" in
-      45761652) digest=d1d4b46f90a9b6084d46ca7aa4248cdcfc179e860889ed8da6899c939c14ee70 ;;
+      {OPS_SIZE}) digest=d1d4b46f90a9b6084d46ca7aa4248cdcfc179e860889ed8da6899c939c14ee70 ;;
       45761598) digest=df68fd393b01606adb579b80a30941d2c55262bc1fc5b631dd509b64ac016825 ;;
       *) digest=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb ;;
     esac ;;
@@ -811,6 +812,11 @@ printf '%s  %s\\n' "$digest" "$path"
         wrapper_source = (self.prefilter / "hunt.sh").read_text()
         wrapper_source = wrapper_source.replace(
             "CORE_GIT=/usr/bin/git", f"CORE_GIT={self.fakebin / 'git'}", 1
+        )
+        wrapper_source = wrapper_source.replace(
+            '"git": "/usr/bin/git"',
+            f'"git": {json.dumps(str(self.fakebin / "git"))}',
+            1,
         )
         wrapper_source = wrapper_source.replace(
             "HOST_MACHINE_ID_PATH=/etc/machine-id", f"HOST_MACHINE_ID_PATH={self.machine_id}", 1
@@ -1592,6 +1598,59 @@ class HuntExecutionTests(unittest.TestCase):
             self.assertEqual(
                 receipt["parity_population"]["cpu_rows_sha256"],
                 receipt["parity_population"]["gpu_rows_sha256"],
+            )
+            self.assertEqual(receipt["ops"]["size"], OPS_SIZE)
+            self.assertEqual(receipt["ops"]["size"], harness.ops.stat().st_size)
+
+            wrapper = (harness.prefilter / "hunt.sh").read_text()
+            verifier = re.search(
+                r"P3_VERIFY_CODE='\n(.*?)\n'\n  verify_p3_receipt\(\)",
+                wrapper,
+                re.DOTALL,
+            )
+            self.assertIsNotNone(verifier)
+            p3_identity = harness.root / "emitted-p3.identity"
+            physical_host = receipt["physical_host"]
+            current_machine = (
+                "0" * 64
+                if physical_host["machine_id_sha256"] != "0" * 64
+                else "1" * 64
+            )
+            current_fingerprint = (
+                "2" * 64
+                if physical_host["fingerprint_sha256"] != "2" * 64
+                else "3" * 64
+            )
+            strict_p4_verification = subprocess.run(
+                [
+                    "/usr/bin/python3", "-I", "-c", verifier.group(1),
+                    str(harness.receipt),
+                    receipt["source_commit"], receipt["source_tree"],
+                    receipt["source_parent_commit"], receipt["source_parent_tree"],
+                    str(receipt["candidate_nonce"]), receipt["authority_namespace"],
+                    receipt["ops"]["name"], str(OPS_SIZE),
+                    receipt["checkpoint"]["name"],
+                    receipt["prefilter_commit"], receipt["prefilter_tree"],
+                    receipt["ops"]["sha256"], receipt["checkpoint"]["sha256"],
+                    receipt["parity_population"]["sha256"],
+                    receipt["runtime_build"]["rust_toolchain_file_sha256"],
+                    receipt["runtime_build"]["source_snapshots"]["challenge"]["manifest_sha256"],
+                    receipt["runtime_build"]["source_snapshots"]["prefilter"]["manifest_sha256"],
+                    "strict-p4-instance", current_machine, current_fingerprint,
+                    str(p3_identity),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self.assertEqual(
+                strict_p4_verification.returncode,
+                0,
+                strict_p4_verification.stdout + strict_p4_verification.stderr,
+            )
+            self.assertEqual(
+                p3_identity.read_text().split()[0],
+                hashlib.sha256(harness.receipt.read_bytes()).hexdigest(),
             )
             calls = harness.log.read_text().splitlines()
             self.assertTrue(any(line.startswith("GPU ") and " --selftest" in line for line in calls))
@@ -2924,7 +2983,7 @@ raise SystemExit(73)
                         "ancilla": 0,
                         "avg_t": "908000.000",
                         "status": "OK",
-                        "candidate_ops_size": 45_761_654,
+                        "candidate_ops_size": OPS_SIZE,
                         "candidate_ops_sha256": SYNTHETIC_OPS_SHA256,
                     },
                     {
@@ -2934,7 +2993,7 @@ raise SystemExit(73)
                         "ancilla": 0,
                         "avg_t": "908000.000",
                         "status": "FAIL",
-                        "candidate_ops_size": 45_761_654,
+                        "candidate_ops_size": OPS_SIZE,
                         "candidate_ops_sha256": SYNTHETIC_OPS_SHA256,
                     },
                 ],
@@ -4144,6 +4203,36 @@ class HuntStaticContractTests(unittest.TestCase):
         self.assertIn("**`HARD_NACK_PROVIDER`**", readme)
         self.assertIn("built executable or live fixture/input can be swapped", readme)
         self.assertIn("validated row/output file can be", readme)
+
+    def test_live_ops_size_is_single_sourced_into_p3_verification_and_receipts(self) -> None:
+        active_sources = {
+            "hunt.sh": self.source,
+            "tests/test_hunt_wrapper.py": (ROOT / "tests/test_hunt_wrapper.py").read_text(),
+            "README.md": (ROOT / "README.md").read_text(),
+        }
+        stale_spellings = (
+            "45761" + "654",
+            "45_761_" + "654",
+            "45,761," + "654",
+        )
+        for name, source in active_sources.items():
+            for stale in stale_spellings:
+                with self.subTest(name=name, stale=stale):
+                    self.assertNotIn(stale, source)
+        self.assertIn("OPS_SIZE=45761652", self.source)
+        self.assertIn(
+            '"$AUTHORITY_NAMESPACE" "$OPS_NAME" "$OPS_SIZE" "$CHECKPOINT_NAME"',
+            self.source,
+        )
+        self.assertIn(
+            '--ops-name "$OPS_NAME" --ops-size "$OPS_SIZE" --ops-path "$OPS_BIN"',
+            self.source,
+        )
+
+    def test_readme_binds_active_postrun_domain_to_live_authority_namespace(self) -> None:
+        readme = (ROOT / "README.md").read_text()
+        self.assertIn(f"`{P4_POSTRUN_DOMAIN}`", readme)
+        self.assertNotIn("`MC-" + "522-P4-postrun-v1`", readme)
 
     def test_final_revalidation_and_receipt_signal_cleanup_are_explicit(self) -> None:
         for required in (

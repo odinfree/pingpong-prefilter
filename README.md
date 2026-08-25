@@ -373,7 +373,7 @@ The wrapper:
    successful bounded result, and phase `K` only ranks survivors;
 9. after all 100,000,000 rows and ACKs, derives 64 distinct without-replacement
    nonces from the actual pilot range using SHAKE256 domain
-   `MC-522-P4-postrun-v1`, 8-byte big-endian rejection sampling, and bindings
+   `Q1263-candidate-7eae186-official-parent-64f9aaa-nonce-1200595782693-P4-postrun-v1`, 8-byte big-endian rejection sampling, and bindings
    to the P3 receipt, source/tree, operation artifact, checkpoint, range start,
    and count. Exact CPU/GPU row equality is required and an immutable post-run
    evidence tar is receipt-bound. Immediately before the final receipt, the
