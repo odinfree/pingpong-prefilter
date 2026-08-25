@@ -22,12 +22,16 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 HUNT = ROOT / "hunt.sh"
 MAX_NONCE = (1 << 48) - 1
-SOURCE_COMMIT = "522d00296ab014b0f4d128915b53851516f17f4d"
-SOURCE_TREE = "eab2326ce33549eceeb5c10aa64eae33f148b0ac"
+SOURCE_COMMIT = "01c019d5eac64739baf121bb25c5b732552b1106"
+SOURCE_TREE = "2b3b07e278cc1d9a888520b43a6026acc9a08faf"
+SOURCE_PARENT_COMMIT = "037b888f9e43a78b7ad3d31d9f4719b8ca161ae7"
+SOURCE_PARENT_TREE = "a9d641f0ff19110a04aa2125434d0c778bdfbbde"
 PREFILTER_COMMIT = "1" * 40
 PREFILTER_TREE = "2" * 40
-P3_NONCES = ROOT / "tests/fixtures/522d002-694-693-p3-nonces-256.txt"
+P3_NONCES = ROOT / "tests/fixtures/01c019d-694-693-p3-nonces-256.txt"
 P3_NONCES_SHA256 = "558218012f4b52afd8a64be7f0c09aef6c85a64ee11ef1463685ce25558667df"
+OPS_SHA256 = "3d4e466365dc4345e81bc45200ab862da9eaa308780d17e940532b381b1516a5"
+CHECKPOINT_SHA256 = "9f297217bc96d89450230b6e09113280a3ae5b79ffa337c2036aff409fe615e7"
 SYNTHETIC_OPS_SHA256 = "61766f94a35269219d758decb37f9c61f2613c351796a3790ad80c96f5db1380"
 SYNTHETIC_VARYING_OPS_SHA256 = "1aee3fe6a05ea8a5c2e0d19b1f38243f657c759c45a741fde1e0e6b1ed29e39a"
 SYNTHETIC_CHECKPOINT_SHA256 = "8ea3e84f92c7607636dbe9d772fbc541ff108f4509cef6234cdb6cf571db33ad"
@@ -125,10 +129,10 @@ class SyntheticHunt:
             self.prefilter / "overlays/pingpong_eval_runtime.rs",
         )
         for name in (
-            "522d002-694-693-nonces.txt",
-            "522d002-694-693-parity.tsv",
-            "522d002-694-693-parity.manifest.json",
-            "522d002-694-693-p3-nonces-256.txt",
+            "01c019d-694-693-nonces.txt",
+            "01c019d-694-693-parity.tsv",
+            "01c019d-694-693-parity.manifest.json",
+            "01c019d-694-693-p3-nonces-256.txt",
         ):
             shutil.copy2(ROOT / "tests/fixtures" / name, self.prefilter / "tests/fixtures" / name)
 
@@ -202,7 +206,7 @@ fn main() {
         ).hexdigest()
         (self.challenge / "rust-toolchain").write_text('[toolchain]\nchannel = "1.93.0"\n')
 
-        parity = ROOT / "tests/fixtures/522d002-694-693-parity.tsv"
+        parity = ROOT / "tests/fixtures/01c019d-694-693-parity.tsv"
         parity_rows = {}
         for line in parity.read_text().splitlines()[1:]:
             fields = line.split("\t")
@@ -344,7 +348,7 @@ fn main() {
             "cpu_canary_sha256": synthetic_sha,
             "gpu_canary_sha256": synthetic_sha,
             "parity_population": {
-                "path": "tests/fixtures/522d002-694-693-p3-nonces-256.txt",
+                "path": "tests/fixtures/01c019d-694-693-p3-nonces-256.txt",
                 "count": 256,
                 "sha256": P3_NONCES_SHA256,
                 "cpu_rows_sha256": p3_rows_sha,
@@ -727,6 +731,10 @@ if 'rev-parse' in args and 'HEAD^{{commit}}' in args:
     print({SOURCE_COMMIT!r} if challenge else {PREFILTER_COMMIT!r})
 elif 'rev-parse' in args and 'HEAD^{{tree}}' in args:
     print({SOURCE_TREE!r} if challenge else {PREFILTER_TREE!r})
+elif 'rev-parse' in args and 'HEAD^' in args:
+    print({SOURCE_PARENT_COMMIT!r} if challenge else {PREFILTER_COMMIT!r})
+elif 'rev-parse' in args and 'HEAD^^{{tree}}' in args:
+    print({SOURCE_PARENT_TREE!r} if challenge else {PREFILTER_TREE!r})
 elif 'rev-parse' in args and any(item.endswith('^{{commit}}') for item in args):
     print({SOURCE_COMMIT!r} if challenge else {PREFILTER_COMMIT!r})
 elif 'rev-parse' in args and any(item.endswith('^{{tree}}') for item in args):
@@ -766,14 +774,14 @@ case "$path" in
     esac ;;
   *ops.bin) digest=a4995dc4be4b7b314853d379941141b3b5753110412c07e8a2bc5d097d218ed1 ;;
   *exact.ckp|*checkpoint.ppfsckp2) digest=d8a7179adefae378ce27cfdd1355078378b5457e720c481764309934ac07d22e ;;
-  *522d002-694-693-p3-nonces-256.txt) digest=558218012f4b52afd8a64be7f0c09aef6c85a64ee11ef1463685ce25558667df ;;
-  *522d002-694-693-nonces.txt) digest=cbc0eaa39a4369482483d03b1bf1a8db0f2b6453aa2eeccc2c839ba428253eee ;;
-  *522d002-694-693-parity.tsv) digest=30b28bccbb50a31f1e71e1db2b285d7659caa11d27ab16682bcb9ec36c516df4 ;;
-  *522d002-694-693-parity.manifest.json) digest=4a23c7a5d63104e6ec68cc8fdef3bc56394e292ad6f019f454c371d162d15415 ;;
+  *01c019d-694-693-p3-nonces-256.txt) digest=558218012f4b52afd8a64be7f0c09aef6c85a64ee11ef1463685ce25558667df ;;
+  *01c019d-694-693-nonces.txt) digest=cbc0eaa39a4369482483d03b1bf1a8db0f2b6453aa2eeccc2c839ba428253eee ;;
+  *01c019d-694-693-parity.tsv) digest=80e55b3663529af8fb056eacb641c14a4df5bc249a029935e18bf5b17a41b80e ;;
+  *01c019d-694-693-parity.manifest.json) digest=d402adab34e7b689b538d185478811b6d0f9367920bea3054ec2e5293f15061e ;;
   *Cargo.toml) digest=2d58635bb729a3bb7e04cf1cf4ce1fda28096b98dcc23754520c645d32290b8a ;;
   *Cargo.lock) digest=a898022e584c7bba293bc5c459c7a02bcd88c498e9b2013c1498ee66df5ab7e2 ;;
-  *pingpong_filter.rs) digest=8b07ee70d9af9b16fe8ba443f35ed3b1500d1acb96c71aeaf0ff1d01881c9ad8 ;;
-  *pingpong_binding.rs) digest=82c6e68ef58a3420cda948da9c4125bfb2fadd757221d4d4299ad087cc2e3c12 ;;
+  *pingpong_filter.rs) digest=21ba315bb1ed39541a10008ecdd1b7d8878110342159e8b4186f46ed30d56bae ;;
+  *pingpong_binding.rs) digest=fe347482467f03b6fc4cfea041926b4c71ee23ab0aa434c4cfb3bcbfb05c428e ;;
   *rust-toolchain) digest=92b454c1ccf330de9b94242f73bc3214370fb420d5152baeec12dc82ceef9dcc ;;
   *cpu256.actual|*gpu256.actual) exec /usr/bin/shasum -a 256 "$path" ;;
   *) digest=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ;;
@@ -798,17 +806,20 @@ printf '%s  %s\\n' "$digest" "$path"
         synthetic_source_hashes = {
             "2d58635bb729a3bb7e04cf1cf4ce1fda28096b98dcc23754520c645d32290b8a": hashlib.sha256((self.challenge / "Cargo.toml").read_bytes()).hexdigest(),
             "a898022e584c7bba293bc5c459c7a02bcd88c498e9b2013c1498ee66df5ab7e2": hashlib.sha256((self.challenge / "Cargo.lock").read_bytes()).hexdigest(),
-            "8b07ee70d9af9b16fe8ba443f35ed3b1500d1acb96c71aeaf0ff1d01881c9ad8": hashlib.sha256((self.challenge / "src/bin/pingpong_filter.rs").read_bytes()).hexdigest(),
-            "82c6e68ef58a3420cda948da9c4125bfb2fadd757221d4d4299ad087cc2e3c12": hashlib.sha256((self.challenge / "src/bin/pingpong_binding.rs").read_bytes()).hexdigest(),
+            "21ba315bb1ed39541a10008ecdd1b7d8878110342159e8b4186f46ed30d56bae": hashlib.sha256((self.challenge / "src/bin/pingpong_filter.rs").read_bytes()).hexdigest(),
+            "fe347482467f03b6fc4cfea041926b4c71ee23ab0aa434c4cfb3bcbfb05c428e": hashlib.sha256((self.challenge / "src/bin/pingpong_binding.rs").read_bytes()).hexdigest(),
             "92b454c1ccf330de9b94242f73bc3214370fb420d5152baeec12dc82ceef9dcc": hashlib.sha256((self.challenge / "rust-toolchain").read_bytes()).hexdigest(),
             "b35314bc47a5f8eecbf60459e6c76c9b43aa034eeb9b7ec3421655d74f9e890b": self.eval_source_original_sha,
             "f9b8837c0e251b5531d3b0aa4838748fe64e16577f56ffffbf28412454917ebf": self.eval_runtime_overlay_sha,
             "94ef3c4ca8a8a7f49569a15c85b0474d0a77108aa2fd80f04f801be67d97d1b7": self.eval_runtime_overlay_identity_sha,
-            "a4995dc4be4b7b314853d379941141b3b5753110412c07e8a2bc5d097d218ed1": SYNTHETIC_OPS_SHA256,
-            "d8a7179adefae378ce27cfdd1355078378b5457e720c481764309934ac07d22e": SYNTHETIC_CHECKPOINT_SHA256,
+            OPS_SHA256: SYNTHETIC_OPS_SHA256,
+            CHECKPOINT_SHA256: SYNTHETIC_CHECKPOINT_SHA256,
         }
         for production_sha, synthetic_hash in synthetic_source_hashes.items():
             wrapper_source = wrapper_source.replace(production_sha, synthetic_hash)
+        wrapper_source = wrapper_source.replace("45761654", "45725252").replace(
+            "12550038", "12553305"
+        )
         wrapper_source = wrapper_source.replace(
             "P4_TEST_ONLY_SEAM=disabled", "P4_TEST_ONLY_SEAM=synthetic-harness-v1", 1
         ).replace("P4_CHUNK_MAX=8388608", "P4_CHUNK_MAX=2", 1).replace(
@@ -1122,8 +1133,8 @@ class HuntArgumentTests(unittest.TestCase):
                 [
                     "/usr/bin/python3", "-I", "-c", match.group(1),
                     "0" * 64, SOURCE_COMMIT, SOURCE_TREE,
-                    "a4995dc4be4b7b314853d379941141b3b5753110412c07e8a2bc5d097d218ed1",
-                    "d8a7179adefae378ce27cfdd1355078378b5457e720c481764309934ac07d22e",
+                    OPS_SHA256,
+                    CHECKPOINT_SHA256,
                     "75477988409344", "100000000", "64", str(seed), str(nonces),
                 ],
                 stdout=subprocess.PIPE,
@@ -1133,11 +1144,11 @@ class HuntArgumentTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(
                 hashlib.sha256(seed.read_bytes()).hexdigest(),
-                "ba11e15be37de2a370616d8ec943ac69fed01eadb465b1b60102f7946f480891",
+                "31212376479c56439db8dbc223c3a44acdb673542796fbd24febbe7605d0389e",
             )
             self.assertEqual(
                 hashlib.sha256(nonces.read_bytes()).hexdigest(),
-                "c0d4a878ba426e4cd1f11ac6d80f0deb5b37f68352231037a1fa4ef6491d5eec",
+                "8df711f8aa89ed3fb0e50c338e34d806a8a0a3a9c085b070cdec5cf8c25de532",
             )
             values = [int(item) for item in nonces.read_text().splitlines()]
             self.assertEqual(len(values), 64)
@@ -1325,7 +1336,7 @@ class HuntArgumentTests(unittest.TestCase):
     def test_p3_population_is_reproducible_unique_u48_and_contains_exact_32(self) -> None:
         existing = [
             int(item)
-            for item in (ROOT / "tests/fixtures/522d002-694-693-nonces.txt").read_text().splitlines()
+            for item in (ROOT / "tests/fixtures/01c019d-694-693-nonces.txt").read_text().splitlines()
         ]
         population = [int(item) for item in P3_NONCES.read_text().splitlines()]
         reproduced = list(existing)

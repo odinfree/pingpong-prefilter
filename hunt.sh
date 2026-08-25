@@ -167,21 +167,23 @@ print(start + count - 1)
   [ -n "$PROGRESS_DIR" ] || die "normal hunt requires --progress-dir"
 fi
 
-SOURCE_COMMIT=522d00296ab014b0f4d128915b53851516f17f4d
-SOURCE_TREE=eab2326ce33549eceeb5c10aa64eae33f148b0ac
-BINDING_SHA256=82c6e68ef58a3420cda948da9c4125bfb2fadd757221d4d4299ad087cc2e3c12
-OPS_SHA256=a4995dc4be4b7b314853d379941141b3b5753110412c07e8a2bc5d097d218ed1
-OPS_SIZE=45725252
-OPS_COUNT=12553305
-CHECKPOINT_SHA256=d8a7179adefae378ce27cfdd1355078378b5457e720c481764309934ac07d22e
+SOURCE_COMMIT=01c019d5eac64739baf121bb25c5b732552b1106
+SOURCE_TREE=2b3b07e278cc1d9a888520b43a6026acc9a08faf
+SOURCE_PARENT_COMMIT=037b888f9e43a78b7ad3d31d9f4719b8ca161ae7
+SOURCE_PARENT_TREE=a9d641f0ff19110a04aa2125434d0c778bdfbbde
+BINDING_SHA256=fe347482467f03b6fc4cfea041926b4c71ee23ab0aa434c4cfb3bcbfb05c428e
+OPS_SHA256=3d4e466365dc4345e81bc45200ab862da9eaa308780d17e940532b381b1516a5
+OPS_SIZE=45761654
+OPS_COUNT=12550038
+CHECKPOINT_SHA256=9f297217bc96d89450230b6e09113280a3ae5b79ffa337c2036aff409fe615e7
 CHECKPOINT_SIZE=8086
 NONCES_SHA256=cbc0eaa39a4369482483d03b1bf1a8db0f2b6453aa2eeccc2c839ba428253eee
-PARITY_SHA256=30b28bccbb50a31f1e71e1db2b285d7659caa11d27ab16682bcb9ec36c516df4
-MANIFEST_SHA256=4a23c7a5d63104e6ec68cc8fdef3bc56394e292ad6f019f454c371d162d15415
+PARITY_SHA256=80e55b3663529af8fb056eacb641c14a4df5bc249a029935e18bf5b17a41b80e
+MANIFEST_SHA256=d402adab34e7b689b538d185478811b6d0f9367920bea3054ec2e5293f15061e
 P3_NONCES_SHA256=558218012f4b52afd8a64be7f0c09aef6c85a64ee11ef1463685ce25558667df
 RUST_TOOLCHAIN_SHA256=92b454c1ccf330de9b94242f73bc3214370fb420d5152baeec12dc82ceef9dcc
 RUST_CHANNEL=1.93.0
-RUST_FILTER_SHA256=8b07ee70d9af9b16fe8ba443f35ed3b1500d1acb96c71aeaf0ff1d01881c9ad8
+RUST_FILTER_SHA256=21ba315bb1ed39541a10008ecdd1b7d8878110342159e8b4186f46ed30d56bae
 EVAL_SOURCE_ORIGINAL_SHA256=b35314bc47a5f8eecbf60459e6c76c9b43aa034eeb9b7ec3421655d74f9e890b
 EVAL_RUNTIME_OVERLAY_SHA256=f9b8837c0e251b5531d3b0aa4838748fe64e16577f56ffffbf28412454917ebf
 EVAL_RUNTIME_HELPER_SHA256=0f984c23d9a3fc8b154fcce8cf69d052f60560f2bf3b2092cd2b1649f4acc743
@@ -832,8 +834,14 @@ case "$PREFILTER_COMMIT:$PREFILTER_TREE" in *[!0-9a-f:]*) die "prefilter commit/
 
 HEAD_COMMIT=$(git_exact -C "$REPO" rev-parse 'HEAD^{commit}')
 HEAD_TREE=$(git_exact -C "$REPO" rev-parse 'HEAD^{tree}')
+HEAD_PARENT_COMMIT=$(git_exact -C "$REPO" rev-parse 'HEAD^')
+HEAD_PARENT_TREE=$(git_exact -C "$REPO" rev-parse 'HEAD^^{tree}')
+case "$HEAD_COMMIT:$HEAD_TREE:$HEAD_PARENT_COMMIT:$HEAD_PARENT_TREE" in *[!0-9a-f:]*) die "challenge HEAD/tree/parent identities are not full Git object identities" ;; esac
+[ "${#HEAD_COMMIT}" -eq 40 ] && [ "${#HEAD_TREE}" -eq 40 ] && [ "${#HEAD_PARENT_COMMIT}" -eq 40 ] && [ "${#HEAD_PARENT_TREE}" -eq 40 ] || die "challenge HEAD/tree/parent identities must be full 40-character identities"
 [ "$HEAD_COMMIT" = "$SOURCE_COMMIT" ] || die "challenge HEAD $HEAD_COMMIT != $SOURCE_COMMIT"
 [ "$HEAD_TREE" = "$SOURCE_TREE" ] || die "challenge tree $HEAD_TREE != $SOURCE_TREE"
+[ "$HEAD_PARENT_COMMIT" = "$SOURCE_PARENT_COMMIT" ] || die "challenge parent $HEAD_PARENT_COMMIT != $SOURCE_PARENT_COMMIT"
+[ "$HEAD_PARENT_TREE" = "$SOURCE_PARENT_TREE" ] || die "challenge parent tree $HEAD_PARENT_TREE != $SOURCE_PARENT_TREE"
 [ ! -e "$REPO/.pingpong-filter-installing" ] && [ ! -L "$REPO/.pingpong-filter-installing" ] || die "incomplete installer marker exists"
 git_exact -C "$REPO" diff --name-only -z > "$W/unstaged.z"
 git_exact -C "$REPO" diff --cached --name-only -z > "$W/staged.z"
@@ -856,10 +864,10 @@ check_hash "$REPO/src/bin/pingpong_binding.rs" "$BINDING_SHA256" "installed sour
 [ -f "$REPO/rust-toolchain" ] && [ ! -L "$REPO/rust-toolchain" ] || die "challenge rust-toolchain must be a regular non-symlink file"
 check_hash "$REPO/rust-toolchain" "$RUST_TOOLCHAIN_SHA256" "challenge rust-toolchain"
 
-NONCES_32="$SCRIPT_DIR/tests/fixtures/522d002-694-693-nonces.txt"
-PARITY_32="$SCRIPT_DIR/tests/fixtures/522d002-694-693-parity.tsv"
-MANIFEST_32="$SCRIPT_DIR/tests/fixtures/522d002-694-693-parity.manifest.json"
-NONCES_256="$SCRIPT_DIR/tests/fixtures/522d002-694-693-p3-nonces-256.txt"
+NONCES_32="$SCRIPT_DIR/tests/fixtures/01c019d-694-693-nonces.txt"
+PARITY_32="$SCRIPT_DIR/tests/fixtures/01c019d-694-693-parity.tsv"
+MANIFEST_32="$SCRIPT_DIR/tests/fixtures/01c019d-694-693-parity.manifest.json"
+NONCES_256="$SCRIPT_DIR/tests/fixtures/01c019d-694-693-p3-nonces-256.txt"
 check_hash "$NONCES_32" "$NONCES_SHA256" "sealed nonce fixture"
 check_hash "$PARITY_32" "$PARITY_SHA256" "sealed parity fixture"
 check_hash "$MANIFEST_32" "$MANIFEST_SHA256" "sealed parity manifest"
@@ -1448,8 +1456,8 @@ authorized_overlays = {
     "challenge": {
         "Cargo.toml": "2d58635bb729a3bb7e04cf1cf4ce1fda28096b98dcc23754520c645d32290b8a",
         "Cargo.lock": "a898022e584c7bba293bc5c459c7a02bcd88c498e9b2013c1498ee66df5ab7e2",
-        "src/bin/pingpong_filter.rs": "8b07ee70d9af9b16fe8ba443f35ed3b1500d1acb96c71aeaf0ff1d01881c9ad8",
-        "src/bin/pingpong_binding.rs": "82c6e68ef58a3420cda948da9c4125bfb2fadd757221d4d4299ad087cc2e3c12",
+        "src/bin/pingpong_filter.rs": "21ba315bb1ed39541a10008ecdd1b7d8878110342159e8b4186f46ed30d56bae",
+        "src/bin/pingpong_binding.rs": "fe347482467f03b6fc4cfea041926b4c71ee23ab0aa434c4cfb3bcbfb05c428e",
         "src/bin/eval_circuit.rs": "f9b8837c0e251b5531d3b0aa4838748fe64e16577f56ffffbf28412454917ebf",
         "src/bin/pingpong_eval_runtime.rs": "0f984c23d9a3fc8b154fcce8cf69d052f60560f2bf3b2092cd2b1649f4acc743",
     },
@@ -1835,7 +1843,7 @@ if document.get("geometry") != {"rounds_div": 694, "rounds_mul": 693, "qubits": 
 if document.get("arithmetic") != {"fold_div": 54, "fold_mul": 53, "endpoint_div": 54, "endpoint_mul": 53, "round1": 58, "seed": 66} or any(type(value) is not int for value in document["arithmetic"].values()): raise SystemExit(2)
 ops = document.get("ops")
 exact_keys(ops, {"path", "sha256", "size", "count"})
-if not is_absolute(ops["path"]) or ops["sha256"] != ops_sha or type(ops["size"]) is not int or ops["size"] != 45725252 or type(ops["count"]) is not int or ops["count"] != 12553305: raise SystemExit(2)
+if not is_absolute(ops["path"]) or ops["sha256"] != ops_sha or type(ops["size"]) is not int or ops["size"] != 45761654 or type(ops["count"]) is not int or ops["count"] != 12550038: raise SystemExit(2)
 checkpoint = document.get("checkpoint")
 exact_keys(checkpoint, {"path", "sha256", "size", "schema"})
 if not is_absolute(checkpoint["path"]) or checkpoint["sha256"] != checkpoint_sha or type(checkpoint["size"]) is not int or checkpoint["size"] != 8086 or checkpoint["schema"] != "PPFSCKP2": raise SystemExit(2)
@@ -1847,7 +1855,7 @@ if binaries["pingpong_filter"]["path"] != "private-cargo-target/release/pingpong
 if binaries["pingpong_gpu"]["path"] != "private-gpu-build/sm_89/pingpong_gpu" or binaries["pingpong_gpu"]["origin"] != "fresh_private_cuda_build" or binaries["pingpong_gpu"]["architecture"] != "sm_89" or not is_sha(binaries["pingpong_gpu"]["sha256"]): raise SystemExit(2)
 population = document.get("parity_population")
 exact_keys(population, {"path", "count", "sha256", "cpu_rows_sha256", "gpu_rows_sha256"})
-if population["path"] != "tests/fixtures/522d002-694-693-p3-nonces-256.txt": raise SystemExit(2)
+if population["path"] != "tests/fixtures/01c019d-694-693-p3-nonces-256.txt": raise SystemExit(2)
 if type(population.get("count")) is not int or population["count"] != 256: raise SystemExit(2)
 if population.get("sha256") != population_sha: raise SystemExit(2)
 cpu_sha = population.get("cpu_rows_sha256")
@@ -1889,8 +1897,8 @@ exact_keys(prefilter_snapshot, {"commit", "tree", "manifest_sha256", "overlays",
 expected_overlays = {
     "Cargo.toml": "2d58635bb729a3bb7e04cf1cf4ce1fda28096b98dcc23754520c645d32290b8a",
     "Cargo.lock": "a898022e584c7bba293bc5c459c7a02bcd88c498e9b2013c1498ee66df5ab7e2",
-    "src/bin/pingpong_filter.rs": "8b07ee70d9af9b16fe8ba443f35ed3b1500d1acb96c71aeaf0ff1d01881c9ad8",
-    "src/bin/pingpong_binding.rs": "82c6e68ef58a3420cda948da9c4125bfb2fadd757221d4d4299ad087cc2e3c12",
+    "src/bin/pingpong_filter.rs": "21ba315bb1ed39541a10008ecdd1b7d8878110342159e8b4186f46ed30d56bae",
+    "src/bin/pingpong_binding.rs": "fe347482467f03b6fc4cfea041926b4c71ee23ab0aa434c4cfb3bcbfb05c428e",
     "src/bin/eval_circuit.rs": "f9b8837c0e251b5531d3b0aa4838748fe64e16577f56ffffbf28412454917ebf",
     "src/bin/pingpong_eval_runtime.rs": "0f984c23d9a3fc8b154fcce8cf69d052f60560f2bf3b2092cd2b1649f4acc743",
 }
@@ -3252,7 +3260,7 @@ timestamp, commit, avg_t, avg_cliff, qubits, n_ops, correct, note = fields
 patterns = (
     (timestamp, r"[0-9]{1,20}"), (commit, r"(?:[0-9a-f]{7,40}|nogit)"),
     (avg_t, r"[0-9]+\.[0-9]{3}"), (avg_cliff, r"[0-9]+\.[0-9]{3}"),
-    (qubits, r"1266"), (n_ops, r"12553305"), (correct, r"(?:OK|FAIL)"),
+    (qubits, r"1266"), (n_ops, r"12550038"), (correct, r"(?:OK|FAIL)"),
 )
 if any(re.fullmatch(pattern, value) is None for value, pattern in patterns): raise SystemExit(2)
 prefix = f"pingpong-hunt-{nonce}"
@@ -3419,14 +3427,14 @@ def verify_archive(path):
     expected = expected_manifest(files, trusted, producer, worker_provider, worker_instance)
     if contents["manifest.json"] != canonical(expected): raise SystemExit(2)
     if files["ops.bin"] != {"size": int(trusted[6]), "sha256": trusted[7]}: raise SystemExit(2)
-    if len(contents["ops.bin"]) < 16 or contents["ops.bin"][:8] != b"QECCOPSZ" or struct.unpack("<Q", contents["ops.bin"][8:16])[0] != 12553305: raise SystemExit(2)
+    if len(contents["ops.bin"]) < 16 or contents["ops.bin"][:8] != b"QECCOPSZ" or struct.unpack("<Q", contents["ops.bin"][8:16])[0] != 12550038: raise SystemExit(2)
     ledger = contents["ledger-row.tsv"]
     if not ledger.endswith(b"\n") or ledger.count(b"\n") != 1: raise SystemExit(2)
     try: ledger_fields = ledger[:-1].decode("ascii").split("\t")
     except UnicodeDecodeError: raise SystemExit(2)
     if len(ledger_fields) != 8: raise SystemExit(2)
     timestamp, commit, avg_t, avg_cliff, qubits, n_ops, correct, note = ledger_fields
-    if re.fullmatch(r"[0-9]{1,20}", timestamp) is None or re.fullmatch(r"(?:[0-9a-f]{7,40}|nogit)", commit) is None or avg_t != trusted[4] or re.fullmatch(r"[0-9]+\.[0-9]{3}", avg_cliff) is None or qubits != "1266" or n_ops != "12553305" or correct != trusted[5]: raise SystemExit(2)
+    if re.fullmatch(r"[0-9]{1,20}", timestamp) is None or re.fullmatch(r"(?:[0-9a-f]{7,40}|nogit)", commit) is None or avg_t != trusted[4] or re.fullmatch(r"[0-9]+\.[0-9]{3}", avg_cliff) is None or qubits != "1266" or n_ops != "12550038" or correct != trusted[5]: raise SystemExit(2)
     prefix = f"pingpong-hunt-{nonce}"
     if (correct == "OK" and note != prefix) or (correct == "FAIL" and (not note.startswith(prefix + " | ") or len(note) <= len(prefix) + 3)): raise SystemExit(2)
     return bundle_sha, trusted_line
@@ -3825,14 +3833,14 @@ def producer_from_bundle(bundle_path, expected_bundle_sha, expected_nonce):
     }
     if manifest_data != canonical(expected_manifest): raise SystemExit(2)
     if files["ops.bin"] != {"size": trusted_size, "sha256": trusted_sha}: raise SystemExit(2)
-    if len(contents["ops.bin"]) < 16 or contents["ops.bin"][:8] != b"QECCOPSZ" or struct.unpack("<Q", contents["ops.bin"][8:16])[0] != 12553305: raise SystemExit(2)
+    if len(contents["ops.bin"]) < 16 or contents["ops.bin"][:8] != b"QECCOPSZ" or struct.unpack("<Q", contents["ops.bin"][8:16])[0] != 12550038: raise SystemExit(2)
     ledger_row = contents["ledger-row.tsv"]
     if not ledger_row.endswith(b"\n") or ledger_row.count(b"\n") != 1: raise SystemExit(2)
     try: ledger_fields = ledger_row[:-1].decode("ascii").split("\t")
     except UnicodeDecodeError: raise SystemExit(2)
     if len(ledger_fields) != 8: raise SystemExit(2)
     timestamp, commit, ledger_avg, avg_cliff, qubits, n_ops, correct, note = ledger_fields
-    if re.fullmatch(r"[0-9]{1,20}", timestamp) is None or re.fullmatch(r"(?:[0-9a-f]{7,40}|nogit)", commit) is None or ledger_avg != trusted_avg or re.fullmatch(r"[0-9]+\.[0-9]{3}", avg_cliff) is None or qubits != "1266" or n_ops != "12553305" or correct != trusted_status: raise SystemExit(2)
+    if re.fullmatch(r"[0-9]{1,20}", timestamp) is None or re.fullmatch(r"(?:[0-9a-f]{7,40}|nogit)", commit) is None or ledger_avg != trusted_avg or re.fullmatch(r"[0-9]+\.[0-9]{3}", avg_cliff) is None or qubits != "1266" or n_ops != "12550038" or correct != trusted_status: raise SystemExit(2)
     prefix = f"pingpong-hunt-{expected_nonce}"
     if (correct == "OK" and note != prefix) or (correct == "FAIL" and (not note.startswith(prefix + " | ") or len(note) <= len(prefix) + 3)): raise SystemExit(2)
     if worker_provider == p["provider"] and worker_instance == p["instance"] and producer["physical_host"] != physical_host: raise SystemExit(2)
@@ -4036,7 +4044,7 @@ document = {
   "prefilter_commit": p["prefilter_commit"], "prefilter_tree": p["prefilter_tree"],
   "geometry": {"rounds_div": 694, "rounds_mul": 693, "qubits": 1266},
   "arithmetic": {"fold_div": 54, "fold_mul": 53, "endpoint_div": 54, "endpoint_mul": 53, "round1": 58, "seed": 66},
-  "ops": {"path": p["ops_path"], "sha256": p["ops_sha"], "size": 45725252, "count": 12553305},
+  "ops": {"path": p["ops_path"], "sha256": p["ops_sha"], "size": 45761654, "count": 12550038},
   "checkpoint": {"path": p["checkpoint_path"], "sha256": p["checkpoint_sha"], "size": 8086, "schema": "PPFSCKP2"},
   "physical_host": physical_host,
   "binaries": binaries,
@@ -4054,8 +4062,8 @@ document = {
         "overlays": {
           "Cargo.toml": "2d58635bb729a3bb7e04cf1cf4ce1fda28096b98dcc23754520c645d32290b8a",
           "Cargo.lock": "a898022e584c7bba293bc5c459c7a02bcd88c498e9b2013c1498ee66df5ab7e2",
-          "src/bin/pingpong_filter.rs": "8b07ee70d9af9b16fe8ba443f35ed3b1500d1acb96c71aeaf0ff1d01881c9ad8",
-          "src/bin/pingpong_binding.rs": "82c6e68ef58a3420cda948da9c4125bfb2fadd757221d4d4299ad087cc2e3c12",
+          "src/bin/pingpong_filter.rs": "21ba315bb1ed39541a10008ecdd1b7d8878110342159e8b4186f46ed30d56bae",
+          "src/bin/pingpong_binding.rs": "fe347482467f03b6fc4cfea041926b4c71ee23ab0aa434c4cfb3bcbfb05c428e",
           "src/bin/eval_circuit.rs": "f9b8837c0e251b5531d3b0aa4838748fe64e16577f56ffffbf28412454917ebf",
           "src/bin/pingpong_eval_runtime.rs": "0f984c23d9a3fc8b154fcce8cf69d052f60560f2bf3b2092cd2b1649f4acc743",
         },
@@ -4229,7 +4237,7 @@ run_tracked "$W/receipt.out" "$W/receipt.err" - "${EXACT_ENV[@]}" "$CORE_PYTHON"
   --ld-logical "$LD_COMMAND" --ld-resolved "$LD_RESOLVED" --ld-sha "$LD_TOOL_SHA256" --ld-version-name "$W/ld-version.out" --ld-version-sha "$LD_VERSION_SHA256" \
   --start "$FROM" --count "$CNT" --end "$TO" --provider "$PROVIDER" --instance "$INSTANCE" --spend-cap "$SPEND_CAP_USD" --started "$START_EPOCH" --finished "$FINISH_EPOCH" \
   --survivors "$NS" --cpu32-sha "$CPU32_SHA256" --gpu32-sha "$GPU32_SHA256" --cpu256-sha "$CPU256_SHA256" --gpu256-sha "$GPU256_SHA256" \
-  --population-path tests/fixtures/522d002-694-693-p3-nonces-256.txt --population-sha "$P3_NONCES_SHA256" \
+  --population-path tests/fixtures/01c019d-694-693-p3-nonces-256.txt --population-sha "$P3_NONCES_SHA256" \
   --trusted-name "$W/trusted.tsv" --trusted-sha "$TRUSTED_FINAL_SHA256" --survivor-name "$W/survivors.txt" --survivor-sha "$SURVIVOR_FINAL_SHA256" --p3-path "$P3_RECEIPT" --p3-sha "$P3_RECEIPT_SHA256" --p3-identity-name "$P3_FINAL_IDENTITY_NAME" --p3-identity-sha "$P3_FINAL_IDENTITY_SHA256" --p3-provider "$P3_PROVIDER" --p3-cpu-sha "$P3_CPU_ROWS_SHA256" --p3-gpu-sha "$P3_GPU_ROWS_SHA256" \
   --progress-path "$PROGRESS_DIR" --progress-manifest-sha "$PROGRESS_MANIFEST_SHA256" --progress-tail-sha "$PROGRESS_FINAL_RECEIPT_SHA" --progress-chunk-count "$PROGRESS_CHUNK_COUNT" --progress-state-name "$PROGRESS_STATE" --progress-state-sha "$PROGRESS_FINAL_STATE_SHA256" --progress-survivors-name "$PROGRESS_SURVIVORS" --progress-survivors-sha "$PROGRESS_FINAL_SURVIVORS_SHA256" --chunk-instances-name "$PROGRESS_INSTANCES" --chunk-instances-sha "$PROGRESS_FINAL_INSTANCES_SHA256" --p3-instance "$P3_INSTANCE" --p3-gpu-uuid "$P3_GPU_UUID" --p3-machine-sha "$P3_MACHINE_ID_SHA256" --p3-host-fingerprint "$P3_HOST_FINGERPRINT_SHA256" \
   --postrun-sample-count "$P4_SAMPLE_EFFECTIVE" --postrun-seed-sha "$P4_SAMPLE_SEED_SHA256" --postrun-nonces-sha "$P4_SAMPLE_NONCES_SHA256" --postrun-cpu-sha "$P4_SAMPLE_CPU_SHA256" --postrun-gpu-sha "$P4_SAMPLE_GPU_SHA256" \

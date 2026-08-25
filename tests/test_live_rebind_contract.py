@@ -53,6 +53,35 @@ HISTORICAL_CHECKPOINT_SHA256 = (
 HISTORICAL_MANIFEST_SHA256 = (
     "7790e782457c413f45bed770db2cde36c8f9c4095a2f5777cf39833fecfde423"
 )
+LIVE_CHECKPOINT_SHA256 = (
+    "9f297217bc96d89450230b6e09113280a3ae5b79ffa337c2036aff409fe615e7"
+)
+LIVE_PARITY_SHA256 = (
+    "80e55b3663529af8fb056eacb641c14a4df5bc249a029935e18bf5b17a41b80e"
+)
+LIVE_PARITY_MANIFEST_SHA256 = (
+    "d402adab34e7b689b538d185478811b6d0f9367920bea3054ec2e5293f15061e"
+)
+LIVE_P3_NONCES_SHA256 = (
+    "558218012f4b52afd8a64be7f0c09aef6c85a64ee11ef1463685ce25558667df"
+)
+LIVE_RUST_FILTER_SHA256 = (
+    "21ba315bb1ed39541a10008ecdd1b7d8878110342159e8b4186f46ed30d56bae"
+)
+
+STALE_Q1266_HUNT_IDENTITIES = (
+    "522d00296ab014b0f4d128915b53851516f17f4d",
+    "eab2326ce33549eceeb5c10aa64eae33f148b0ac",
+    "82c6e68ef58a3420cda948da9c4125bfb2fadd757221d4d4299ad087cc2e3c12",
+    "a4995dc4be4b7b314853d379941141b3b5753110412c07e8a2bc5d097d218ed1",
+    "d8a7179adefae378ce27cfdd1355078378b5457e720c481764309934ac07d22e",
+    "30b28bccbb50a31f1e71e1db2b285d7659caa11d27ab16682bcb9ec36c516df4",
+    "4a23c7a5d63104e6ec68cc8fdef3bc56394e292ad6f019f454c371d162d15415",
+    "8b07ee70d9af9b16fe8ba443f35ed3b1500d1acb96c71aeaf0ff1d01881c9ad8",
+    "522d002-694-693",
+    "45725252",
+    "12553305",
+)
 
 
 def load_module(name: str, path: Path):
@@ -65,6 +94,49 @@ def load_module(name: str, path: Path):
 
 
 class LiveRebindContractTests(unittest.TestCase):
+    def test_hunt_wrapper_uses_exact_live_authority(self) -> None:
+        hunt = (ROOT / "hunt.sh").read_text("utf-8")
+        assignments = {}
+        for line in hunt.splitlines():
+            if "=" not in line or line.startswith((" ", "\t")):
+                continue
+            name, value = line.split("=", 1)
+            if name.isidentifier():
+                assignments[name] = value
+        self.assertEqual(assignments["SOURCE_COMMIT"], SOURCE_COMMIT)
+        self.assertEqual(assignments["SOURCE_TREE"], SOURCE_TREE)
+        self.assertEqual(assignments["SOURCE_PARENT_COMMIT"], SOURCE_PARENT)
+        self.assertEqual(assignments["SOURCE_PARENT_TREE"], SOURCE_PARENT_TREE)
+        self.assertEqual(assignments["BINDING_SHA256"], BINDING_SHA256)
+        self.assertEqual(assignments["OPS_SHA256"], OPS_SHA256)
+        self.assertEqual(assignments["OPS_SIZE"], str(OPS_SIZE))
+        self.assertEqual(assignments["OPS_COUNT"], str(OPS_COUNT))
+        self.assertEqual(assignments["CHECKPOINT_SHA256"], LIVE_CHECKPOINT_SHA256)
+        self.assertEqual(assignments["CHECKPOINT_SIZE"], "8086")
+        self.assertEqual(assignments["NONCES_SHA256"], PREDECLARED_NONCES_SHA256)
+        self.assertEqual(assignments["PARITY_SHA256"], LIVE_PARITY_SHA256)
+        self.assertEqual(assignments["MANIFEST_SHA256"], LIVE_PARITY_MANIFEST_SHA256)
+        self.assertEqual(assignments["P3_NONCES_SHA256"], LIVE_P3_NONCES_SHA256)
+        self.assertEqual(assignments["RUST_FILTER_SHA256"], LIVE_RUST_FILTER_SHA256)
+        for name in (
+            "01c019d-694-693-nonces.txt",
+            "01c019d-694-693-parity.tsv",
+            "01c019d-694-693-parity.manifest.json",
+            "01c019d-694-693-p3-nonces-256.txt",
+        ):
+            with self.subTest(fixture=name):
+                self.assertIn(name, hunt)
+        self.assertIn('HEAD_PARENT_COMMIT=$(git_exact -C "$REPO" rev-parse \'HEAD^\')', hunt)
+        self.assertIn('HEAD_PARENT_TREE=$(git_exact -C "$REPO" rev-parse \'HEAD^^{tree}\')', hunt)
+        self.assertIn('[ "$HEAD_PARENT_COMMIT" = "$SOURCE_PARENT_COMMIT" ]', hunt)
+        self.assertIn('[ "$HEAD_PARENT_TREE" = "$SOURCE_PARENT_TREE" ]', hunt)
+
+    def test_hunt_wrapper_excludes_stale_q1266_authority(self) -> None:
+        hunt = (ROOT / "hunt.sh").read_text("utf-8")
+        for stale in STALE_Q1266_HUNT_IDENTITIES:
+            with self.subTest(stale=stale):
+                self.assertNotIn(stale, hunt)
+
     def test_source_binding_ignores_tree_object_replace_refs(self) -> None:
         extractor = load_module(
             "live_extract_source_binding_replace_gate",

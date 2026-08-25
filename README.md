@@ -85,11 +85,11 @@ Fresh Q1263 CPU/trusted-evaluator parity closure:
 
 The `522d002-694-693-*` files are historical Q1266 evidence. The
 `5a610ec-694-693-*` files are historical Q1263 parity/predeclaration evidence.
-The active collector and runner select only the `01c019d-694-693-*` names and
-require the v2 live-context manifest with the parity TSV. Historical fixture
-references remain solely in clearly historical tests and the disabled legacy
-provider wrapper; the preserved
-`HARD_NACK_PROVIDER` gate prevents that wrapper from becoming production
+The active collector, runner, and provider wrapper select only the
+`01c019d-694-693-*` names and require the v2 live-context manifest with the
+parity TSV. Historical fixture references remain solely in clearly historical
+files and tests. The provider wrapper is live-source-bound but remains inert:
+its preserved `HARD_NACK_PROVIDER` gate prevents P3/P4 execution or production
 authority.
 
 ## Install and build the CPU diagnostic
