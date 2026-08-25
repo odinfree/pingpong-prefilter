@@ -1587,6 +1587,29 @@ fn hex_32(value: &[u8; 32]) -> String {
     value.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+#[cfg(unix)]
+fn canonical_self_proc_fd_number(path: &std::path::Path) -> Option<i32> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let digits = path
+        .as_os_str()
+        .as_bytes()
+        .strip_prefix(b"/proc/self/fd/")?;
+    if digits.is_empty()
+        || (digits.len() > 1 && digits[0] == b'0')
+        || !digits.iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let number = std::str::from_utf8(digits).ok()?.parse::<i32>().ok()?;
+    (number.to_string().as_bytes() == digits).then_some(number)
+}
+
+#[cfg(not(unix))]
+fn canonical_self_proc_fd_number(_path: &std::path::Path) -> Option<i32> {
+    None
+}
+
 /// Validate size, plaintext header, count, and SHA-256 from one stable,
 /// bounded in-memory snapshot of a regular path and its opened handle.
 fn verify_ops_artifact(path: &std::path::Path) -> Result<VerifiedOpsArtifact, String> {
@@ -1594,8 +1617,25 @@ fn verify_ops_artifact(path: &std::path::Path) -> Result<VerifiedOpsArtifact, St
 
     let path_metadata = std::fs::symlink_metadata(path)
         .map_err(|error| format!("failed to stat ops artifact {}: {error}", path.display()))?;
-    if !path_metadata.file_type().is_file() || path_metadata.file_type().is_symlink() {
+    let is_canonical_procfd =
+        cfg!(target_os = "linux") && canonical_self_proc_fd_number(path).is_some();
+    if cfg!(target_os = "linux") && !is_canonical_procfd {
+        return Err(
+            "exact ops artifact requires canonical /proc/self/fd/<fd> custody on Linux"
+                .to_string(),
+        );
+    }
+    if is_canonical_procfd {
+        if !path_metadata.file_type().is_symlink() {
+            return Err("canonical ops procfd path must be a procfs symlink".to_string());
+        }
+    } else if !path_metadata.file_type().is_file() || path_metadata.file_type().is_symlink() {
         return Err("ops artifact must be a regular non-symlink file".to_string());
+    }
+    let followed_metadata = std::fs::metadata(path)
+        .map_err(|error| format!("failed to follow ops artifact {}: {error}", path.display()))?;
+    if !followed_metadata.file_type().is_file() {
+        return Err("ops artifact followed target must be a regular file".to_string());
     }
     let mut file = std::fs::File::open(path)
         .map_err(|error| format!("failed to open ops artifact {}: {error}", path.display()))?;
@@ -1615,7 +1655,15 @@ fn verify_ops_artifact(path: &std::path::Path) -> Result<VerifiedOpsArtifact, St
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if (path_metadata.dev(), path_metadata.ino()) != (metadata.dev(), metadata.ino()) {
+        if (followed_metadata.dev(), followed_metadata.ino(), followed_metadata.len())
+            != (metadata.dev(), metadata.ino(), metadata.len())
+        {
+            return Err("ops artifact identity changed while opening".to_string());
+        }
+        if !is_canonical_procfd
+            && (path_metadata.dev(), path_metadata.ino(), path_metadata.len())
+                != (metadata.dev(), metadata.ino(), metadata.len())
+        {
             return Err("ops artifact identity changed while opening".to_string());
         }
     }
@@ -1639,10 +1687,19 @@ fn verify_ops_artifact(path: &std::path::Path) -> Result<VerifiedOpsArtifact, St
     let after = file
         .metadata()
         .map_err(|error| format!("failed to restat opened ops artifact: {error}"))?;
-    let path_after = std::fs::symlink_metadata(path)
+    let path_after_link = std::fs::symlink_metadata(path)
         .map_err(|error| format!("failed to restat ops artifact path: {error}"))?;
-    if !path_after.file_type().is_file() || path_after.file_type().is_symlink() {
+    if is_canonical_procfd {
+        if !path_after_link.file_type().is_symlink() {
+            return Err("ops artifact procfd path changed while snapshotting".to_string());
+        }
+    } else if !path_after_link.file_type().is_file() || path_after_link.file_type().is_symlink() {
         return Err("ops artifact path changed while snapshotting".to_string());
+    }
+    let path_after = std::fs::metadata(path)
+        .map_err(|error| format!("failed to refollow ops artifact path: {error}"))?;
+    if !path_after.file_type().is_file() {
+        return Err("ops artifact followed target changed while snapshotting".to_string());
     }
     if after.len() != size || path_after.len() != size {
         return Err("ops artifact size changed while snapshotting".to_string());
@@ -1655,6 +1712,12 @@ fn verify_ops_artifact(path: &std::path::Path) -> Result<VerifiedOpsArtifact, St
             || (path_after.dev(), path_after.ino()) != before_identity
         {
             return Err("ops artifact identity changed while snapshotting".to_string());
+        }
+        if !is_canonical_procfd
+            && (path_after_link.dev(), path_after_link.ino(), path_after_link.len())
+                != (before_identity.0, before_identity.1, size)
+        {
+            return Err("ops artifact path identity changed while snapshotting".to_string());
         }
     }
 
@@ -3130,6 +3193,40 @@ mod model_tests {
 
     fn model() -> Model {
         Model::from_binding()
+    }
+
+    #[test]
+    fn canonical_procfd_syntax_is_exact_and_linux_gated() {
+        for accepted in [
+            "/proc/self/fd/0",
+            "/proc/self/fd/3",
+            "/proc/self/fd/2147483647",
+        ] {
+            assert!(
+                canonical_self_proc_fd_number(std::path::Path::new(accepted)).is_some(),
+                "rejected canonical procfd {accepted}"
+            );
+        }
+        for rejected in [
+            "/proc/self/fd/",
+            "/dev/fd/3",
+            "/proc/123/fd/3",
+            "/proc/self/fd/03",
+            "/proc/self/fd/-1",
+            "/proc/self/fd/3/",
+            "/proc/self/fd/3suffix",
+            "/proc/self/fd/2147483648",
+        ] {
+            assert_eq!(
+                canonical_self_proc_fd_number(std::path::Path::new(rejected)),
+                None,
+                "accepted non-canonical procfd {rejected}"
+            );
+        }
+
+        let production_accepts = cfg!(target_os = "linux")
+            && canonical_self_proc_fd_number(std::path::Path::new("/proc/self/fd/3")).is_some();
+        assert_eq!(production_accepts, cfg!(target_os = "linux"));
     }
 
     #[test]

@@ -134,13 +134,28 @@ class CheckpointV2Tests(unittest.TestCase):
 
     @staticmethod
     def run_binary(*args: str, env: dict[str, str] | None = None):
-        return subprocess.run(
-            [str(BINARY), "--install-marker", str(INSTALL_MARKER), *args],
-            env=exact_env(**(env or {})),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+        command = [str(BINARY), "--install-marker", str(INSTALL_MARKER), *args]
+        inherited: list[int] = []
+        if os.name == "posix" and os.uname().sysname == "Linux":
+            for index, token in enumerate(command[:-1]):
+                if token != "--ops-bin":
+                    continue
+                flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
+                descriptor = os.open(command[index + 1], flags)
+                inherited.append(descriptor)
+                command[index + 1] = f"/proc/self/fd/{descriptor}"
+        try:
+            return subprocess.run(
+                command,
+                env=exact_env(**(env or {})),
+                pass_fds=tuple(inherited),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        finally:
+            for descriptor in inherited:
+                os.close(descriptor)
 
     def inspect_blob(self, blob: bytes, name: str = "mutant.ckp"):
         path = self.directory / name
@@ -682,6 +697,97 @@ class CheckpointV2Tests(unittest.TestCase):
                 with raw.open("r+b") as body:
                     body.seek(offset)
                     body.write(original)
+
+
+@unittest.skipUnless(
+    os.name == "posix" and os.uname().sysname == "Linux",
+    "Linux procfd integration",
+)
+class LinuxProcFdPolicyTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        if not BINARY.is_file() or not OPS_BIN.is_file():
+            raise unittest.SkipTest(
+                "set PINGPONG_FILTER_BIN and PINGPONG_FILTER_OPS_BIN for Linux procfd integration"
+            )
+        cls.temporary = tempfile.TemporaryDirectory(prefix="pingpong-procfd-policy-")
+        cls.directory = Path(cls.temporary.name)
+        cls.checkpoint = cls.directory / "exact.ppfsckp2"
+        flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
+        ops_fd = os.open(OPS_BIN, flags)
+        try:
+            result = subprocess.run(
+                [
+                    str(BINARY),
+                    "--install-marker",
+                    str(INSTALL_MARKER),
+                    "--ops-bin",
+                    f"/proc/self/fd/{ops_fd}",
+                    "--dump-checkpoint",
+                    str(cls.checkpoint),
+                ],
+                env=exact_env(),
+                pass_fds=(ops_fd,),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        finally:
+            os.close(ops_fd)
+        if result.returncode != 0:
+            raise AssertionError(f"cannot create procfd checkpoint: {result.stderr}")
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.temporary.cleanup()
+
+    def test_exact_ops_accepts_only_canonical_inherited_self_procfd(self):
+        flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
+        ops_fd = os.open(OPS_BIN, flags)
+        checkpoint_fd = os.open(self.checkpoint, flags)
+        symlink_alias = self.directory / "ordinary-ops-symlink.bin"
+        symlink_alias.symlink_to(OPS_BIN)
+
+        def inspect(ops_path: str):
+            return subprocess.run(
+                [
+                    str(BINARY),
+                    "--install-marker",
+                    str(INSTALL_MARKER),
+                    "--ops-bin",
+                    ops_path,
+                    "--inspect-checkpoint",
+                    f"/proc/self/fd/{checkpoint_fd}",
+                ],
+                env=exact_env(),
+                pass_fds=(ops_fd, checkpoint_fd),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+
+        try:
+            accepted = inspect(f"/proc/self/fd/{ops_fd}")
+            self.assertEqual(accepted.returncode, 0, accepted.stderr)
+            self.assertIn("checkpoint=ok\n", accepted.stdout)
+
+            rejected = (
+                str(OPS_BIN),
+                str(symlink_alias),
+                f"/dev/fd/{ops_fd}",
+                f"/proc/{os.getpid()}/fd/{ops_fd}",
+                f"/proc/self/fd/0{ops_fd}",
+                f"/proc/self/fd/{ops_fd}/",
+                f"/proc/self/fd/{ops_fd}suffix",
+            )
+            for ops_path in rejected:
+                with self.subTest(ops_path=ops_path):
+                    result = inspect(ops_path)
+                    self.assertNotEqual(result.returncode, 0, f"accepted {ops_path}")
+                    self.assertEqual(result.stdout, "", f"printed success for {ops_path}")
+        finally:
+            os.close(checkpoint_fd)
+            os.close(ops_fd)
 
 
 if __name__ == "__main__":

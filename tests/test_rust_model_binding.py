@@ -17,6 +17,23 @@ CHALLENGE = Path("/Users/odin/Documents/coding with codin/ecdsafail-522-q1263-re
 
 
 class RustModelTests(unittest.TestCase):
+    def test_exact_ops_procfd_policy_is_linux_only_and_keeps_symlink_rejection(self) -> None:
+        src = (ROOT / "pingpong_filter.rs").read_text()
+        self.assertIn("fn canonical_self_proc_fd_number(", src)
+        self.assertIn('cfg!(target_os = "linux")', src)
+        self.assertIn(
+            'if cfg!(target_os = "linux") && !is_canonical_procfd',
+            src,
+        )
+        self.assertIn(
+            'exact ops artifact requires canonical /proc/self/fd/<fd> custody on Linux',
+            src,
+        )
+        self.assertIn('b"/proc/self/fd/"', src)
+        self.assertIn("std::fs::symlink_metadata(path)", src)
+        self.assertIn("std::fs::metadata(path)", src)
+        self.assertIn("ops artifact must be a regular non-symlink file", src)
+
     def test_install_marker_is_an_explicit_canonical_runtime_argument(self) -> None:
         src = (ROOT / "pingpong_filter.rs").read_text()
         self.assertNotIn('env!("CARGO_MANIFEST_DIR")', src)
