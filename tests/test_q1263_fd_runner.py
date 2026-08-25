@@ -3,11 +3,13 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import io
 import json
 import os
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -224,6 +226,80 @@ class AuthorityTests(unittest.TestCase):
             self.assertIn(expected, stderr.getvalue())
             custody_open.assert_not_called()
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "terminal handoff is Linux-only")
+    def test_main_exits_zero_only_for_complete_sealed_terminal_handoff(self) -> None:
+        module_path = str(ROOT / "tools")
+        cases = (
+            (True, True, False, 0),
+            (True, True, True, 0),
+            (True, False, False, runner.HARD_NACK_EXIT),
+            (False, True, False, runner.HARD_NACK_EXIT),
+        )
+        for output_sealed, pair_released, interrupted, expected_status in cases:
+            with self.subTest(
+                output_sealed=output_sealed,
+                pair_released=pair_released,
+                interrupted=interrupted,
+            ):
+                code = (
+                    "import sys;"
+                    f"sys.path.insert(0,{module_path!r});"
+                    "import q1263_fd_runner as runner\n"
+                    "def fake(*_args):\n"
+                    f" runner._TERMINAL_OUTPUT_SEALED={output_sealed!r}\n"
+                    f" runner._TERMINAL_PAIR_RELEASED={pair_released!r}\n"
+                    + (
+                        " raise runner.RunnerInterrupted('injected after final close')\n"
+                        if interrupted
+                        else " return None\n"
+                    )
+                    + "runner._run_p3_cli=fake\n"
+                    "raise SystemExit(runner.main(['p3']))\n"
+                )
+                completed = subprocess.run(
+                    [sys.executable, "-I", "-c", code],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(
+                    completed.returncode,
+                    expected_status,
+                    completed.stdout + completed.stderr,
+                )
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "terminal handoff is Linux-only")
+    def test_post_return_signal_cannot_turn_complete_handoff_into_nonzero(self) -> None:
+        code = (
+            "import inspect,os,signal,sys;"
+            f"sys.path.insert(0,{str(ROOT / 'tools')!r});"
+            "import q1263_fd_runner as runner\n"
+            "def fake(*_args):\n"
+            " runner._TERMINAL_OUTPUT_SEALED=True\n"
+            " runner._TERMINAL_PAIR_RELEASED=True\n"
+            "runner._run_p3_cli=fake\n"
+            "source,start=inspect.getsourcelines(runner.main)\n"
+            "target=next(start+i for i,line in enumerate(source) if 'if not _TERMINAL_OUTPUT_SEALED' in line)\n"
+            "sent=False\n"
+            "def trace(frame,event,arg):\n"
+            " global sent\n"
+            " if frame.f_code is runner.main.__code__ and event=='line' and frame.f_lineno==target and not sent:\n"
+            "  sent=True\n"
+            "  os.kill(os.getpid(),signal.SIGTERM)\n"
+            " return trace\n"
+            "sys.settrace(trace)\n"
+            "raise SystemExit(runner.main(['p3']))\n"
+        )
+        completed = subprocess.run(
+            [sys.executable, "-I", "-c", code],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+
     def test_production_environment_is_explicit_and_rejects_debug_controls(self) -> None:
         environment = runner.build_clean_environment(path="/usr/bin", home="/tmp/q1263-home")
         self.assertEqual(environment["SUB4_PP_ROUNDS"], "694")
@@ -272,12 +348,15 @@ class P3AuthorityInputTests(unittest.TestCase):
                 "/sealed/original.md",
                 "--custody-manifest",
                 "/sealed/active.md",
+                "--receipt",
+                "/sealed/p3-final.json",
             ]
         )
         self.assertEqual(parsed.control_manifest, "/sealed/live.json")
         self.assertEqual(parsed.live_negative_control_log, "/sealed/control.log")
         self.assertEqual(parsed.original_custody_manifest, "/sealed/original.md")
         self.assertEqual(parsed.custody_manifest, "/sealed/active.md")
+        self.assertEqual(parsed.receipt, "/sealed/p3-final.json")
 
     def test_fixture_custody_is_distinct_from_sorted_row_domain(self) -> None:
         fixture_path = ROOT / runner.P3_NONCES_NAME
@@ -467,7 +546,8 @@ class CustodyTests(unittest.TestCase):
         finally:
             frozen.close()
 
-    def test_detects_in_place_mutation_on_recheck(self) -> None:
+    @unittest.skipIf(sys.platform.startswith("linux"), "Linux custody reads an immutable memfd")
+    def test_portable_fallback_detects_in_place_mutation_on_recheck(self) -> None:
         frozen = runner.FrozenFile.open(self.payload, expected_sha256=self.digest)
         try:
             with self.payload.open("r+b") as mutable:
@@ -477,6 +557,40 @@ class CustodyTests(unittest.TestCase):
                 os.fsync(mutable.fileno())
             with self.assertRaises(runner.CustodyError):
                 frozen.revalidate()
+        finally:
+            frozen.close()
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "sealed memfd custody requires Linux")
+    def test_custody_executes_and_reads_only_a_kernel_sealed_snapshot(self) -> None:
+        frozen = runner.FrozenFile.open(self.payload, expected_sha256=self.digest)
+        try:
+            required = (
+                fcntl.F_SEAL_WRITE
+                | fcntl.F_SEAL_GROW
+                | fcntl.F_SEAL_SHRINK
+                | fcntl.F_SEAL_SEAL
+            )
+            self.assertEqual(fcntl.fcntl(frozen.fd, fcntl.F_GET_SEALS), required)
+            self.assertEqual(frozen.required_seals, required)
+            self.assertTrue(frozen.is_sealed_memfd)
+            self.assertRegex(os.readlink(frozen.proc_path), r"^/memfd:q1263-custody(?: \(deleted\))?$")
+
+            with self.payload.open("r+b", buffering=0) as mutable:
+                mutable.seek(0)
+                mutable.write(b"POISONED payload\n")
+                mutable.truncate()
+                os.fsync(mutable.fileno())
+            self.assertEqual(frozen.read_bytes(), b"sealed payload\n")
+
+            writable = os.open(frozen.proc_path, os.O_WRONLY)
+            try:
+                with self.assertRaises(OSError):
+                    os.write(writable, b"X")
+            finally:
+                os.close(writable)
+
+            self.payload.write_bytes(b"sealed payload\n")
+            frozen.revalidate()
         finally:
             frozen.close()
 
@@ -536,6 +650,80 @@ class CustodyTests(unittest.TestCase):
             fixture.close()
             executable.close()
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "sealed launcher custody requires Linux")
+    def test_launcher_interpreter_is_kernel_sealed_before_exec(self) -> None:
+        launcher = runner._hold_launcher_interpreter()
+        try:
+            self.assertTrue(launcher.is_sealed_memfd)
+            self.assertEqual(
+                fcntl.fcntl(launcher.fd, fcntl.F_GET_SEALS),
+                runner._required_memfd_seals(),
+            )
+            self.assertEqual(hashlib.sha256(launcher.read_bytes()).hexdigest(), launcher.expected_sha256)
+        finally:
+            launcher.close()
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "sealed descriptor exec requires Linux")
+    def test_real_exec_reads_the_sealed_input_after_its_source_is_replaced(self) -> None:
+        shell_path = Path("/bin/sh").resolve()
+        shell_data = shell_path.read_bytes()
+        executable = runner.FrozenFile.open(
+            shell_path,
+            expected_sha256=hashlib.sha256(shell_data).hexdigest(),
+            expected_size=len(shell_data),
+            executable=True,
+        )
+        fixture = runner.FrozenFile.open(self.payload, expected_sha256=self.digest)
+        try:
+            moved = self.root / "original-payload.bin"
+            self.payload.rename(moved)
+            self.payload.write_bytes(b"attacker replacement\n")
+            evidence = runner.run_fd_process(
+                executable,
+                [
+                    "sh",
+                    "-c",
+                    'IFS= read -r line < "$1"; printf "%s\\n" "$line"',
+                    "sh",
+                    fixture.proc_path,
+                ],
+                inputs=(fixture,),
+                environment=runner.build_clean_environment(
+                    path="/usr/bin:/bin", home="/tmp/q1263-home"
+                ),
+                deadline_epoch=time.monotonic() + 10,
+                teardown_reserve_seconds=1,
+                clock=time.monotonic,
+                label="sealed exec integration",
+            )
+            self.assertEqual(evidence.stdout, b"sealed payload\n")
+            self.assertEqual(evidence.stderr, b"")
+        finally:
+            fixture.close()
+            executable.close()
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "sealed custody admission requires Linux")
+    def test_p3_custody_rejects_one_unsealed_descriptor(self) -> None:
+        sealed = runner.FrozenFile.open(self.payload, expected_sha256=self.digest)
+        raw_fd = os.open(self.payload, os.O_RDONLY)
+        info = os.fstat(raw_fd)
+        unsealed = runner.FrozenFile(
+            path=str(self.payload),
+            fd=raw_fd,
+            expected_sha256=self.digest,
+            expected_size=info.st_size,
+            signature=runner._stat_signature(info),
+        )
+        fields = {name: sealed for name in runner.P3Custody.__dataclass_fields__}
+        fields["checkpoint"] = unsealed
+        custody = runner.P3Custody(**fields)
+        try:
+            with self.assertRaisesRegex(runner.CustodyError, "not an exact sealed memfd"):
+                custody.require_kernel_seals()
+        finally:
+            unsealed.close()
+            sealed.close()
+
 
 class RowCaptureTests(unittest.TestCase):
     def capture(
@@ -561,7 +749,91 @@ class RowCaptureTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory(prefix="q1263-rows-")
 
     def tearDown(self) -> None:
+        runner._TERMINAL_OUTPUT_SEALED = False
+        runner._TERMINAL_PAIR_RELEASED = False
         self.temporary.cleanup()
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "terminal memfd requires Linux")
+    def test_terminal_output_is_self_sealed_and_byte_compared_by_runner(self) -> None:
+        descriptor = os.memfd_create(
+            "q1263-terminal-output-test",
+            os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING,
+        )
+        os.fchmod(descriptor, 0o600)
+        line = (
+            "P3_DEVICE_PARITY_QUALIFIED "
+            f"receipt_sha256={SHA_A} receipt_identity=1:2 receipt=/tmp/r"
+        )
+        try:
+            runner._emit_sealed_terminal_output(line, descriptor=descriptor)
+            payload = f"{line}\n".encode("ascii")
+            self.assertEqual(os.pread(descriptor, len(payload) + 1, 0), payload)
+            self.assertEqual(
+                fcntl.fcntl(descriptor, fcntl.F_GET_SEALS),
+                runner._required_memfd_seals(),
+            )
+            self.assertTrue(runner._TERMINAL_OUTPUT_SEALED)
+        finally:
+            os.close(descriptor)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "terminal memfd requires Linux")
+    def test_terminal_output_rejects_duplicate_writer_forgery_before_self_seal(self) -> None:
+        descriptor = os.memfd_create(
+            "q1263-terminal-output-forgery-test",
+            os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING,
+        )
+        os.fchmod(descriptor, 0o600)
+        attacker_fd = os.open(
+            f"/proc/self/fd/{descriptor}",
+            os.O_RDWR | getattr(os, "O_CLOEXEC", 0),
+        )
+        expected_line = (
+            "P3_DEVICE_PARITY_QUALIFIED "
+            f"receipt_sha256={SHA_A} receipt_identity=1:2 receipt=/tmp/r"
+        )
+        forged_line = (
+            "P3_DEVICE_PARITY_QUALIFIED "
+            f"receipt_sha256={SHA_B} receipt_identity=3:4 receipt=/tmp/x"
+        )
+        original_fcntl = runner.fcntl.fcntl
+        injected = False
+
+        def forge_before_first_seal(fd: int, command: int, *arguments):
+            nonlocal injected
+            if fd == descriptor and command == fcntl.F_ADD_SEALS and not injected:
+                injected = True
+                forged = f"{forged_line}\n".encode("ascii")
+                os.ftruncate(attacker_fd, 0)
+                self.assertEqual(os.pwrite(attacker_fd, forged, 0), len(forged))
+                os.fsync(attacker_fd)
+            return original_fcntl(fd, command, *arguments)
+
+        try:
+            with mock.patch.object(
+                runner.fcntl,
+                "fcntl",
+                side_effect=forge_before_first_seal,
+            ), self.assertRaisesRegex(
+                runner.CustodyError,
+                "sealed terminal output bytes differ",
+            ):
+                runner._emit_sealed_terminal_output(
+                    expected_line,
+                    descriptor=descriptor,
+                )
+            self.assertTrue(injected)
+            self.assertEqual(
+                fcntl.fcntl(descriptor, fcntl.F_GET_SEALS),
+                runner._required_memfd_seals(),
+            )
+            self.assertEqual(
+                os.pread(descriptor, 4097, 0),
+                f"{forged_line}\n".encode("ascii"),
+            )
+            self.assertFalse(runner._TERMINAL_OUTPUT_SEALED)
+        finally:
+            os.close(attacker_fd)
+            os.close(descriptor)
 
     def test_contiguous_rows_are_streamed_to_raw_survivors_and_receipt(self) -> None:
         result = self.capture(b"10 0\n11 1\n12 0\n", runner.ContiguousDomain(10, 13))
@@ -674,6 +946,581 @@ class RowCaptureTests(unittest.TestCase):
             finally:
                 output.close()
 
+    def test_interrupted_terminal_publication_leaves_no_receipt(self) -> None:
+        with tempfile.TemporaryDirectory(
+            prefix="q1263-output-interrupt-", dir=os.path.realpath("/tmp")
+        ) as temporary:
+            output_path = Path(temporary).resolve() / "output"
+            output_path.mkdir(mode=0o700)
+            output = runner.OutputDirectory.open(output_path)
+            original_write = runner._write_all
+
+            def interrupt_after_partial_write(descriptor: int, payload: bytes) -> None:
+                original_write(descriptor, payload[: max(1, len(payload) // 2)])
+                os.kill(os.getpid(), signal.SIGTERM)
+
+            try:
+                with runner.OwnedChildSignalGuard(), mock.patch.object(
+                    runner, "_write_all", side_effect=interrupt_after_partial_write
+                ), self.assertRaises(runner.RunnerInterrupted):
+                    runner.write_canonical_new(output, "p3-final.json", {"terminal": True})
+                self.assertFalse((output_path / "p3-final.json").exists())
+            finally:
+                output.close()
+
+    def test_signal_after_kernel_create_before_python_ownership_removes_zero_byte_output(self) -> None:
+        with tempfile.TemporaryDirectory(
+            prefix="q1263-output-create-race-", dir=os.path.realpath("/tmp")
+        ) as temporary:
+            output_path = Path(temporary).resolve() / "output"
+            output_path.mkdir(mode=0o700)
+            terminal = output_path / "p3-final.json"
+            output = runner.OutputDirectory.open(output_path)
+            original_open = runner.os.open
+            injected = False
+
+            def interrupt_after_create(path, flags, *args, **kwargs):
+                nonlocal injected
+                descriptor = original_open(path, flags, *args, **kwargs)
+                if path == "p3-final.json" and flags & os.O_CREAT:
+                    injected = True
+                    try:
+                        os.kill(os.getpid(), signal.SIGTERM)
+                    except BaseException:
+                        os.close(descriptor)
+                        raise
+                return descriptor
+
+            try:
+                with runner.OwnedChildSignalGuard(), mock.patch.object(
+                    runner.os, "open", side_effect=interrupt_after_create
+                ), self.assertRaises(runner.RunnerInterrupted):
+                    runner.write_canonical_new(output, "p3-final.json", {"terminal": True})
+                self.assertTrue(injected)
+                self.assertFalse(terminal.exists())
+            finally:
+                output.close()
+
+    def test_create_failure_cleanup_preserves_attacker_replacement_inode(self) -> None:
+        with tempfile.TemporaryDirectory(
+            prefix="q1263-output-create-attacker-", dir=os.path.realpath("/tmp")
+        ) as temporary:
+            output_path = Path(temporary).resolve() / "output"
+            output_path.mkdir(mode=0o700)
+            terminal = output_path / "p3-final.json"
+            attacker = output_path / "attacker.json"
+            attacker_payload = b"attacker-owned\n"
+            attacker.write_bytes(attacker_payload)
+            attacker.chmod(0o600)
+            output = runner.OutputDirectory.open(output_path)
+            original_open = runner.os.open
+
+            def create_replace_then_interrupt(path, flags, *args, **kwargs):
+                descriptor = original_open(path, flags, *args, **kwargs)
+                if path == "p3-final.json" and flags & os.O_CREAT:
+                    os.replace(attacker, terminal)
+                    os.kill(os.getpid(), signal.SIGTERM)
+                return descriptor
+
+            try:
+                with runner.OwnedChildSignalGuard(), mock.patch.object(
+                    runner.os, "open", side_effect=create_replace_then_interrupt
+                ), self.assertRaises((runner.CustodyError, runner.RunnerInterrupted)):
+                    runner.write_canonical_new(output, "p3-final.json", {"terminal": True})
+            finally:
+                output.close()
+            self.assertEqual(terminal.read_bytes(), attacker_payload)
+
+    def test_external_receipt_is_same_directory_create_new_and_retained(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="q1263-external-receipt-") as temporary:
+            receipt = Path(temporary).resolve() / "qualified.json"
+            payload = b'{"terminal":"P3_DEVICE_PARITY_QUALIFIED"}\n'
+            destination = runner.ReceiptDestination.open(receipt)
+            try:
+                identity = destination.publish(payload)
+                info = os.lstat(receipt)
+                self.assertEqual(identity, f"{info.st_dev}:{info.st_ino}")
+                self.assertEqual(receipt.read_bytes(), payload)
+                self.assertEqual(stat.S_IMODE(info.st_mode), 0o600)
+                self.assertEqual(info.st_nlink, 1)
+                destination.commit()
+            finally:
+                destination.close()
+            self.assertEqual(receipt.read_bytes(), payload)
+            self.assertFalse(any(Path(temporary).glob(".q1263-receipt-*.tmp")))
+
+    def test_interrupted_external_publication_leaves_no_terminal_or_stage(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="q1263-external-interrupt-") as temporary:
+            directory = Path(temporary).resolve()
+            receipt = directory / "qualified.json"
+            destination = runner.ReceiptDestination.open(receipt)
+            original_write = runner._write_all
+
+            def interrupt_after_partial_write(descriptor: int, payload: bytes) -> None:
+                original_write(descriptor, payload[: max(1, len(payload) // 2)])
+                os.kill(os.getpid(), signal.SIGTERM)
+
+            try:
+                with runner.OwnedChildSignalGuard(), mock.patch.object(
+                    runner, "_write_all", side_effect=interrupt_after_partial_write
+                ), self.assertRaises(runner.RunnerInterrupted):
+                    destination.publish(b'{"terminal":true}\n')
+            finally:
+                destination.close()
+            self.assertFalse(receipt.exists())
+            self.assertFalse(any(directory.glob(".q1263-receipt-*.tmp")))
+
+    def test_interruption_after_terminal_link_rolls_back_the_exact_receipt(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="q1263-external-linked-interrupt-") as temporary:
+            directory = Path(temporary).resolve()
+            receipt = directory / "qualified.json"
+            destination = runner.ReceiptDestination.open(receipt)
+            original_unlink = os.unlink
+            interrupted = False
+
+            def interrupt_after_staging_unlink(path, *args, **kwargs):
+                nonlocal interrupted
+                result = original_unlink(path, *args, **kwargs)
+                if not interrupted and str(path).startswith(".q1263-receipt-"):
+                    interrupted = True
+                    os.kill(os.getpid(), signal.SIGTERM)
+                return result
+
+            try:
+                with runner.OwnedChildSignalGuard(), mock.patch.object(
+                    runner.os, "unlink", side_effect=interrupt_after_staging_unlink
+                ), self.assertRaises(runner.RunnerInterrupted):
+                    destination.publish(b'{"terminal":true}\n')
+            finally:
+                destination.close()
+            self.assertTrue(interrupted)
+            self.assertFalse(receipt.exists())
+            self.assertFalse(any(directory.glob(".q1263-receipt-*.tmp")))
+
+    def test_signal_after_kernel_link_before_python_return_rolls_back_terminal(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="q1263-external-link-race-") as temporary:
+            directory = Path(temporary).resolve()
+            receipt = directory / "qualified.json"
+            destination = runner.ReceiptDestination.open(receipt)
+            original_link = runner.os.link
+            injected = False
+
+            def link_then_interrupt(*args, **kwargs):
+                nonlocal injected
+                result = original_link(*args, **kwargs)
+                injected = True
+                os.kill(os.getpid(), signal.SIGTERM)
+                return result
+
+            try:
+                with runner.OwnedChildSignalGuard(), mock.patch.object(
+                    runner.os, "link", side_effect=link_then_interrupt
+                ), self.assertRaises(runner.RunnerInterrupted):
+                    destination.publish(b'{"terminal":true}\n')
+            finally:
+                destination.close()
+            self.assertTrue(injected)
+            self.assertFalse(receipt.exists())
+            self.assertFalse(any(directory.glob(".q1263-receipt-*.tmp")))
+
+    def test_exception_after_kernel_link_before_python_return_rolls_back_terminal(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="q1263-external-link-exception-") as temporary:
+            directory = Path(temporary).resolve()
+            receipt = directory / "qualified.json"
+            destination = runner.ReceiptDestination.open(receipt)
+            original_link = runner.os.link
+            injected = False
+
+            def link_then_raise(*args, **kwargs):
+                nonlocal injected
+                original_link(*args, **kwargs)
+                injected = True
+                raise RuntimeError("injected after kernel link")
+
+            try:
+                with mock.patch.object(
+                    runner.os, "link", side_effect=link_then_raise
+                ), self.assertRaises(RuntimeError):
+                    destination.publish(b'{"terminal":true}\n')
+            finally:
+                destination.close()
+            self.assertTrue(injected)
+            self.assertFalse(receipt.exists())
+            self.assertFalse(any(directory.glob(".q1263-receipt-*.tmp")))
+
+    def test_terminal_link_rollback_preserves_attacker_replacement_inode(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="q1263-external-link-attacker-") as temporary:
+            directory = Path(temporary).resolve()
+            receipt = directory / "qualified.json"
+            attacker = directory / "attacker.json"
+            attacker_payload = b'attacker-owned\n'
+            attacker.write_bytes(attacker_payload)
+            attacker.chmod(0o600)
+            destination = runner.ReceiptDestination.open(receipt)
+            original_link = runner.os.link
+
+            def link_replace_then_interrupt(*args, **kwargs):
+                result = original_link(*args, **kwargs)
+                os.replace(attacker, receipt)
+                os.kill(os.getpid(), signal.SIGTERM)
+                return result
+
+            try:
+                with runner.OwnedChildSignalGuard(), mock.patch.object(
+                    runner.os, "link", side_effect=link_replace_then_interrupt
+                ), self.assertRaises((runner.CustodyError, runner.RunnerInterrupted)):
+                    destination.publish(b'{"terminal":true}\n')
+            finally:
+                destination.close()
+            self.assertEqual(receipt.read_bytes(), attacker_payload)
+            self.assertFalse(any(directory.glob(".q1263-receipt-*.tmp")))
+
+    def test_receipt_and_identity_roll_back_together_when_commit_is_interrupted(self) -> None:
+        with tempfile.TemporaryDirectory(
+            prefix="q1263-receipt-pair-interrupt-", dir=os.path.realpath("/tmp")
+        ) as temporary:
+            directory = Path(temporary).resolve()
+            output_path = directory / "output"
+            output_path.mkdir(mode=0o700)
+            receipt = directory / "qualified.json"
+            arguments = runner._parser().parse_args(
+                [
+                    "p3",
+                    "--cpu-binary", "/cpu",
+                    "--cpu-sha256", SHA_A,
+                    "--gpu-binary", "/gpu",
+                    "--gpu-sha256", SHA_B,
+                    "--cuobjdump", "/cuobjdump",
+                    "--cuobjdump-sha256", SHA_C,
+                    "--ops", "/ops",
+                    "--checkpoint", "/checkpoint",
+                    "--live-negative-control-log", "/negative-control",
+                    "--original-custody-manifest", "/original-custody",
+                    "--custody-manifest", "/active-custody",
+                    "--install-marker", "/install-marker",
+                    "--output-dir", str(output_path),
+                    "--receipt", str(receipt),
+                    "--provider-instance", "runpod:test",
+                    "--machine-id", "/machine-id",
+                    "--spent-usd", "0",
+                    "--projected-usd", "0",
+                    "--teardown-reserve-usd", "0",
+                    "--deadline-epoch", "1",
+                    "--estimated-seconds", "0",
+                    "--teardown-reserve-seconds", "0",
+                ]
+            )
+            custody = mock.Mock()
+            envelope = runner.ReceiptEnvelope.from_bytes(b'{"terminal":"test"}\n')
+
+            def interrupt_before_commit(_destination) -> None:
+                os.kill(os.getpid(), signal.SIGTERM)
+
+            stdout = io.StringIO()
+            with runner.OwnedChildSignalGuard(), mock.patch.object(
+                runner.P3Custody, "open_paths", return_value=custody
+            ), mock.patch.object(
+                runner, "run_p3_lifecycle", return_value=envelope
+            ), mock.patch.object(
+                runner.ReceiptDestination, "commit", autospec=True,
+                side_effect=interrupt_before_commit,
+            ), mock.patch.object(
+                sys, "stdout", stdout
+            ), self.assertRaises(runner.RunnerInterrupted):
+                runner._run_p3_cli(arguments, test_authority())
+            custody.close.assert_called_once_with()
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertFalse(receipt.exists())
+            self.assertFalse((output_path / "receipt.identity").exists())
+
+    def test_signal_immediately_before_final_close_keeps_authenticated_handoff_atomic(self) -> None:
+        with tempfile.TemporaryDirectory(
+            prefix="q1263-receipt-auth-handoff-", dir=os.path.realpath("/tmp")
+        ) as temporary:
+            directory = Path(temporary).resolve()
+            output_path = directory / "output"
+            output_path.mkdir(mode=0o700)
+            receipt = directory / "qualified.json"
+            marker = output_path / "receipt.identity"
+            arguments = runner._parser().parse_args(
+                [
+                    "p3",
+                    "--cpu-binary", "/cpu",
+                    "--cpu-sha256", SHA_A,
+                    "--gpu-binary", "/gpu",
+                    "--gpu-sha256", SHA_B,
+                    "--cuobjdump", "/cuobjdump",
+                    "--cuobjdump-sha256", SHA_C,
+                    "--ops", "/ops",
+                    "--checkpoint", "/checkpoint",
+                    "--live-negative-control-log", "/negative-control",
+                    "--original-custody-manifest", "/original-custody",
+                    "--custody-manifest", "/active-custody",
+                    "--install-marker", "/install-marker",
+                    "--output-dir", str(output_path),
+                    "--receipt", str(receipt),
+                    "--provider-instance", "runpod:test",
+                    "--machine-id", "/machine-id",
+                    "--spent-usd", "0",
+                    "--projected-usd", "0",
+                    "--teardown-reserve-usd", "0",
+                    "--deadline-epoch", "1",
+                    "--estimated-seconds", "0",
+                    "--teardown-reserve-seconds", "0",
+                ]
+            )
+            custody = mock.Mock()
+            envelope = runner.ReceiptEnvelope.from_bytes(b'{"terminal":"test"}\n')
+            original_close = runner.close_terminal_receipt_pair
+
+            def interrupt_then_close(destination, output, **kwargs) -> None:
+                os.kill(os.getpid(), signal.SIGTERM)
+                original_close(destination, output, **kwargs)
+
+            emitted: list[str] = []
+
+            def record_sealed_output(line: str, *, descriptor: int = 1) -> None:
+                self.assertEqual(descriptor, 1)
+                emitted.append(line)
+                runner._TERMINAL_OUTPUT_SEALED = True
+
+            with runner.OwnedChildSignalGuard(), mock.patch.object(
+                runner.P3Custody, "open_paths", return_value=custody
+            ), mock.patch.object(
+                runner, "run_p3_lifecycle", return_value=envelope
+            ), mock.patch.object(
+                runner,
+                "close_terminal_receipt_pair",
+                side_effect=interrupt_then_close,
+            ), mock.patch.object(
+                runner,
+                "_emit_sealed_terminal_output",
+                side_effect=record_sealed_output,
+            ), self.assertRaises(runner.RunnerInterrupted):
+                runner._run_p3_cli(arguments, test_authority())
+
+            receipt_info = receipt.stat()
+            identity = f"{receipt_info.st_dev}:{receipt_info.st_ino}"
+            self.assertEqual(marker.read_text(encoding="ascii"), f"{identity}\n")
+            self.assertEqual(
+                emitted,
+                [
+                    "P3_DEVICE_PARITY_QUALIFIED "
+                    f"receipt_sha256={envelope.sha256} "
+                    f"receipt_identity={identity} "
+                    f"receipt={receipt}"
+                ],
+            )
+            self.assertTrue(runner._TERMINAL_OUTPUT_SEALED)
+            self.assertTrue(runner._TERMINAL_PAIR_RELEASED)
+
+    def test_receipt_pair_rolls_back_at_each_publication_boundary(self) -> None:
+        for boundary in ("before-identity", "after-identity", "after-commit"):
+            with self.subTest(boundary=boundary), tempfile.TemporaryDirectory(
+                prefix=f"q1263-receipt-pair-{boundary}-", dir=os.path.realpath("/tmp")
+            ) as temporary:
+                directory = Path(temporary).resolve()
+                output_path = directory / "output"
+                output_path.mkdir(mode=0o700)
+                receipt = directory / "qualified.json"
+                destination = runner.ReceiptDestination.open(receipt)
+                output = runner.OutputDirectory.open(output_path)
+                original_write = runner.write_bytes_new
+                original_commit = runner.ReceiptDestination.commit
+
+                def interrupt_before_identity(*_args, **_kwargs):
+                    os.kill(os.getpid(), signal.SIGTERM)
+
+                def interrupt_after_identity(*args, **kwargs):
+                    result = original_write(*args, **kwargs)
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    return result
+
+                def interrupt_after_commit(instance):
+                    original_commit(instance)
+                    os.kill(os.getpid(), signal.SIGTERM)
+
+                try:
+                    with runner.OwnedChildSignalGuard(), self.assertRaises(
+                        runner.RunnerInterrupted
+                    ):
+                        if boundary == "before-identity":
+                            with mock.patch.object(
+                                runner, "write_bytes_new", side_effect=interrupt_before_identity
+                            ):
+                                runner.publish_terminal_receipt_pair(
+                                    destination, output, b'{"terminal":true}\n'
+                                )
+                        elif boundary == "after-identity":
+                            with mock.patch.object(
+                                runner, "write_bytes_new", side_effect=interrupt_after_identity
+                            ):
+                                runner.publish_terminal_receipt_pair(
+                                    destination, output, b'{"terminal":true}\n'
+                                )
+                        else:
+                            with mock.patch.object(
+                                runner.ReceiptDestination,
+                                "commit",
+                                autospec=True,
+                                side_effect=interrupt_after_commit,
+                            ):
+                                runner.publish_terminal_receipt_pair(
+                                    destination, output, b'{"terminal":true}\n'
+                                )
+                finally:
+                    output.close()
+                    destination.close()
+                self.assertFalse(receipt.exists())
+                self.assertFalse((output_path / "receipt.identity").exists())
+                self.assertFalse(any(directory.glob(".q1263-receipt-*.tmp")))
+
+    def test_receipt_pair_rollback_preserves_replaced_identity_marker(self) -> None:
+        with tempfile.TemporaryDirectory(
+            prefix="q1263-receipt-pair-attacker-", dir=os.path.realpath("/tmp")
+        ) as temporary:
+            directory = Path(temporary).resolve()
+            output_path = directory / "output"
+            output_path.mkdir(mode=0o700)
+            receipt = directory / "qualified.json"
+            marker = output_path / "receipt.identity"
+            replacement = output_path / "attacker.identity"
+            replacement_payload = b"attacker-owned\n"
+            destination = runner.ReceiptDestination.open(receipt)
+            output = runner.OutputDirectory.open(output_path)
+            original_write = runner.write_bytes_new
+
+            def replace_marker_then_interrupt(*args, **kwargs):
+                result = original_write(*args, **kwargs)
+                replacement.write_bytes(replacement_payload)
+                replacement.chmod(0o600)
+                os.replace(replacement, marker)
+                os.kill(os.getpid(), signal.SIGTERM)
+                return result
+
+            try:
+                with runner.OwnedChildSignalGuard(), mock.patch.object(
+                    runner, "write_bytes_new", side_effect=replace_marker_then_interrupt
+                ), self.assertRaises(runner.CustodyError):
+                    runner.publish_terminal_receipt_pair(
+                        destination, output, b'{"terminal":true}\n'
+                    )
+            finally:
+                output.close()
+                destination.close()
+            self.assertFalse(receipt.exists())
+            self.assertEqual(marker.read_bytes(), replacement_payload)
+
+    def test_committed_pair_final_close_interruption_keeps_both_exact_names(self) -> None:
+        with tempfile.TemporaryDirectory(
+            prefix="q1263-receipt-pair-final-close-", dir=os.path.realpath("/tmp")
+        ) as temporary:
+            directory = Path(temporary).resolve()
+            output_path = directory / "output"
+            output_path.mkdir(mode=0o700)
+            receipt = directory / "qualified.json"
+            marker = output_path / "receipt.identity"
+            payload = b'{"terminal":true}\n'
+            destination = runner.ReceiptDestination.open(receipt)
+            output = runner.OutputDirectory.open(output_path)
+            identity = runner.publish_terminal_receipt_pair(destination, output, payload)
+            original_output_close = output.close
+
+            def close_marker_then_interrupt() -> None:
+                original_output_close()
+                os.kill(os.getpid(), signal.SIGTERM)
+
+            with runner.OwnedChildSignalGuard(), mock.patch.object(
+                output, "close", side_effect=close_marker_then_interrupt
+            ), self.assertRaises(runner.RunnerInterrupted):
+                runner.close_terminal_receipt_pair(destination, output)
+
+            receipt_info = os.lstat(receipt)
+            marker_info = os.lstat(marker)
+            self.assertEqual(receipt.read_bytes(), payload)
+            self.assertEqual(marker.read_text(encoding="ascii"), f"{identity}\n")
+            self.assertEqual(identity, f"{receipt_info.st_dev}:{receipt_info.st_ino}")
+            self.assertEqual(stat.S_IMODE(receipt_info.st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(marker_info.st_mode), 0o600)
+            self.assertEqual(receipt_info.st_nlink, 1)
+            self.assertEqual(marker_info.st_nlink, 1)
+
+    def test_committed_pair_missing_receipt_before_close_rolls_back_marker(self) -> None:
+        with tempfile.TemporaryDirectory(
+            prefix="q1263-receipt-pair-preclose-missing-", dir=os.path.realpath("/tmp")
+        ) as temporary:
+            directory = Path(temporary).resolve()
+            output_path = directory / "output"
+            output_path.mkdir(mode=0o700)
+            receipt = directory / "qualified.json"
+            marker = output_path / "receipt.identity"
+            destination = runner.ReceiptDestination.open(receipt)
+            output = runner.OutputDirectory.open(output_path)
+            runner.publish_terminal_receipt_pair(
+                destination, output, b'{"terminal":true}\n'
+            )
+            receipt.unlink()
+
+            with self.assertRaises((runner.CustodyError, FileNotFoundError)):
+                runner.close_terminal_receipt_pair(destination, output)
+
+            self.assertFalse(receipt.exists())
+            self.assertFalse(marker.exists())
+
+    def test_committed_pair_missing_marker_before_close_rolls_back_receipt(self) -> None:
+        with tempfile.TemporaryDirectory(
+            prefix="q1263-receipt-pair-preclose-marker-", dir=os.path.realpath("/tmp")
+        ) as temporary:
+            directory = Path(temporary).resolve()
+            output_path = directory / "output"
+            output_path.mkdir(mode=0o700)
+            receipt = directory / "qualified.json"
+            marker = output_path / "receipt.identity"
+            destination = runner.ReceiptDestination.open(receipt)
+            output = runner.OutputDirectory.open(output_path)
+            runner.publish_terminal_receipt_pair(
+                destination, output, b'{"terminal":true}\n'
+            )
+            marker.unlink()
+
+            with self.assertRaises((runner.CustodyError, FileNotFoundError)):
+                runner.close_terminal_receipt_pair(destination, output)
+
+            self.assertFalse(receipt.exists())
+            self.assertFalse(marker.exists())
+
+    def test_final_close_receipt_replacement_rolls_back_owned_marker_only(self) -> None:
+        with tempfile.TemporaryDirectory(
+            prefix="q1263-receipt-pair-close-replacement-", dir=os.path.realpath("/tmp")
+        ) as temporary:
+            directory = Path(temporary).resolve()
+            output_path = directory / "output"
+            output_path.mkdir(mode=0o700)
+            receipt = directory / "qualified.json"
+            marker = output_path / "receipt.identity"
+            replacement = directory / "attacker.json"
+            replacement_payload = b"attacker-owned\n"
+            replacement.write_bytes(replacement_payload)
+            replacement.chmod(0o600)
+            destination = runner.ReceiptDestination.open(receipt)
+            output = runner.OutputDirectory.open(output_path)
+            runner.publish_terminal_receipt_pair(
+                destination, output, b'{"terminal":true}\n'
+            )
+            original_output_close = output.close
+
+            def close_marker_then_replace_receipt() -> None:
+                original_output_close()
+                os.replace(replacement, receipt)
+
+            with mock.patch.object(
+                output, "close", side_effect=close_marker_then_replace_receipt
+            ), self.assertRaises(runner.CustodyError):
+                runner.close_terminal_receipt_pair(destination, output)
+
+            self.assertEqual(receipt.read_bytes(), replacement_payload)
+            self.assertFalse(marker.exists())
+
 
 class QualificationTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -744,7 +1591,12 @@ class QualificationTests(unittest.TestCase):
     def p3_support(self) -> dict[str, object]:
         runtime = {
             "binaries": {
-                name: {"size": 1, "sha256": digest}
+                name: {
+                    "size": 1,
+                    "sha256": digest,
+                    "storage": "linux_memfd",
+                    "seals": list(runner._MEMFD_SEAL_NAMES),
+                }
                 for name, digest in (
                     ("cpu", SHA_A),
                     ("gpu", SHA_B),
@@ -978,6 +1830,7 @@ class QualificationTests(unittest.TestCase):
         self.assertEqual(receipt["p3_receipt_sha256"], hashlib.sha256(p3_data).hexdigest())
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "P3 lifecycle requires Linux memfd custody")
 class P3LifecycleTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory(
@@ -1743,6 +2596,18 @@ class BudgetAndCancellationTests(unittest.TestCase):
         with self.assertRaises(runner.CancellationError):
             runner.cancel_owned_child(child, getpgid=lambda _pid: 9999)
 
+    def test_hup_int_and_term_all_enter_owned_child_teardown(self) -> None:
+        for shutdown_signal in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signal=shutdown_signal), mock.patch.object(
+                runner, "_cancel_all_registered_children"
+            ) as cancel, self.assertRaisesRegex(
+                runner.RunnerInterrupted, str(shutdown_signal)
+            ):
+                with runner.OwnedChildSignalGuard():
+                    os.kill(os.getpid(), shutdown_signal)
+            self.assertEqual(cancel.call_count, 2)
+            self.assertEqual(cancel.call_args_list, [mock.call(), mock.call()])
+
     def test_cancel_signals_the_owned_group_after_its_leader_exits(self) -> None:
         class ExitedLeader:
             pid = 4321
@@ -1772,6 +2637,53 @@ class BudgetAndCancellationTests(unittest.TestCase):
         )
         self.assertEqual(signals, [0, signal.SIGTERM, 0])
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "child adoption requires Linux")
+    def test_registration_failure_cancels_the_already_spawned_group(self) -> None:
+        shell_path = Path("/bin/sh").resolve()
+        shell_data = shell_path.read_bytes()
+        executable = runner.FrozenFile.open(
+            shell_path,
+            expected_sha256=hashlib.sha256(shell_data).hexdigest(),
+            expected_size=len(shell_data),
+            executable=True,
+        )
+        captured: list[runner.OwnedChild] = []
+        original_spawn = runner.spawn_fd_executable
+
+        def capture_spawn(*args, **kwargs):
+            child = original_spawn(*args, **kwargs)
+            captured.append(child)
+            return child
+
+        try:
+            with mock.patch.object(
+                runner, "spawn_fd_executable", side_effect=capture_spawn
+            ), mock.patch.object(
+                runner,
+                "_register_owned_child",
+                side_effect=runner.CancellationError("synthetic registry failure"),
+            ), self.assertRaisesRegex(runner.CancellationError, "registry failure"):
+                runner.run_fd_process(
+                    executable,
+                    ["sh", "-c", "sleep 60"],
+                    inputs=(),
+                    environment=runner.build_clean_environment(
+                        path="/usr/bin:/bin", home="/tmp/q1263-home"
+                    ),
+                    deadline_epoch=time.monotonic() + 30,
+                    teardown_reserve_seconds=1,
+                    clock=time.monotonic,
+                    label="registration failure",
+                )
+            self.assertEqual(len(captured), 1)
+            self.assertIsNotNone(captured[0].process.poll())
+            self.assertFalse(runner.owned_child_group_exists(captured[0]))
+        finally:
+            for child in captured:
+                if child.process.poll() is None or runner.owned_child_group_exists(child):
+                    runner.cancel_owned_child(child, grace_seconds=0.25)
+            executable.close()
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "process groups require Linux")
     def test_owned_child_process_group_is_cancelled(self) -> None:
         process = subprocess.Popen(
@@ -1790,6 +2702,74 @@ class BudgetAndCancellationTests(unittest.TestCase):
             if process.poll() is None:
                 os.killpg(process.pid, signal.SIGKILL)
                 process.wait(timeout=5)
+    @unittest.skipUnless(sys.platform.startswith("linux"), "runner signal teardown requires Linux")
+    def test_runner_sigterm_reaps_owned_child_and_grandchild_without_terminal_receipt(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="q1263-runner-signal-") as temporary:
+            root = Path(temporary)
+            pids = root / "owned.pids"
+            terminal = root / "p3-final.json"
+            helper = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    (
+                        "import hashlib,pathlib,sys,time;"
+                        f"sys.path.insert(0,{str(ROOT / 'tools')!r});"
+                        "import q1263_fd_runner as r;"
+                        "shell=pathlib.Path('/bin/sh').resolve();data=shell.read_bytes();"
+                        "exe=r.FrozenFile.open(shell,expected_sha256=hashlib.sha256(data).hexdigest(),expected_size=len(data),executable=True);"
+                        "\ntry:"
+                        "\n r.run_fd_process(exe,['sh','-c','sleep 60 & grandchild=$!; printf \"%s %s\\\\n\" \"$$\" \"$grandchild\" > \"$1\"; wait \"$grandchild\"','sh',sys.argv[1]],inputs=(),environment=r.build_clean_environment(path='/usr/bin:/bin',home='/tmp/q1263-home'),deadline_epoch=time.monotonic()+50,teardown_reserve_seconds=1,clock=time.monotonic,label='signal integration')"
+                        "\nexcept r.RunnerError: raise SystemExit(r.HARD_NACK_EXIT)"
+                        "\nelse: pathlib.Path(sys.argv[2]).write_text('terminal must not publish\\n')"
+                        "\nfinally: exe.close()"
+                    ),
+                    str(pids),
+                    str(terminal),
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            owned: tuple[int, int] | None = None
+            try:
+                deadline = time.monotonic() + 10
+                while not pids.exists() and helper.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(pids.exists(), "runner never exposed its owned process group")
+                owned = tuple(int(value) for value in pids.read_text().split())
+                self.assertEqual(len(owned), 2)
+                os.kill(helper.pid, signal.SIGTERM)
+                stdout, stderr = helper.communicate(timeout=15)
+                self.assertEqual(helper.returncode, runner.HARD_NACK_EXIT, stdout + stderr)
+                self.assertFalse(terminal.exists())
+                residue = []
+                residue_deadline = time.monotonic() + 5
+                while time.monotonic() < residue_deadline:
+                    residue = []
+                    for pid in owned:
+                        try:
+                            os.kill(pid, 0)
+                        except ProcessLookupError:
+                            pass
+                        else:
+                            residue.append(pid)
+                    if not residue:
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(residue, [], f"runner left owned process residue: {residue}")
+            finally:
+                if helper.poll() is None:
+                    helper.kill()
+                    helper.wait(timeout=5)
+                if owned is not None:
+                    try:
+                        os.killpg(owned[0], signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
 
 if __name__ == "__main__":
     unittest.main()

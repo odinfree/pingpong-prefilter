@@ -4,7 +4,10 @@
 #   ./hunt.sh --repo PATH --ops-bin PATH --checkpoint PATH --qualify-only \
 #     --rustup ABS --cargo-home ABS --rustup-home ABS --nvcc ABS --cuobjdump ABS \
 #     --host-compiler ABS --cc ABS --ar ABS --provider NAME --instance ID \
-#     --spend-cap-usd DECIMAL --receipt PATH
+#     --spend-cap-usd DECIMAL --spent-usd DECIMAL --teardown-reserve-usd DECIMAL \
+#     --deadline-epoch DECIMAL --estimated-seconds DECIMAL \
+#     --teardown-reserve-seconds DECIMAL --live-negative-control-log PATH \
+#     --original-custody-manifest PATH --custody-manifest PATH --receipt PATH
 #   ./hunt.sh --repo PATH --ops-bin PATH --checkpoint PATH \
 #     --from DECIMAL --count DECIMAL --p3-receipt PATH --progress-dir PATH \
 #     --rustup ABS --cargo-home ABS --rustup-home ABS --nvcc ABS --cuobjdump ABS \
@@ -52,6 +55,26 @@ if [ -n "$inherited_names" ]; then
   exit 2
 fi
 
+AUTH_MEMFD_REEXEC_CODE='
+import os, sys
+bash, script, *arguments = sys.argv[1:]
+environment = {
+    name: value
+    for name in ("PATH", "LANG", "LC_ALL", "TZ", "PINGPONG_CLEAN_LAUNCH", "TMPDIR", "CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER")
+    if (value := os.environ.get(name))
+}
+if sys.platform.startswith("linux"):
+    if not hasattr(os, "memfd_create") or not hasattr(os, "MFD_ALLOW_SEALING"): raise SystemExit(78)
+    descriptor = os.memfd_create("q1263-runner-auth-output", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    os.fchmod(descriptor, 0o600)
+    os.dup2(descriptor, 196, inheritable=True)
+    if descriptor != 196: os.close(descriptor)
+    environment["PINGPONG_AUTH_MEMFD_FD"] = "196"
+else:
+    environment["PINGPONG_AUTH_MEMFD_FD"] = "unavailable"
+os.execve(bash, [bash, "--noprofile", "--norc", script, *arguments], environment)
+'
+
 if [ "${PINGPONG_CLEAN_LAUNCH-}" != v1 ]; then
   clean_environment=("PATH=$CORE_PATH" "LANG=C" "LC_ALL=C" "TZ=UTC" "PINGPONG_CLEAN_LAUNCH=v1")
   if [ -n "${TMPDIR-}" ]; then clean_environment+=("TMPDIR=$TMPDIR"); fi
@@ -59,10 +82,11 @@ if [ "${PINGPONG_CLEAN_LAUNCH-}" != v1 ]; then
     eval "visible_value=\${$visible_name-}"
     if [ -n "$visible_value" ]; then clean_environment+=("$visible_name=$visible_value"); fi
   done
-  exec "$CORE_ENV" -i "${clean_environment[@]}" "$CORE_BASH" --noprofile --norc "$0" "$@"
+  exec "$CORE_ENV" -i "${clean_environment[@]}" "$CORE_PYTHON" -I -c \
+    "$AUTH_MEMFD_REEXEC_CODE" "$CORE_BASH" "$0" "$@"
 fi
 
-clean_names=$("$CORE_ENV" | /usr/bin/sed 's/=.*//' | /usr/bin/grep -Ev '^(PATH|LANG|LC_ALL|TZ|PINGPONG_CLEAN_LAUNCH|PINGPONG_LOCK_REEXEC|PINGPONG_LEDGER_LOCK_FD|PINGPONG_LEDGER_LOCK_ID|PINGPONG_PROGRESS_LOCK_FD|PINGPONG_PROGRESS_LOCK_ID|TMPDIR|CUDA_VISIBLE_DEVICES|NVIDIA_VISIBLE_DEVICES|CUDA_DEVICE_ORDER|PWD|SHLVL|_)$' || true)
+clean_names=$("$CORE_ENV" | /usr/bin/sed 's/=.*//' | /usr/bin/grep -Ev '^(PATH|LANG|LC_ALL|TZ|PINGPONG_CLEAN_LAUNCH|PINGPONG_AUTH_MEMFD_FD|PINGPONG_LOCK_REEXEC|PINGPONG_LEDGER_LOCK_FD|PINGPONG_LEDGER_LOCK_ID|PINGPONG_PROGRESS_LOCK_FD|PINGPONG_PROGRESS_LOCK_ID|TMPDIR|CUDA_VISIBLE_DEVICES|NVIDIA_VISIBLE_DEVICES|CUDA_DEVICE_ORDER|PWD|SHLVL|_)$' || true)
 if [ -n "$clean_names" ]; then
   printf 'hunt.sh: clean-launch marker retained unreviewed environment names: %s\n' "$(printf '%s' "$clean_names" | /usr/bin/tr '\n' ' ')" >&2
   exit 2
@@ -78,7 +102,7 @@ die() {
 }
 
 usage() {
-  die "usage: hunt.sh --repo PATH --ops-bin PATH --checkpoint PATH (--qualify-only | --from DECIMAL --count DECIMAL --p3-receipt PATH --progress-dir ABS) --rustup ABS --cargo-home ABS --rustup-home ABS --nvcc ABS --cuobjdump ABS --host-compiler ABS --cc ABS --ar ABS --provider NAME --instance ID --spend-cap-usd DECIMAL --receipt PATH"
+  die "usage: hunt.sh --repo PATH --ops-bin PATH --checkpoint PATH (--qualify-only --spent-usd DECIMAL --teardown-reserve-usd DECIMAL --deadline-epoch DECIMAL --estimated-seconds DECIMAL --teardown-reserve-seconds DECIMAL --live-negative-control-log PATH --original-custody-manifest PATH --custody-manifest PATH | --from DECIMAL --count DECIMAL --p3-receipt PATH --progress-dir ABS) --rustup ABS --cargo-home ABS --rustup-home ABS --nvcc ABS --cuobjdump ABS --host-compiler ABS --cc ABS --ar ABS --provider NAME --instance ID --spend-cap-usd DECIMAL --receipt PATH"
 }
 
 ORIGINAL_ARGS=("$@")
@@ -94,6 +118,14 @@ RECEIPT=
 P3_RECEIPT=
 PROGRESS_DIR=
 QUALIFY_ONLY=0
+P3_SPENT_USD=
+P3_TEARDOWN_RESERVE_USD=
+P3_DEADLINE_EPOCH=
+P3_ESTIMATED_SECONDS=
+P3_TEARDOWN_RESERVE_SECONDS=
+P3_LIVE_NEGATIVE_CONTROL_LOG=
+P3_ORIGINAL_CUSTODY_MANIFEST=
+P3_CUSTODY_MANIFEST=
 RUSTUP_INPUT=
 NVCC_INPUT=
 CUOBJDUMP_INPUT=
@@ -112,7 +144,7 @@ while [ "$#" -gt 0 ]; do
       SEEN_OPTIONS="$SEEN_OPTIONS $option"
       QUALIFY_ONLY=1
       ;;
-    --repo|--ops-bin|--checkpoint|--from|--count|--p3-receipt|--progress-dir|--rustup|--cargo-home|--rustup-home|--nvcc|--cuobjdump|--host-compiler|--cc|--ar|--provider|--instance|--spend-cap-usd|--receipt)
+    --repo|--ops-bin|--checkpoint|--from|--count|--p3-receipt|--progress-dir|--rustup|--cargo-home|--rustup-home|--nvcc|--cuobjdump|--host-compiler|--cc|--ar|--provider|--instance|--spend-cap-usd|--spent-usd|--teardown-reserve-usd|--deadline-epoch|--estimated-seconds|--teardown-reserve-seconds|--live-negative-control-log|--original-custody-manifest|--custody-manifest|--receipt)
       case " $SEEN_OPTIONS " in *" $option "*) die "duplicate $option" ;; esac
       SEEN_OPTIONS="$SEEN_OPTIONS $option"
       [ "$#" -gt 0 ] || usage
@@ -137,6 +169,14 @@ while [ "$#" -gt 0 ]; do
         --provider) PROVIDER=$value ;;
         --instance) INSTANCE=$value ;;
         --spend-cap-usd) SPEND_CAP_USD=$value ;;
+        --spent-usd) P3_SPENT_USD=$value ;;
+        --teardown-reserve-usd) P3_TEARDOWN_RESERVE_USD=$value ;;
+        --deadline-epoch) P3_DEADLINE_EPOCH=$value ;;
+        --estimated-seconds) P3_ESTIMATED_SECONDS=$value ;;
+        --teardown-reserve-seconds) P3_TEARDOWN_RESERVE_SECONDS=$value ;;
+        --live-negative-control-log) P3_LIVE_NEGATIVE_CONTROL_LOG=$value ;;
+        --original-custody-manifest) P3_ORIGINAL_CUSTODY_MANIFEST=$value ;;
+        --custody-manifest) P3_CUSTODY_MANIFEST=$value ;;
         --receipt) RECEIPT=$value ;;
       esac
       ;;
@@ -152,6 +192,7 @@ if [ "$QUALIFY_ONLY" -eq 1 ]; then
   [ -z "$FROM" ] && [ -z "$CNT" ] && [ -z "$P3_RECEIPT" ] && [ -z "$PROGRESS_DIR" ] || die "--qualify-only accepts no --from, --count, --p3-receipt, or --progress-dir"
 else
   [ -n "$FROM" ] && [ -n "$CNT" ] || die "normal hunt requires --from and --count"
+  [ -z "$P3_SPENT_USD$P3_TEARDOWN_RESERVE_USD$P3_DEADLINE_EPOCH$P3_ESTIMATED_SECONDS$P3_TEARDOWN_RESERVE_SECONDS$P3_LIVE_NEGATIVE_CONTROL_LOG$P3_ORIGINAL_CUSTODY_MANIFEST$P3_CUSTODY_MANIFEST" ] || die "normal hunt rejects P3-only custody, budget, and deadline arguments"
   case "$FROM" in ''|*[!0-9]*) die "--from must be a decimal unsigned value in the exact 48-bit nonce domain" ;; esac
   case "$CNT" in ''|*[!0-9]*) die "--count must be a positive decimal unsigned value in the exact 48-bit nonce domain" ;; esac
   TO=$("$CORE_PYTHON" -I -c '
@@ -205,12 +246,137 @@ P4_CHUNK_MAX=8388608
 P4_ACK_TIMEOUT_SECONDS=900
 P4_SAMPLE_SIZE=64
 P4_TEST_ONLY_SEAM=disabled
+P3_RECEIPT_BIND_CODE='
+import hashlib, os, re, stat, sys
+runner_line, receipt_name, marker_name = sys.argv[1:]
+try: runner_line.encode("ascii", errors="strict")
+except UnicodeEncodeError: raise SystemExit(2)
+if not 0 < len(runner_line) <= 4096 or "\n" in runner_line or "\r" in runner_line: raise SystemExit(2)
+flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+
+def signature(info):
+    return (info.st_dev, info.st_ino, info.st_nlink, stat.S_IMODE(info.st_mode), info.st_uid, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+match = re.fullmatch(r"P3_DEVICE_PARITY_QUALIFIED receipt_sha256=([0-9a-f]{64}) receipt_identity=([1-9][0-9]*:[1-9][0-9]*) receipt=(.+)", runner_line)
+if match is None or match.group(3) != receipt_name: raise SystemExit(2)
+
+receipt_before = os.lstat(receipt_name)
+receipt_fd = os.open(receipt_name, flags)
+marker_before = os.lstat(marker_name)
+marker_fd = os.open(marker_name, flags)
+try:
+    receipt_opened = os.fstat(receipt_fd)
+    marker_opened = os.fstat(marker_fd)
+    receipt_signature = signature(receipt_opened)
+    marker_signature = signature(marker_opened)
+    if signature(receipt_before) != receipt_signature or signature(marker_before) != marker_signature: raise SystemExit(2)
+    if not stat.S_ISREG(receipt_opened.st_mode) or receipt_opened.st_nlink != 1 or stat.S_IMODE(receipt_opened.st_mode) != 0o600 or receipt_opened.st_uid != os.geteuid() or not 0 < receipt_opened.st_size <= 1024 * 1024: raise SystemExit(2)
+    if not stat.S_ISREG(marker_opened.st_mode) or marker_opened.st_nlink != 1 or stat.S_IMODE(marker_opened.st_mode) != 0o600 or marker_opened.st_uid != os.geteuid() or not 0 < marker_opened.st_size <= 128: raise SystemExit(2)
+    identity = f"{receipt_opened.st_dev}:{receipt_opened.st_ino}"
+    if identity != match.group(2): raise SystemExit(2)
+    expected_marker = f"{identity}\n".encode("ascii")
+    marker_bytes = os.pread(marker_fd, 129, 0)
+    if marker_bytes != expected_marker or hashlib.sha256(marker_bytes).digest() != hashlib.sha256(expected_marker).digest(): raise SystemExit(2)
+    digest = hashlib.sha256()
+    offset = 0
+    while True:
+        chunk = os.pread(receipt_fd, 1024 * 1024, offset)
+        if not chunk: break
+        digest.update(chunk)
+        offset += len(chunk)
+    if offset != receipt_opened.st_size or digest.hexdigest() != match.group(1): raise SystemExit(2)
+    if signature(os.fstat(receipt_fd)) != receipt_signature or signature(os.lstat(receipt_name)) != receipt_signature: raise SystemExit(2)
+    if signature(os.fstat(marker_fd)) != marker_signature or signature(os.lstat(marker_name)) != marker_signature: raise SystemExit(2)
+finally:
+    os.close(marker_fd)
+    os.close(receipt_fd)
+print(identity)
+'
+P3_AUTH_MEMFD_CODE='
+import fcntl, os, stat, sys
+mode, fd_text = sys.argv[1:]
+if mode not in ("preflight", "capture") or fd_text != "196": raise SystemExit(2)
+descriptor = int(fd_text)
+required = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL
+
+def signature(info):
+    return (info.st_dev, info.st_ino, info.st_nlink, stat.S_IMODE(info.st_mode), info.st_uid, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+opened = os.fstat(descriptor)
+if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 0 or stat.S_IMODE(opened.st_mode) != 0o600 or opened.st_uid != os.geteuid() or not os.get_inheritable(descriptor): raise SystemExit(2)
+if mode == "preflight":
+    if opened.st_size != 0 or fcntl.fcntl(descriptor, fcntl.F_GET_SEALS) != 0: raise SystemExit(2)
+    raise SystemExit(0)
+if not 0 < opened.st_size <= 4096 or fcntl.fcntl(descriptor, fcntl.F_GET_SEALS) != required: raise SystemExit(2)
+sealed = os.fstat(descriptor)
+sealed_signature = signature(sealed)
+chunks = []
+offset = 0
+while offset <= 4096:
+    chunk = os.pread(descriptor, 4097 - offset, offset)
+    if not chunk: break
+    chunks.append(chunk)
+    offset += len(chunk)
+    if offset > 4096: raise SystemExit(2)
+data = b"".join(chunks)
+if len(data) != sealed.st_size or signature(os.fstat(descriptor)) != sealed_signature: raise SystemExit(2)
+if not data.endswith(b"\n") or data.count(b"\n") != 1: raise SystemExit(2)
+try: line = data[:-1].decode("ascii", errors="strict")
+except UnicodeDecodeError: raise SystemExit(2)
+if not line or "\r" in line: raise SystemExit(2)
+sys.stdout.write(line)
+'
+P3_FD_RUNNER_SHA256=1732648510bc23fa45ed4440ba18b9ca4d519da266fef620395e2670cc843d9d
+P3_RUNNER_BOOTSTRAP_CODE='
+import fcntl, hashlib, os, stat, sys
+source, expected_sha256, *arguments = sys.argv[1:]
+if not os.path.isabs(source) or len(expected_sha256) != 64 or any(character not in "0123456789abcdef" for character in expected_sha256): raise SystemExit(78)
+flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+before = os.lstat(source)
+source_fd = os.open(source, flags)
+sealed_fd = -1
+try:
+    opened = os.fstat(source_fd)
+    if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino): raise SystemExit(78)
+    if not hasattr(os, "memfd_create") or not hasattr(os, "MFD_ALLOW_SEALING"): raise SystemExit(78)
+    sealed_fd = os.memfd_create("q1263-runner-entry", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    digest = hashlib.sha256()
+    offset = 0
+    while True:
+        chunk = os.pread(source_fd, 1024 * 1024, offset)
+        if not chunk: break
+        view = memoryview(chunk)
+        while view:
+            written = os.write(sealed_fd, view)
+            if written <= 0: raise SystemExit(78)
+            view = view[written:]
+        digest.update(chunk)
+        offset += len(chunk)
+    after = os.fstat(source_fd)
+    current = os.lstat(source)
+    if (after.st_dev, after.st_ino, after.st_nlink, after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (opened.st_dev, opened.st_ino, opened.st_nlink, opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns): raise SystemExit(78)
+    if (current.st_dev, current.st_ino, current.st_nlink, current.st_size, current.st_mtime_ns, current.st_ctime_ns) != (opened.st_dev, opened.st_ino, opened.st_nlink, opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns): raise SystemExit(78)
+    if offset != opened.st_size or digest.hexdigest() != expected_sha256: raise SystemExit(78)
+    required = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL
+    fcntl.fcntl(sealed_fd, fcntl.F_ADD_SEALS, required)
+    if fcntl.fcntl(sealed_fd, fcntl.F_GET_SEALS) != required: raise SystemExit(78)
+    sealed_path = f"/proc/self/fd/{sealed_fd}"
+    sealed = os.pread(sealed_fd, offset, 0)
+    if len(sealed) != offset or hashlib.sha256(sealed).hexdigest() != expected_sha256: raise SystemExit(78)
+    sys.argv = [sealed_path, *arguments]
+    namespace = {"__name__": "__main__", "__file__": sealed_path, "__package__": None, "__cached__": None}
+    exec(compile(sealed, sealed_path, "exec"), namespace, namespace)
+finally:
+    if sealed_fd >= 0: os.close(sealed_fd)
+    os.close(source_fd)
+'
 # This checkpoint intentionally cannot authorize provider execution.  The
 # source/archive build boundary is hardened below, but runtime executable/input
 # swaps and validator-to-consumer output handoffs still require held-FD/sealed
 # contracts before P3/P4 may run on paid hardware.
 PROVIDER_ADMISSION_STATUS=HARD_NACK_PROVIDER
 PROVIDER_HARD_NACK=1
+P4_HARD_NACK=1
 
 if [ "$QUALIFY_ONLY" -eq 0 ]; then
   case "$P4_TEST_ONLY_SEAM" in
@@ -277,6 +443,9 @@ if [ "$QUALIFY_ONLY" -eq 0 ]; then
 fi
 
 [ "$PROVIDER_HARD_NACK" -eq 0 ] || die "$PROVIDER_ADMISSION_STATUS: hunt.sh is discovery-only and must not run P3/P4 until runtime/input FD binding and validator-output sealing are complete"
+if [ "$QUALIFY_ONLY" -eq 0 ] && [ "$P4_TEST_ONLY_SEAM" = disabled ]; then
+  [ "$P4_HARD_NACK" -eq 0 ] || die "HARD_NACK_PHASE_CLOSED: P4 requires a separately admitted distinct-host gate"
+fi
 [ "$(basename "$OPS_BIN")" = "$OPS_NAME" ] || die "--ops-bin must use the exact live custody filename $OPS_NAME"
 [ "$(basename "$CHECKPOINT")" = "$CHECKPOINT_NAME" ] || die "--checkpoint must use the exact live custody filename $CHECKPOINT_NAME"
 
@@ -393,6 +562,10 @@ TRACKED_SEQUENCE=0
 RECEIPT_PUBLISHED=0
 RECEIPT_ID=
 RECEIPT_ID_READY=
+RECEIPT_AUTH_OUTPUT=
+RECEIPT_AUTH_LINE=
+RECEIPT_AUTH_REQUIRED=0
+RECEIPT_AUTH_MEMFD_FD=${PINGPONG_AUTH_MEMFD_FD-}
 
 STATE_CODE='
 import hashlib, json, os, stat, sys
@@ -704,24 +877,67 @@ adopt_published_receipt() {
   [ "$RECEIPT_PUBLISHED" -eq 0 ] || return 0
   [ -n "$RECEIPT_ID_READY" ] && [ -f "$RECEIPT_ID_READY" ] && [ ! -L "$RECEIPT_ID_READY" ] || return 1
   [ -e "$RECEIPT" ] || [ -L "$RECEIPT" ] || return 1
+  if [ -n "$RECEIPT_AUTH_LINE" ]; then
+    adopted_receipt_id=$("$CORE_PYTHON" -I -c "$P3_RECEIPT_BIND_CODE" \
+      "$RECEIPT_AUTH_LINE" "$RECEIPT" "$RECEIPT_ID_READY" 2>/dev/null) || return 1
+    RECEIPT_ID=$adopted_receipt_id
+    RECEIPT_PUBLISHED=1
+    return 0
+  fi
+  [ "$RECEIPT_AUTH_REQUIRED" -eq 0 ] || return 1
   adopted_receipt_id=$("$CORE_PYTHON" -I -c '
-import os, re, stat, sys
-path = sys.argv[1]
-before = os.lstat(path)
-if not stat.S_ISREG(before.st_mode) or before.st_size > 128: raise SystemExit(2)
-descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+import hashlib, os, re, stat, sys
+marker_path, receipt_path = sys.argv[1:]
+flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+marker_before = os.lstat(marker_path)
+receipt_before = os.lstat(receipt_path)
+marker_fd = os.open(marker_path, flags)
+receipt_fd = os.open(receipt_path, flags)
+def signature(info):
+    return (info.st_dev, info.st_ino, info.st_nlink, stat.S_IMODE(info.st_mode), info.st_uid, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 try:
-    opened = os.fstat(descriptor)
-    if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino): raise SystemExit(2)
-    raw = os.read(descriptor, 256)
-finally: os.close(descriptor)
-try: value = raw.decode("ascii").strip()
+    marker_opened = os.fstat(marker_fd)
+    receipt_opened = os.fstat(receipt_fd)
+    if not stat.S_ISREG(marker_opened.st_mode) or marker_opened.st_nlink != 1 or stat.S_IMODE(marker_opened.st_mode) != 0o600 or marker_opened.st_uid != os.geteuid() or not 0 < marker_opened.st_size <= 128: raise SystemExit(2)
+    if not stat.S_ISREG(receipt_opened.st_mode) or receipt_opened.st_nlink != 1 or stat.S_IMODE(receipt_opened.st_mode) != 0o600 or receipt_opened.st_uid != os.geteuid() or not 0 < receipt_opened.st_size <= 1024 * 1024: raise SystemExit(2)
+    if signature(marker_opened) != signature(marker_before) or signature(receipt_opened) != signature(receipt_before): raise SystemExit(2)
+    raw = os.pread(marker_fd, 129, 0)
+    receipt_digest = hashlib.sha256()
+    offset = 0
+    while True:
+        chunk = os.pread(receipt_fd, 1024 * 1024, offset)
+        if not chunk: break
+        receipt_digest.update(chunk)
+        offset += len(chunk)
+    if offset != receipt_opened.st_size: raise SystemExit(2)
+    if signature(os.fstat(marker_fd)) != signature(marker_opened) or signature(os.lstat(marker_path)) != signature(marker_opened): raise SystemExit(2)
+    if signature(os.fstat(receipt_fd)) != signature(receipt_opened) or signature(os.lstat(receipt_path)) != signature(receipt_opened): raise SystemExit(2)
+finally:
+    os.close(receipt_fd)
+    os.close(marker_fd)
+if not raw.endswith(b"\n") or raw.count(b"\n") != 1: raise SystemExit(2)
+try: value = raw.decode("ascii", errors="strict").removesuffix("\n")
 except UnicodeDecodeError: raise SystemExit(2)
 if re.fullmatch(r"[1-9][0-9]*:[1-9][0-9]*", value) is None: raise SystemExit(2)
+if value != f"{receipt_opened.st_dev}:{receipt_opened.st_ino}": raise SystemExit(2)
 print(value)
-' "$RECEIPT_ID_READY" 2>/dev/null) || return 1
+' "$RECEIPT_ID_READY" "$RECEIPT" 2>/dev/null) || return 1
   RECEIPT_ID=$adopted_receipt_id
   RECEIPT_PUBLISHED=1
+  return 0
+}
+
+capture_receipt_auth_output() {
+  [ -z "$RECEIPT_AUTH_LINE" ] || return 0
+  [ "$RECEIPT_AUTH_MEMFD_FD" = 196 ] || return 1
+  capture_rc=0
+  captured_auth_line=$("$CORE_PYTHON" -I -c "$P3_AUTH_MEMFD_CODE" \
+    capture "$RECEIPT_AUTH_MEMFD_FD") || capture_rc=$?
+  exec 196>&-
+  RECEIPT_AUTH_MEMFD_FD=
+  [ "$capture_rc" -eq 0 ] || return "$capture_rc"
+  [ -n "$captured_auth_line" ] || return 1
+  RECEIPT_AUTH_LINE=$captured_auth_line
   return 0
 }
 
@@ -731,6 +947,7 @@ cleanup() {
   trap - EXIT
   trap '' HUP INT TERM
   terminate_active_group || cleanup_failed=1
+  capture_receipt_auth_output || true
   adopt_published_receipt || true
   if ! restore_managed_state finalize; then
     printf '%s\n' 'hunt.sh: failed to restore exact evaluator results.tsv/score.json state' >&2
@@ -1022,6 +1239,57 @@ run_tracked() {
   ACTIVE_READY=
   unlink "$tracked_ready" || return 2
   return "$tracked_rc"
+}
+
+run_tracked_auth_memfd() {
+  auth_tracked_stderr=$1
+  auth_tracked_cwd=$2
+  shift 2
+  [ "$RECEIPT_AUTH_MEMFD_FD" = 196 ] && [ -z "$RECEIPT_AUTH_LINE" ] || return 2
+  TRACKED_SEQUENCE=$((TRACKED_SEQUENCE + 1))
+  auth_tracked_ready="$W/tracked.$TRACKED_SEQUENCE.ready"
+  ACTIVE_READY=$auth_tracked_ready
+  "$CORE_PYTHON" -I -c "$TRACKED_CODE" \
+    "$auth_tracked_ready" "$auth_tracked_cwd" "$@" >&196 2> "$auth_tracked_stderr" &
+  ACTIVE_PID=$!
+  ACTIVE_PGID=
+  auth_tracked_attempt=0
+  while [ ! -f "$auth_tracked_ready" ]; do
+    kill -0 "$ACTIVE_PID" 2>/dev/null || break
+    auth_tracked_attempt=$((auth_tracked_attempt + 1))
+    [ "$auth_tracked_attempt" -lt 400 ] || break
+    sleep 0.01
+  done
+  if [ ! -f "$auth_tracked_ready" ]; then
+    if kill -0 "$ACTIVE_PID" 2>/dev/null; then
+      terminate_active_group
+      return 2
+    fi
+    if wait "$ACTIVE_PID"; then auth_tracked_rc=0; else auth_tracked_rc=$?; fi
+    ACTIVE_PID=
+    ACTIVE_PGID=
+    ACTIVE_READY=
+    return "$auth_tracked_rc"
+  fi
+  auth_tracked_pgid=$(/usr/bin/tr -d '[:space:]' < "$auth_tracked_ready")
+  case "$auth_tracked_pgid" in ''|*[!0-9]*) terminate_active_group; return 2 ;; esac
+  [ "$auth_tracked_pgid" -gt 1 ] || { terminate_active_group; return 2; }
+  [ "$auth_tracked_pgid" != "$WRAPPER_PGID" ] || { terminate_active_group; return 2; }
+  [ "$auth_tracked_pgid" = "$ACTIVE_PID" ] || { terminate_active_group; return 2; }
+  ACTIVE_PGID=$auth_tracked_pgid
+  if wait "$ACTIVE_PID"; then auth_tracked_rc=0; else auth_tracked_rc=$?; fi
+  if kill -0 -- "-$ACTIVE_PGID" 2>/dev/null; then
+    printf '%s\n' 'hunt.sh: authenticated-memfd leader exited with a surviving same-group descendant; draining and rejecting command' >&2
+    if terminate_active_group; then
+      [ ! -e "$auth_tracked_ready" ] || unlink "$auth_tracked_ready" || return 2
+    fi
+    return 2
+  fi
+  ACTIVE_PID=
+  ACTIVE_PGID=
+  ACTIVE_READY=
+  unlink "$auth_tracked_ready" || return 2
+  return "$auth_tracked_rc"
 }
 
 HOST_IDENTITY_CODE='
@@ -2298,6 +2566,70 @@ CARGO_BUILD_STDERR_SHA256=$(hash_file "$W/cargo-build.err")
 GPU_BUILD_STDOUT_SHA256=$(hash_file "$W/gpu-build.out")
 GPU_BUILD_STDERR_SHA256=$(hash_file "$W/gpu-build.err")
 GPU_SASS_SHA256=$(hash_file "$W/gpu-sass.out")
+
+if [ "$QUALIFY_ONLY" -eq 1 ] && [ "$P4_TEST_ONLY_SEAM" = disabled ]; then
+  for required in P3_SPENT_USD P3_TEARDOWN_RESERVE_USD P3_DEADLINE_EPOCH P3_ESTIMATED_SECONDS P3_TEARDOWN_RESERVE_SECONDS P3_LIVE_NEGATIVE_CONTROL_LOG P3_ORIGINAL_CUSTODY_MANIFEST P3_CUSTODY_MANIFEST; do
+    eval "required_value=\${$required}"
+    [ -n "$required_value" ] || die "future P3 descriptor runner requires all custody, budget, and deadline arguments"
+  done
+  for custody_path in "$P3_LIVE_NEGATIVE_CONTROL_LOG" "$P3_ORIGINAL_CUSTODY_MANIFEST" "$P3_CUSTODY_MANIFEST"; do
+    case "$custody_path" in /*) ;; *) die "P3 custody paths must be absolute" ;; esac
+    [ -f "$custody_path" ] && [ ! -L "$custody_path" ] || die "P3 custody path must name a regular non-symlink file"
+  done
+  P3_FD_RUNNER="$SCRIPT_DIR/tools/q1263_fd_runner.py"
+  [ -f "$P3_FD_RUNNER" ] && [ ! -L "$P3_FD_RUNNER" ] || die "Q1263 descriptor runner entry is unavailable"
+  mkdir "$W/p3-output"
+  chmod 700 "$W/p3-output"
+  RECEIPT_ID_READY="$W/p3-output/receipt.identity"
+  RECEIPT_AUTH_OUTPUT="$W/p3-runner.out"
+  RECEIPT_AUTH_REQUIRED=1
+  [ "$RECEIPT_AUTH_MEMFD_FD" = 196 ] || die "HARD_NACK_P3: clean-launch authenticated-output memfd is unavailable"
+  "$CORE_PYTHON" -I -c "$P3_AUTH_MEMFD_CODE" \
+    preflight "$RECEIPT_AUTH_MEMFD_FD" || die "HARD_NACK_P3: authenticated-output memfd preflight failed"
+  P3_VISIBILITY_ARGS=()
+  if [ -n "${CUDA_VISIBLE_DEVICES-}" ]; then P3_VISIBILITY_ARGS+=(--cuda-visible-devices "$CUDA_VISIBLE_DEVICES"); fi
+  if [ -n "${NVIDIA_VISIBLE_DEVICES-}" ]; then P3_VISIBILITY_ARGS+=(--nvidia-visible-devices "$NVIDIA_VISIBLE_DEVICES"); fi
+  if [ -n "${CUDA_DEVICE_ORDER-}" ]; then P3_VISIBILITY_ARGS+=(--cuda-device-order "$CUDA_DEVICE_ORDER"); fi
+  p3_runner_rc=0
+  run_tracked_auth_memfd "$W/p3-runner.err" - "${EXACT_ENV[@]}" "$CORE_PYTHON" -I -c "$P3_RUNNER_BOOTSTRAP_CODE" \
+    "$P3_FD_RUNNER" "$P3_FD_RUNNER_SHA256" p3 \
+    --cpu-binary "$FLT" --cpu-sha256 "$FLT_SHA256" \
+    --gpu-binary "$GPU" --gpu-sha256 "$GPU_SHA256" \
+    --cuobjdump "$CUOBJDUMP_RESOLVED" --cuobjdump-sha256 "$CUOBJDUMP_TOOL_SHA256" \
+    --ops "$OPS_SNAPSHOT" --checkpoint "$CHECKPOINT_SNAPSHOT" \
+    --control-nonces "$NONCES_32" --p3-nonces "$NONCES_256" \
+    --control-parity "$PARITY_32" --control-manifest "$MANIFEST_32" \
+    --live-negative-control-log "$P3_LIVE_NEGATIVE_CONTROL_LOG" \
+    --original-custody-manifest "$P3_ORIGINAL_CUSTODY_MANIFEST" \
+    --custody-manifest "$P3_CUSTODY_MANIFEST" \
+    --install-marker "$REPO/.pingpong-filter-installing" \
+    --output-dir "$W/p3-output" --receipt "$RECEIPT" \
+    --provider-instance "$PROVIDER:$INSTANCE" --machine-id "$HOST_MACHINE_ID_PATH" \
+    --path "$BOUND_PATH" --home "$PRIVATE_HOME" --jobs 12 \
+    --spent-usd "$P3_SPENT_USD" --projected-usd "$SPEND_CAP_USD" \
+    --teardown-reserve-usd "$P3_TEARDOWN_RESERVE_USD" --daily-cap-usd 500 \
+    --deadline-epoch "$P3_DEADLINE_EPOCH" --estimated-seconds "$P3_ESTIMATED_SECONDS" \
+    --teardown-reserve-seconds "$P3_TEARDOWN_RESERVE_SECONDS" \
+    "${P3_VISIBILITY_ARGS[@]}" || p3_runner_rc=$?
+  if [ "$p3_runner_rc" -ne 0 ]; then
+    capture_receipt_auth_output || true
+    RECEIPT_AUTH_LINE=
+    die "HARD_NACK_P3: descriptor runner did not qualify the exact P3 population"
+  fi
+  capture_receipt_auth_output || die "HARD_NACK_P3: descriptor runner authenticated output pipe was empty or malformed"
+  (umask 077; set -o noclobber; printf '%s\n' "$RECEIPT_AUTH_LINE" > "$RECEIPT_AUTH_OUTPUT") || die "HARD_NACK_P3: descriptor runner output log could not be published create-new"
+  [ ! -s "$W/p3-runner.err" ] || die "Q1263 descriptor runner emitted unexpected diagnostics"
+  P3_BOUND_RECEIPT_ID=$("$CORE_PYTHON" -I -c "$P3_RECEIPT_BIND_CODE" \
+    "$RECEIPT_AUTH_LINE" "$RECEIPT" "$RECEIPT_ID_READY") || die "Q1263 descriptor runner terminal receipt or identity marker is malformed or drifted"
+  RECEIPT_ID=$P3_BOUND_RECEIPT_ID
+  RECEIPT_PUBLISHED=1
+  P3_BOUNDARY_RECEIPT_ID=$("$CORE_PYTHON" -I -c "$P3_RECEIPT_BIND_CODE" \
+    "$RECEIPT_AUTH_LINE" "$RECEIPT" "$RECEIPT_ID_READY") || die "Q1263 descriptor runner terminal receipt drifted at adoption boundary"
+  [ "$P3_BOUNDARY_RECEIPT_ID" = "$RECEIPT_ID" ] || die "Q1263 descriptor runner receipt identity changed at adoption boundary"
+  printf '%s\n' 'guard: future P3 routed solely through sealed q1263_fd_runner.py custody'
+  printf 'receipt: %s\n' "$RECEIPT"
+  exit 0
+fi
 
 if [ "$QUALIFY_ONLY" -eq 0 ]; then
   verify_ledger_lock

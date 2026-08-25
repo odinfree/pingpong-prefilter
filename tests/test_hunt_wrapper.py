@@ -7,6 +7,7 @@ import os
 import hashlib
 import json
 import re
+import shlex
 import signal
 import shutil
 import struct
@@ -4203,6 +4204,451 @@ class HuntStaticContractTests(unittest.TestCase):
         self.assertIn("**`HARD_NACK_PROVIDER`**", readme)
         self.assertIn("built executable or live fixture/input can be swapped", readme)
         self.assertIn("validated row/output file can be", readme)
+
+    def test_future_p3_has_one_sealed_runner_route_and_p4_stays_closed(self) -> None:
+        self.assertIn("PROVIDER_HARD_NACK=1", self.source)
+        self.assertIn("P4_HARD_NACK=1", self.source)
+        self.assertIn(
+            'if [ "$QUALIFY_ONLY" -eq 1 ] && [ "$P4_TEST_ONLY_SEAM" = disabled ]; then',
+            self.source,
+        )
+        delegate = self.source.index(
+            'run_tracked_auth_memfd "$W/p3-runner.err"'
+        )
+        delegate_exit = self.source.index("  exit 0\nfi", delegate)
+        first_legacy_p3 = self.source.index(
+            'run_tracked "$W/cpu-inspect.out"', delegate_exit
+        )
+        self.assertLess(delegate, delegate_exit)
+        self.assertLess(delegate_exit, first_legacy_p3)
+        self.assertIn('"$P3_FD_RUNNER" "$P3_FD_RUNNER_SHA256" p3', self.source)
+        self.assertIn("fcntl.F_ADD_SEALS", self.source)
+        self.assertIn("fcntl.F_GET_SEALS", self.source)
+        for seal in ("F_SEAL_WRITE", "F_SEAL_GROW", "F_SEAL_SHRINK", "F_SEAL_SEAL"):
+            self.assertIn(seal, self.source)
+
+    def test_runner_bootstrap_hash_matches_this_frozen_preintegration_tip(self) -> None:
+        match = re.search(r"(?m)^P3_FD_RUNNER_SHA256=([0-9a-f]{64})$", self.source)
+        self.assertIsNotNone(match)
+        self.assertEqual(
+            match.group(1),
+            hashlib.sha256((ROOT / "tools/q1263_fd_runner.py").read_bytes()).hexdigest(),
+        )
+
+    def test_p3_receipt_binding_rejects_same_content_replacement_inode(self) -> None:
+        match = re.search(
+            r"P3_RECEIPT_BIND_CODE='\n(.*?)\n'\nP3_AUTH_MEMFD_CODE=",
+            self.source,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(match)
+        binding = match.group(1)
+        with tempfile.TemporaryDirectory(prefix="q1263-wrapper-receipt-bind-") as temporary:
+            directory = Path(temporary)
+            receipt = directory / "qualified.json"
+            marker = directory / "receipt.identity"
+            runner_output = directory / "runner.out"
+            payload = b'{"terminal":"P3_DEVICE_PARITY_QUALIFIED"}\n'
+            receipt.write_bytes(payload)
+            receipt.chmod(0o600)
+            original = receipt.stat()
+            marker.write_text(f"{original.st_dev}:{original.st_ino}\n", encoding="ascii")
+            marker.chmod(0o600)
+            trusted_line = (
+                "P3_DEVICE_PARITY_QUALIFIED "
+                f"receipt_sha256={hashlib.sha256(payload).hexdigest()} "
+                f"receipt_identity={original.st_dev}:{original.st_ino} "
+                f"receipt={receipt}"
+            )
+            runner_output.write_text(f"{trusted_line}\n", encoding="ascii")
+            runner_output.chmod(0o600)
+
+            accepted = subprocess.run(
+                [sys.executable, "-I", "-c", binding, trusted_line, str(receipt), str(marker)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
+            self.assertEqual(accepted.stdout, f"{original.st_dev}:{original.st_ino}\n")
+
+            replacement = directory / "replacement.json"
+            replacement.write_bytes(payload)
+            replacement.chmod(0o600)
+            os.replace(replacement, receipt)
+            self.assertNotEqual(receipt.stat().st_ino, original.st_ino)
+
+            rejected = subprocess.run(
+                [sys.executable, "-I", "-c", binding, trusted_line, str(receipt), str(marker)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self.assertNotEqual(rejected.returncode, 0, rejected.stdout + rejected.stderr)
+
+            replacement_info = receipt.stat()
+            marker.write_text(
+                f"{replacement_info.st_dev}:{replacement_info.st_ino}\n",
+                encoding="ascii",
+            )
+            self_consistent_replacement = subprocess.run(
+                [sys.executable, "-I", "-c", binding, trusted_line, str(receipt), str(marker)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self.assertNotEqual(
+                self_consistent_replacement.returncode,
+                0,
+                self_consistent_replacement.stdout + self_consistent_replacement.stderr,
+            )
+
+            forged_output = directory / "forged-runner.out"
+            forged_output.write_text(
+                "P3_DEVICE_PARITY_QUALIFIED "
+                f"receipt_sha256={hashlib.sha256(payload).hexdigest()} "
+                f"receipt_identity={replacement_info.st_dev}:{replacement_info.st_ino} "
+                f"receipt={receipt}\n",
+                encoding="ascii",
+            )
+            forged_output.chmod(0o600)
+            os.replace(forged_output, runner_output)
+            triple_replacement = subprocess.run(
+                [sys.executable, "-I", "-c", binding, trusted_line, str(receipt), str(marker)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self.assertNotEqual(
+                triple_replacement.returncode,
+                0,
+                triple_replacement.stdout + triple_replacement.stderr,
+            )
+            self.assertGreaterEqual(self.source.count('$P3_RECEIPT_BIND_CODE'), 2)
+
+    def test_future_p3_cleanup_adoption_uses_authenticated_runner_binding(self) -> None:
+        adopt_start = self.source.index("adopt_published_receipt() {")
+        cleanup_start = self.source.index("cleanup() {", adopt_start)
+        adopt = self.source[adopt_start:cleanup_start]
+        self.assertIn('run_tracked_auth_memfd "$W/p3-runner.err"', self.source)
+        self.assertIn('os.memfd_create("q1263-runner-auth-output"', self.source)
+        self.assertIn('fcntl.F_ADD_SEALS', self.source)
+        self.assertIn('capture_receipt_auth_output', self.source)
+        self.assertIn('[ -n "$RECEIPT_AUTH_LINE" ]', adopt)
+        self.assertIn('"$P3_RECEIPT_BIND_CODE"', adopt)
+        self.assertIn(
+            '"$RECEIPT_AUTH_LINE" "$RECEIPT" "$RECEIPT_ID_READY"',
+            adopt,
+        )
+
+    def test_future_p3_parent_only_accepts_runner_sealed_transport(self) -> None:
+        auth_match = re.search(
+            r"P3_AUTH_MEMFD_CODE='\n(.*?)\n'\nP3_FD_RUNNER_SHA256=",
+            self.source,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(auth_match)
+        auth_code = auth_match.group(1)
+        self.assertIn('mode not in ("preflight", "capture")', auth_code)
+        self.assertIn("F_GET_SEALS", auth_code)
+        self.assertNotIn("F_ADD_SEALS", auth_code)
+        self.assertNotIn("exec 196< <(", self.source)
+        self.assertIn('>&196 2> "$auth_tracked_stderr" &', self.source)
+
+        p3_start = self.source.index(
+            'if [ "$QUALIFY_ONLY" -eq 1 ] && [ "$P4_TEST_ONLY_SEAM" = disabled ]; then'
+        )
+        p3_end = self.source.index("\nfi\n\nif [ \"$QUALIFY_ONLY\" -eq 0 ]", p3_start)
+        p3_route = self.source[p3_start:p3_end]
+        self.assertIn(
+            'if [ "$p3_runner_rc" -ne 0 ]; then\n'
+            '    capture_receipt_auth_output || true\n'
+            '    RECEIPT_AUTH_LINE=\n'
+            '    die "HARD_NACK_P3: descriptor runner did not qualify the exact P3 population"\n'
+            "  fi\n"
+            "  capture_receipt_auth_output",
+            p3_route,
+        )
+
+        adopt_start = self.source.index("adopt_published_receipt() {")
+        cleanup_start = self.source.index("cleanup() {", adopt_start)
+        adopt = self.source[adopt_start:cleanup_start]
+        self.assertIn('[ "$RECEIPT_AUTH_REQUIRED" -eq 0 ] || return 1', adopt)
+
+    def test_future_p3_cleanup_rejects_self_consistent_replacement_pair(self) -> None:
+        binding_match = re.search(
+            r"P3_RECEIPT_BIND_CODE='\n(.*?)\n'\nP3_AUTH_MEMFD_CODE=",
+            self.source,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(binding_match)
+        adopt_start = self.source.index("adopt_published_receipt() {")
+        cleanup_start = self.source.index("cleanup() {", adopt_start)
+        adopt = self.source[adopt_start:cleanup_start]
+        with tempfile.TemporaryDirectory(prefix="q1263-cleanup-adopt-bind-") as temporary:
+            directory = Path(temporary)
+            receipt = directory / "qualified.json"
+            marker = directory / "receipt.identity"
+            runner_output = directory / "runner.out"
+            original_payload = b'{"terminal":"P3_DEVICE_PARITY_QUALIFIED"}\n'
+            receipt.write_bytes(original_payload)
+            receipt.chmod(0o600)
+            original = receipt.stat()
+            trusted_line = (
+                "P3_DEVICE_PARITY_QUALIFIED "
+                f"receipt_sha256={hashlib.sha256(original_payload).hexdigest()} "
+                f"receipt_identity={original.st_dev}:{original.st_ino} "
+                f"receipt={receipt}"
+            )
+            runner_output.write_text(f"{trusted_line}\n", encoding="ascii")
+            runner_output.chmod(0o600)
+
+            replacement = directory / "replacement.json"
+            replacement_payload = b"attacker-owned\n"
+            replacement.write_bytes(replacement_payload)
+            replacement.chmod(0o600)
+            os.replace(replacement, receipt)
+            replacement_info = receipt.stat()
+            marker.write_text(
+                f"{replacement_info.st_dev}:{replacement_info.st_ino}\n",
+                encoding="ascii",
+            )
+            marker.chmod(0o600)
+            forged_output = directory / "forged-runner.out"
+            forged_output.write_text(
+                "P3_DEVICE_PARITY_QUALIFIED "
+                f"receipt_sha256={hashlib.sha256(replacement_payload).hexdigest()} "
+                f"receipt_identity={replacement_info.st_dev}:{replacement_info.st_ino} "
+                f"receipt={receipt}\n",
+                encoding="ascii",
+            )
+            forged_output.chmod(0o600)
+            os.replace(forged_output, runner_output)
+
+            harness = (
+                "set -eu\n"
+                f"CORE_PYTHON={shlex.quote(sys.executable)}\n"
+                f"RECEIPT={shlex.quote(str(receipt))}\n"
+                f"RECEIPT_ID_READY={shlex.quote(str(marker))}\n"
+                f"RECEIPT_AUTH_LINE={shlex.quote(trusted_line)}\n"
+                "RECEIPT_PUBLISHED=0\n"
+                "RECEIPT_ID=\n"
+                + adopt
+                + "\nif adopt_published_receipt; then exit 91; fi\n"
+            )
+            completed = subprocess.run(
+                ["/bin/bash", "--noprofile", "--norc", "-c", harness],
+                env={
+                    "PATH": "/bin:/usr/bin",
+                    "P3_RECEIPT_BIND_CODE": binding_match.group(1),
+                },
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+            self.assertEqual(receipt.read_bytes(), replacement_payload)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "authenticated memfd requires Linux")
+    def test_tracked_auth_memfd_seals_stdout_against_same_inode_writer(self) -> None:
+        tracked_start = self.source.index("run_tracked_auth_memfd() {")
+        tracked_end = self.source.index("\n\nHOST_IDENTITY_CODE=", tracked_start)
+        capture_start = self.source.index("capture_receipt_auth_output() {")
+        capture_end = self.source.index("\n\ncleanup() {", capture_start)
+        tracked_function = self.source[tracked_start:tracked_end]
+        capture_function = self.source[capture_start:capture_end]
+        with tempfile.TemporaryDirectory(prefix="q1263-auth-memfd-") as temporary:
+            directory = Path(temporary)
+            stderr = directory / "runner.err"
+            expected = "authenticated-pipe-line"
+            child_code = (
+                "import sys;"
+                f"sys.path.insert(0,{str(ROOT / 'tools')!r});"
+                "import q1263_fd_runner as runner;"
+                f"runner._emit_sealed_terminal_output({expected!r})"
+            )
+            harness = (
+                "set -eu\n"
+                f"CORE_PYTHON={shlex.quote(sys.executable)}\n"
+                f"W={shlex.quote(str(directory))}\n"
+                "TRACKED_SEQUENCE=0\n"
+                "ACTIVE_READY=\nACTIVE_PID=\nACTIVE_PGID=\n"
+                "RECEIPT_AUTH_MEMFD_FD=196\nRECEIPT_AUTH_LINE=\n"
+                'WRAPPER_PGID=$("$CORE_PYTHON" -I -c "import os; print(os.getpgrp())")\n'
+                "terminate_active_group() { return 0; }\n"
+                + tracked_function
+                + "\n"
+                + capture_function
+                + "\n"
+                + '"$CORE_PYTHON" -I -c "$P3_AUTH_MEMFD_CODE" preflight 196\n'
+                + "exec 195<> /proc/self/fd/196\n"
+                + f'run_tracked_auth_memfd {shlex.quote(str(stderr))} - "$CORE_PYTHON" -I -c '
+                + shlex.quote(child_code)
+                + "\n"
+                + "capture_receipt_auth_output\n"
+                + "if printf x >&195 2>/dev/null; then exit 92; fi\n"
+                + "exec 195>&-\n"
+                + "printf '%s\\n' \"$RECEIPT_AUTH_LINE\"\n"
+            )
+            launcher = (
+                "import os,sys\n"
+                "fd=os.memfd_create('q1263-runner-auth-output', os.MFD_CLOEXEC|os.MFD_ALLOW_SEALING)\n"
+                "os.fchmod(fd,0o600)\n"
+                "os.dup2(fd,196,inheritable=True)\n"
+                "os.execve('/bin/bash',['/bin/bash','--noprofile','--norc','-c',sys.argv[1]],dict(os.environ))\n"
+            )
+            completed = subprocess.run(
+                [sys.executable, "-I", "-c", launcher, harness],
+                env={
+                    "PATH": "/bin:/usr/bin",
+                    "TRACKED_CODE": re.search(
+                        r"TRACKED_CODE='\n(.*?)\n'\n\nrun_tracked\(\)",
+                        self.source,
+                        re.DOTALL,
+                    ).group(1),
+                    "P3_AUTH_MEMFD_CODE": re.search(
+                        r"P3_AUTH_MEMFD_CODE='\n(.*?)\n'\nP3_FD_RUNNER_SHA256=",
+                        self.source,
+                        re.DOTALL,
+                    ).group(1),
+                },
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+            self.assertEqual(completed.stdout, f"{expected}\n")
+            self.assertEqual(stderr.read_bytes(), b"")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "authenticated memfd requires Linux")
+    def test_clean_reexec_creates_inheritable_unsealed_auth_memfd(self) -> None:
+        code_match = re.search(
+            r"AUTH_MEMFD_REEXEC_CODE='\n(.*?)\n'\n\nif \[ \"\$\{PINGPONG_CLEAN_LAUNCH-\}\" != v1 \]",
+            self.source,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(code_match)
+        with tempfile.TemporaryDirectory(prefix="q1263-auth-reexec-") as temporary:
+            verifier = Path(temporary) / "verify.sh"
+            verifier.write_text(
+                "#!/bin/bash\n"
+                "set -eu\n"
+                f"{shlex.quote(sys.executable)} -I -c "
+                + shlex.quote(
+                    "import fcntl,os,stat; "
+                    "fd=int(os.environ['PINGPONG_AUTH_MEMFD_FD']); "
+                    "info=os.fstat(fd); "
+                    "assert fd==196 and stat.S_ISREG(info.st_mode) and info.st_nlink==0; "
+                    "assert stat.S_IMODE(info.st_mode)==0o600 and info.st_size==0; "
+                    "assert os.get_inheritable(fd) and fcntl.fcntl(fd,fcntl.F_GET_SEALS)==0; "
+                    "print('AUTH_MEMFD_READY')"
+                )
+                + "\n",
+                encoding="ascii",
+            )
+            verifier.chmod(0o700)
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    code_match.group(1),
+                    "/bin/bash",
+                    str(verifier),
+                ],
+                env={
+                    "PATH": "/bin:/usr/bin",
+                    "LANG": "C",
+                    "LC_ALL": "C",
+                    "TZ": "UTC",
+                    "PINGPONG_CLEAN_LAUNCH": "v1",
+                },
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+            self.assertEqual(completed.stdout, "AUTH_MEMFD_READY\n")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "sealed bootstrap requires Linux")
+    def test_runner_bootstrap_executes_sealed_bytes_and_rejects_path_swap(self) -> None:
+        match = re.search(
+            r"P3_RUNNER_BOOTSTRAP_CODE='\n(.*?)\n'\n# This checkpoint",
+            self.source,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(match)
+        bootstrap = match.group(1)
+        with tempfile.TemporaryDirectory(prefix="q1263-bootstrap-swap-") as temporary:
+            directory = Path(temporary)
+            marker = directory / "marker"
+            stable = directory / "stable.py"
+            stable.write_text(
+                "import fcntl,os,pathlib\n"
+                "fd=int(__file__.rsplit('/',1)[1])\n"
+                "required=fcntl.F_SEAL_WRITE|fcntl.F_SEAL_GROW|fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_SEAL\n"
+                "assert fcntl.fcntl(fd,fcntl.F_GET_SEALS)==required\n"
+                "pathlib.Path(os.environ['Q1263_BOOTSTRAP_MARKER']).write_text('SEALED\\n')\n"
+            )
+            stable_digest = hashlib.sha256(stable.read_bytes()).hexdigest()
+            completed = subprocess.run(
+                [sys.executable, "-I", "-c", bootstrap, str(stable), stable_digest],
+                env={"Q1263_BOOTSTRAP_MARKER": str(marker)},
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+            self.assertEqual(marker.read_text(), "SEALED\n")
+
+            marker.unlink()
+            original = directory / "runner.py"
+            held = directory / "runner.original.py"
+            original.write_text(
+                "import os,pathlib\n"
+                "pathlib.Path(os.environ['Q1263_BOOTSTRAP_MARKER']).write_text('ORIGINAL\\n')\n"
+                + "#" + ("x" * (32 * 1024 * 1024)) + "\n"
+            )
+            original_digest = hashlib.sha256(original.read_bytes()).hexdigest()
+            process = subprocess.Popen(
+                [sys.executable, "-I", "-c", bootstrap, str(original), original_digest],
+                env={"Q1263_BOOTSTRAP_MARKER": str(marker)},
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                source_fd_seen = False
+                deadline = time.monotonic() + 10
+                while process.poll() is None and time.monotonic() < deadline:
+                    for entry in Path(f"/proc/{process.pid}/fd").iterdir():
+                        try:
+                            target = os.readlink(entry)
+                        except FileNotFoundError:
+                            continue
+                        if target == str(original):
+                            os.kill(process.pid, signal.SIGSTOP)
+                            source_fd_seen = True
+                            break
+                    if source_fd_seen:
+                        break
+                    time.sleep(0.001)
+                self.assertTrue(source_fd_seen, "bootstrap source descriptor was not observed")
+                original.rename(held)
+                original.write_text(
+                    "import os,pathlib\n"
+                    "pathlib.Path(os.environ['Q1263_BOOTSTRAP_MARKER']).write_text('EVIL\\n')\n"
+                )
+                os.kill(process.pid, signal.SIGCONT)
+                stdout, stderr = process.communicate(timeout=20)
+                self.assertEqual(process.returncode, 78, stdout + stderr)
+                self.assertFalse(marker.exists())
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=5)
 
     def test_live_ops_size_is_single_sourced_into_p3_verification_and_receipts(self) -> None:
         active_sources = {

@@ -9,6 +9,7 @@ submission; successful receipts remain discovery-only with ``submit=CLOSED``.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import io
 import json
@@ -16,6 +17,7 @@ import math
 import os
 import re
 import selectors
+import secrets
 import signal
 import stat
 import subprocess
@@ -220,6 +222,10 @@ class AdmissionError(RunnerError):
 
 class CancellationError(RunnerError):
     """A process group cannot be proven to belong to this runner."""
+
+
+class RunnerInterrupted(RunnerError):
+    """The runner received an external shutdown signal."""
 
 
 def _is_sha256(value: object) -> bool:
@@ -509,6 +515,205 @@ def _stat_signature(info: os.stat_result) -> tuple[int, ...]:
     )
 
 
+_MEMFD_SEAL_NAMES = (
+    "F_SEAL_WRITE",
+    "F_SEAL_GROW",
+    "F_SEAL_SHRINK",
+    "F_SEAL_SEAL",
+)
+
+
+def _is_linux_kernel() -> bool:
+    return os.name == "posix" and hasattr(os, "uname") and os.uname().sysname == "Linux"
+
+
+def _required_memfd_seals() -> int:
+    values = tuple(getattr(fcntl, name, None) for name in _MEMFD_SEAL_NAMES)
+    if any(type(value) is not int for value in values):
+        raise CustodyError("Linux memfd sealing constants are unavailable")
+    return sum(values)
+
+
+def _emit_sealed_terminal_output(line: str, *, descriptor: int = 1) -> None:
+    """Write, seal, and byte-compare the sole authenticated success record."""
+
+    global _TERMINAL_OUTPUT_SEALED
+    _TERMINAL_OUTPUT_SEALED = False
+    if type(line) is not str or not line or "\n" in line or "\r" in line:
+        raise CustodyError("terminal output line is not one canonical record")
+    try:
+        payload = f"{line}\n".encode("ascii", errors="strict")
+    except UnicodeEncodeError as error:
+        raise CustodyError("terminal output line is not strict ASCII") from error
+    if len(payload) > 4096:
+        raise CustodyError("terminal output line exceeds the authenticated bound")
+    if not _is_linux_kernel():
+        raise CustodyError("terminal output sealing requires Linux")
+    if type(descriptor) is not int or descriptor < 0:
+        raise CustodyError("terminal output descriptor is invalid")
+    add_seals = getattr(fcntl, "F_ADD_SEALS", None)
+    get_seals = getattr(fcntl, "F_GET_SEALS", None)
+    if type(add_seals) is not int or type(get_seals) is not int:
+        raise CustodyError("terminal output memfd sealing is unavailable")
+    required_seals = _required_memfd_seals()
+    previous_mask = _block_shutdown_signals()
+    try:
+        opened = os.fstat(descriptor)
+        opened_identity = (
+            opened.st_dev,
+            opened.st_ino,
+            opened.st_nlink,
+            stat.S_IMODE(opened.st_mode),
+            opened.st_uid,
+        )
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or opened_identity[2:] != (0, 0o600, os.geteuid())
+            or opened.st_size != 0
+            or fcntl.fcntl(descriptor, get_seals) != 0
+        ):
+            raise CustodyError("terminal output descriptor is not a fresh writable memfd")
+        try:
+            if os.lseek(descriptor, 0, os.SEEK_CUR) != 0:
+                raise CustodyError("terminal output memfd offset is not initial")
+        except OSError as error:
+            raise CustodyError("terminal output descriptor is not seekable") from error
+
+        offset = 0
+        while offset < len(payload):
+            written = os.pwrite(descriptor, payload[offset:], offset)
+            if written <= 0:
+                raise CustodyError("short write to terminal output memfd")
+            offset += written
+        os.fsync(descriptor)
+        written_info = os.fstat(descriptor)
+        if (
+            (
+                written_info.st_dev,
+                written_info.st_ino,
+                written_info.st_nlink,
+                stat.S_IMODE(written_info.st_mode),
+                written_info.st_uid,
+            )
+            != opened_identity
+            or written_info.st_size != len(payload)
+        ):
+            raise CustodyError("terminal output memfd identity changed while writing")
+
+        # The authenticated runner, not its parent wrapper, performs the first
+        # and only transition from writable bytes to immutable bytes.
+        fcntl.fcntl(descriptor, add_seals, required_seals)
+        if fcntl.fcntl(descriptor, get_seals) != required_seals:
+            raise CustodyError("terminal output memfd does not have the exact seals")
+        sealed = os.fstat(descriptor)
+        sealed_signature = (
+            sealed.st_dev,
+            sealed.st_ino,
+            sealed.st_nlink,
+            stat.S_IMODE(sealed.st_mode),
+            sealed.st_uid,
+            sealed.st_size,
+            sealed.st_mtime_ns,
+            sealed.st_ctime_ns,
+        )
+        sealed_bytes = os.pread(descriptor, len(payload) + 1, 0)
+        if sealed_bytes != payload:
+            raise CustodyError("sealed terminal output bytes differ from runner intent")
+        after = os.fstat(descriptor)
+        if (
+            (
+                after.st_dev,
+                after.st_ino,
+                after.st_nlink,
+                stat.S_IMODE(after.st_mode),
+                after.st_uid,
+                after.st_size,
+                after.st_mtime_ns,
+                after.st_ctime_ns,
+            )
+            != sealed_signature
+            or fcntl.fcntl(descriptor, get_seals) != required_seals
+        ):
+            raise CustodyError("sealed terminal output identity changed during compare")
+        _TERMINAL_OUTPUT_SEALED = True
+    finally:
+        _restore_signal_mask(previous_mask)
+
+
+def _copy_to_sealed_memfd(
+    source_fd: int,
+    *,
+    expected_sha256: str,
+    expected_size: int | None,
+    executable: bool,
+) -> tuple[int, int, tuple[int, ...]]:
+    """Authenticate source bytes while copying them into one sealed memfd."""
+
+    memfd_create = getattr(os, "memfd_create", None)
+    close_on_exec = getattr(os, "MFD_CLOEXEC", None)
+    allow_sealing = getattr(os, "MFD_ALLOW_SEALING", None)
+    add_seals = getattr(fcntl, "F_ADD_SEALS", None)
+    get_seals = getattr(fcntl, "F_GET_SEALS", None)
+    if (
+        not callable(memfd_create)
+        or type(close_on_exec) is not int
+        or type(allow_sealing) is not int
+        or type(add_seals) is not int
+        or type(get_seals) is not int
+    ):
+        raise CustodyError("Linux memfd sealing support is unavailable")
+    required_seals = _required_memfd_seals()
+    writable_fd = memfd_create("q1263-custody", close_on_exec | allow_sealing)
+    readonly_fd = -1
+    try:
+        os.fchmod(writable_fd, 0o500 if executable else 0o400)
+        digest = hashlib.sha256()
+        copied = 0
+        while True:
+            chunk = os.pread(source_fd, 1024 * 1024, copied)
+            if not chunk:
+                break
+            view = memoryview(chunk)
+            while view:
+                written = os.write(writable_fd, view)
+                if written <= 0:
+                    raise CustodyError("short write while sealing custody bytes")
+                view = view[written:]
+            digest.update(chunk)
+            copied += len(chunk)
+            if expected_size is not None and copied > expected_size:
+                raise CustodyError("custody input size does not match authority")
+        if expected_size is not None and copied != expected_size:
+            raise CustodyError("custody input size does not match authority")
+        if digest.hexdigest() != expected_sha256:
+            raise CustodyError("custody input SHA-256 does not match authority")
+        if os.fstat(writable_fd).st_size != copied:
+            raise CustodyError("sealed custody copy has an unexpected size")
+        fcntl.fcntl(writable_fd, add_seals, required_seals)
+        if fcntl.fcntl(writable_fd, get_seals) != required_seals:
+            raise CustodyError("custody memfd does not have the exact required seals")
+        readonly_fd = os.open(
+            f"/proc/self/fd/{writable_fd}",
+            os.O_RDONLY | getattr(os, "O_CLOEXEC", 0),
+        )
+        writable_info = os.fstat(writable_fd)
+        readonly_info = os.fstat(readonly_fd)
+        if (
+            (readonly_info.st_dev, readonly_info.st_ino)
+            != (writable_info.st_dev, writable_info.st_ino)
+            or fcntl.fcntl(readonly_fd, get_seals) != required_seals
+        ):
+            raise CustodyError("read-only custody descriptor lost its sealed memfd identity")
+        os.set_inheritable(readonly_fd, False)
+        return readonly_fd, required_seals, _stat_signature(readonly_info)
+    except BaseException:
+        if readonly_fd >= 0:
+            os.close(readonly_fd)
+        raise
+    finally:
+        os.close(writable_fd)
+
+
 @dataclass
 class FrozenFile:
     """An authenticated regular file held by descriptor for its whole use."""
@@ -518,6 +723,8 @@ class FrozenFile:
     expected_sha256: str
     expected_size: int
     signature: tuple[int, ...]
+    required_seals: int = 0
+    is_sealed_memfd: bool = False
     closed: bool = False
 
     @classmethod
@@ -546,6 +753,28 @@ class FrozenFile:
                 type(expected_size) is not int or expected_size < 0 or info.st_size != expected_size
             ):
                 raise CustodyError("custody input size does not match authority")
+            if _is_linux_kernel():
+                sealed_fd, required_seals, sealed_signature = _copy_to_sealed_memfd(
+                    descriptor,
+                    expected_sha256=expected_sha256,
+                    expected_size=expected_size if expected_size is not None else info.st_size,
+                    executable=executable,
+                )
+                after = os.fstat(descriptor)
+                if _stat_signature(after) != _stat_signature(info):
+                    os.close(sealed_fd)
+                    raise CustodyError("custody input changed while it was authenticated")
+                os.close(descriptor)
+                descriptor = sealed_fd
+                return cls(
+                    path=os.fspath(path),
+                    fd=descriptor,
+                    expected_sha256=expected_sha256,
+                    expected_size=sealed_signature[4],
+                    signature=sealed_signature,
+                    required_seals=required_seals,
+                    is_sealed_memfd=True,
+                )
             actual_size, actual_sha = _hash_fd(descriptor)
             if actual_size != info.st_size or actual_sha != expected_sha256:
                 raise CustodyError("custody input SHA-256 does not match authority")
@@ -598,6 +827,14 @@ class FrozenFile:
             raise CustodyError("custody descriptor is no longer valid") from error
         if _stat_signature(info) != self.signature:
             raise CustodyError("retained custody descriptor metadata changed")
+        if self.is_sealed_memfd:
+            get_seals = getattr(fcntl, "F_GET_SEALS", None)
+            if (
+                type(get_seals) is not int
+                or self.required_seals != _required_memfd_seals()
+                or fcntl.fcntl(self.fd, get_seals) != self.required_seals
+            ):
+                raise CustodyError("retained custody descriptor lost its memfd seals")
         size, digest = _hash_fd(self.fd)
         if size != self.expected_size or digest != self.expected_sha256:
             raise CustodyError("retained custody descriptor content changed")
@@ -755,6 +992,19 @@ class P3Custody:
         for frozen in self.files():
             frozen.revalidate()
 
+    def require_kernel_seals(self) -> None:
+        """Reject any Linux P3 input not backed by the exact sealed memfd contract."""
+
+        if not _is_linux_kernel():
+            raise CustodyError("P3 kernel-seal admission requires Linux")
+        required = _required_memfd_seals()
+        for frozen in self.files():
+            frozen.revalidate()
+            if not frozen.is_sealed_memfd or frozen.required_seals != required:
+                raise CustodyError(
+                    f"P3 custody input is not an exact sealed memfd: {frozen.path}"
+                )
+
     def close(self) -> None:
         for frozen in reversed(self.files()):
             frozen.close()
@@ -848,6 +1098,159 @@ class InstallMarkerCustody:
 
 
 @dataclass
+class _CreateNewOwnership:
+    """Hold create-new ownership before shutdown signals can be delivered."""
+
+    path: str
+    dir_fd: int | None
+    descriptor: int
+    signature: tuple[int, ...]
+    previous_mask: set[signal.Signals] | None
+    claimed: bool = False
+    closed: bool = False
+
+    @classmethod
+    def open(
+        cls,
+        path: os.PathLike[str] | str,
+        *,
+        dir_fd: int | None = None,
+    ) -> "_CreateNewOwnership":
+        raw = os.fspath(path)
+        previous_mask = _block_shutdown_signals()
+        descriptor = -1
+        try:
+            descriptor = _open_exclusive(raw, dir_fd=dir_fd)
+            signature = _stat_signature(os.fstat(descriptor))
+            return cls(
+                path=raw,
+                dir_fd=dir_fd,
+                descriptor=descriptor,
+                signature=signature,
+                previous_mask=previous_mask,
+            )
+        except BaseException:
+            cleanup_error: BaseException | None = None
+            try:
+                if descriptor >= 0:
+                    try:
+                        opened = os.fstat(descriptor)
+                        try:
+                            current = os.stat(
+                                raw,
+                                dir_fd=dir_fd,
+                                follow_symlinks=False,
+                            )
+                        except FileNotFoundError:
+                            if opened.st_nlink != 0:
+                                cleanup_error = CustodyError(
+                                    "create-new name vanished while its inode remains linked"
+                                )
+                        else:
+                            if _stat_signature(current)[:2] == _stat_signature(opened)[:2]:
+                                os.unlink(raw, dir_fd=dir_fd)
+                            else:
+                                cleanup_error = CustodyError(
+                                    "refusing to remove a replacement create-new path"
+                                )
+                    except BaseException as caught:
+                        cleanup_error = caught
+                    try:
+                        os.close(descriptor)
+                    except BaseException as caught:
+                        if cleanup_error is None:
+                            cleanup_error = caught
+            finally:
+                try:
+                    _restore_signal_mask(previous_mask)
+                finally:
+                    if cleanup_error is not None:
+                        raise CustodyError(
+                            "create-new failure cleanup could not prove exact ownership"
+                        ) from cleanup_error
+            raise
+
+    def claim(self) -> int:
+        """Restore signal delivery only after the caller holds this object."""
+
+        if self.closed or self.previous_mask is None or self.claimed:
+            raise CustodyError("create-new ownership cannot be claimed twice")
+        previous_mask = self.previous_mask
+        self.previous_mask = None
+        _restore_signal_mask(previous_mask)
+        self.claimed = True
+        return self.descriptor
+
+    def rollback(self) -> None:
+        """Remove only the exact create-new inode, then release its descriptor."""
+
+        if self.closed:
+            return
+        if self.previous_mask is not None:
+            previous_mask = self.previous_mask
+            self.previous_mask = None
+        else:
+            previous_mask = _block_shutdown_signals()
+        failure: BaseException | None = None
+        try:
+            opened = os.fstat(self.descriptor)
+            try:
+                current = os.stat(
+                    self.path,
+                    dir_fd=self.dir_fd,
+                    follow_symlinks=False,
+                )
+            except FileNotFoundError:
+                if opened.st_nlink != 0:
+                    failure = CustodyError(
+                        "create-new path vanished while its inode remains linked"
+                    )
+            else:
+                if (
+                    not stat.S_ISREG(opened.st_mode)
+                    or not stat.S_ISREG(current.st_mode)
+                    or (opened.st_dev, opened.st_ino)
+                    != (self.signature[0], self.signature[1])
+                    or (current.st_dev, current.st_ino)
+                    != (self.signature[0], self.signature[1])
+                    or stat.S_IMODE(opened.st_mode) != 0o600
+                    or stat.S_IMODE(current.st_mode) != 0o600
+                ):
+                    failure = CustodyError(
+                        "refusing to roll back a different create-new inode"
+                    )
+                else:
+                    os.unlink(self.path, dir_fd=self.dir_fd)
+                    if self.dir_fd is not None:
+                        os.fsync(self.dir_fd)
+        finally:
+            try:
+                os.close(self.descriptor)
+            finally:
+                self.closed = True
+                _restore_signal_mask(previous_mask)
+        if failure is not None:
+            raise failure
+
+    def disown_locked(self) -> None:
+        """Transfer the descriptor while the caller has shutdown signals blocked."""
+
+        if self.closed or not self.claimed or self.previous_mask is not None:
+            raise CustodyError("create-new descriptor transfer is not owned")
+        self.descriptor = -1
+        self.closed = True
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        if not self.claimed or self.previous_mask is not None:
+            self.rollback()
+            return
+        os.close(self.descriptor)
+        self.closed = True
+
+
+@dataclass
 class OutputDirectory:
     path: str
     fd: int
@@ -927,17 +1330,17 @@ class OutputDirectory:
         ):
             raise CustodyError("P3 output directory identity drifted")
 
-    def open_new(self, name: str) -> int:
+    def open_new(self, name: str) -> _CreateNewOwnership:
         """Create one output relative to the retained directory descriptor."""
 
         name = self._name(name)
         self.revalidate()
-        descriptor = _open_exclusive(name, dir_fd=self.fd)
+        ownership = _CreateNewOwnership.open(name, dir_fd=self.fd)
         try:
             self.revalidate()
-            return descriptor
+            return ownership
         except BaseException:
-            os.close(descriptor)
+            ownership.rollback()
             raise
 
     def exists(self, name: str) -> bool:
@@ -991,6 +1394,69 @@ class OutputDirectory:
         self.revalidate_publications()
         os.fsync(self.fd)
 
+    def rollback_new(self, name: str, descriptor: int, signature: tuple[int, ...]) -> None:
+        """Remove only the create-new inode held by ``descriptor``."""
+
+        name = self._name(name)
+        self.revalidate()
+        opened = _stat_signature(os.fstat(descriptor))
+        try:
+            current = _stat_signature(os.stat(name, dir_fd=self.fd, follow_symlinks=False))
+        except FileNotFoundError as error:
+            raise CustodyError("create-new output vanished before rollback") from error
+        expected_identity = signature[:4]
+        if opened[:4] != expected_identity or current[:4] != expected_identity:
+            raise CustodyError("refusing to roll back a different output inode")
+        retained = self.published.get(name)
+        if retained is not None:
+            retained_fd, retained_signature, _digest = retained
+            if retained_signature[:4] != expected_identity:
+                raise CustodyError("retained output identity drifted before rollback")
+        os.unlink(name, dir_fd=self.fd)
+        if retained is not None:
+            os.close(retained[0])
+            self.published.pop(name)
+        os.fsync(self.fd)
+        try:
+            os.stat(name, dir_fd=self.fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise CustodyError("create-new output still exists after rollback")
+        self.revalidate_publications()
+
+    def rollback_publication(self, name: str) -> None:
+        """Remove one retained publication only while its exact inode is held."""
+
+        name = self._name(name)
+        retained = self.published.get(name)
+        if retained is None:
+            return
+        descriptor, signature, digest = retained
+        self.revalidate()
+        opened = _stat_signature(os.fstat(descriptor))
+        try:
+            current = _stat_signature(
+                os.stat(name, dir_fd=self.fd, follow_symlinks=False)
+            )
+        except FileNotFoundError as error:
+            raise CustodyError("retained publication vanished before rollback") from error
+        size, current_digest = _hash_fd(descriptor)
+        if (
+            opened != signature
+            or current != signature
+            or signature[2] != 1
+            or signature[3] != 0o600
+            or size != signature[4]
+            or current_digest != digest
+        ):
+            raise CustodyError("refusing to roll back a different retained publication")
+        os.unlink(name, dir_fd=self.fd)
+        os.fsync(self.fd)
+        os.close(descriptor)
+        self.published.pop(name)
+        self.revalidate_publications()
+
     def close(self) -> None:
         if not self.closed:
             for descriptor, _signature, _digest in reversed(tuple(self.published.values())):
@@ -1001,6 +1467,267 @@ class OutputDirectory:
             self.published.clear()
             os.close(self.fd)
             self.closed = True
+
+
+@dataclass
+class ReceiptDestination:
+    """Publish one terminal receipt atomically in its caller-selected directory."""
+
+    path: str
+    basename: str
+    parent_fd: int
+    parent_identity: tuple[int, ...]
+    published_fd: int | None = None
+    published_signature: tuple[int, ...] | None = None
+    published_sha256: str | None = None
+    committed: bool = False
+    closed: bool = False
+
+    @classmethod
+    def open(cls, path: os.PathLike[str] | str) -> "ReceiptDestination":
+        raw = os.fspath(path)
+        if not os.path.isabs(raw) or os.path.realpath(raw) != raw:
+            raise CustodyError("terminal receipt path must be absolute and canonical")
+        parent = os.path.dirname(raw)
+        basename = OutputDirectory._name(os.path.basename(raw))
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_DIRECTORY", 0)
+        )
+        try:
+            parent_fd = os.open(parent, flags)
+        except OSError as error:
+            raise CustodyError("terminal receipt parent cannot be held") from error
+        opened = os.fstat(parent_fd)
+        current = os.lstat(parent)
+        identity = OutputDirectory._identity(opened)
+        if (
+            not stat.S_ISDIR(opened.st_mode)
+            or not stat.S_ISDIR(current.st_mode)
+            or stat.S_ISLNK(current.st_mode)
+            or OutputDirectory._identity(current) != identity
+            or os.path.realpath(parent) != parent
+        ):
+            os.close(parent_fd)
+            raise CustodyError("terminal receipt parent identity is invalid")
+        destination = cls(
+            path=raw,
+            basename=basename,
+            parent_fd=parent_fd,
+            parent_identity=identity,
+        )
+        destination.require_absent()
+        return destination
+
+    def revalidate_parent(self) -> None:
+        if self.closed:
+            raise CustodyError("terminal receipt destination is closed")
+        parent = os.path.dirname(self.path)
+        opened = os.fstat(self.parent_fd)
+        current = os.lstat(parent)
+        if (
+            not stat.S_ISDIR(opened.st_mode)
+            or not stat.S_ISDIR(current.st_mode)
+            or stat.S_ISLNK(current.st_mode)
+            or OutputDirectory._identity(opened) != self.parent_identity
+            or OutputDirectory._identity(current) != self.parent_identity
+            or os.path.realpath(parent) != parent
+        ):
+            raise CustodyError("terminal receipt parent identity drifted")
+
+    def require_absent(self) -> None:
+        self.revalidate_parent()
+        try:
+            os.stat(self.basename, dir_fd=self.parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        raise CustodyError("terminal receipt destination already exists")
+
+    def publish(self, payload: bytes) -> str:
+        """Stage, link create-new, and retain the exact terminal receipt inode."""
+
+        if type(payload) is not bytes or not payload:
+            raise CustodyError("terminal receipt payload is empty or non-binary")
+        if self.published_fd is not None:
+            raise CustodyError("terminal receipt destination was already published")
+        self.require_absent()
+        digest = hashlib.sha256(payload).hexdigest()
+        temporary = f".q1263-receipt-{secrets.token_hex(16)}.tmp"
+        ownership = _CreateNewOwnership.open(temporary, dir_fd=self.parent_fd)
+        descriptor = ownership.descriptor
+        initial_signature = ownership.signature
+        try:
+            ownership.claim()
+            _write_all(descriptor, payload)
+            _verify_written_output(
+                descriptor,
+                initial_signature=initial_signature,
+                expected_size=len(payload),
+                expected_sha256=digest,
+            )
+            self.revalidate_parent()
+            self.require_absent()
+            previous_mask = _block_shutdown_signals()
+            try:
+                os.link(
+                    temporary,
+                    self.basename,
+                    src_dir_fd=self.parent_fd,
+                    dst_dir_fd=self.parent_fd,
+                    follow_symlinks=False,
+                )
+                after_link_signature = _stat_signature(os.fstat(descriptor))
+                stage_after_link = _stat_signature(
+                    os.stat(temporary, dir_fd=self.parent_fd, follow_symlinks=False)
+                )
+                final_after_link = _stat_signature(
+                    os.stat(
+                        self.basename,
+                        dir_fd=self.parent_fd,
+                        follow_symlinks=False,
+                    )
+                )
+                if (
+                    after_link_signature != stage_after_link
+                    or after_link_signature != final_after_link
+                    or after_link_signature[2:] != (2, 0o600, len(payload))
+                ):
+                    raise CustodyError("terminal receipt hard-link identity is invalid")
+                os.fsync(self.parent_fd)
+                os.unlink(temporary, dir_fd=self.parent_fd)
+                os.fsync(self.parent_fd)
+                signature = _stat_signature(os.fstat(descriptor))
+                current = _stat_signature(
+                    os.stat(
+                        self.basename,
+                        dir_fd=self.parent_fd,
+                        follow_symlinks=False,
+                    )
+                )
+                if signature != current or signature[2:] != (1, 0o600, len(payload)):
+                    raise CustodyError("terminal receipt link identity is invalid")
+                size, current_digest = _hash_fd(descriptor)
+                if size != len(payload) or current_digest != digest:
+                    raise CustodyError("terminal receipt bytes changed during publication")
+                self.published_fd = descriptor
+                self.published_signature = signature
+                self.published_sha256 = digest
+                self.committed = False
+                ownership.disown_locked()
+            finally:
+                _restore_signal_mask(previous_mask)
+            return f"{signature[0]}:{signature[1]}"
+        except BaseException as error:
+            previous_mask = _block_shutdown_signals()
+            cleanup_error: BaseException | None = None
+            try:
+                if self.published_fd is not None:
+                    try:
+                        self.rollback()
+                    except BaseException as caught:
+                        cleanup_error = caught
+                else:
+                    try:
+                        opened = _stat_signature(os.fstat(descriptor))
+                        current = _stat_signature(
+                            os.stat(
+                                self.basename,
+                                dir_fd=self.parent_fd,
+                                follow_symlinks=False,
+                            )
+                        )
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        if opened[0:2] != current[0:2]:
+                            pass
+                        elif (
+                            opened != current
+                            or opened[2] not in {1, 2}
+                            or opened[3:] != (0o600, len(payload))
+                        ):
+                            cleanup_error = CustodyError(
+                                "refusing to roll back a different terminal receipt inode"
+                            )
+                        else:
+                            os.unlink(self.basename, dir_fd=self.parent_fd)
+                if not ownership.closed:
+                    try:
+                        ownership.rollback()
+                    except BaseException as caught:
+                        if cleanup_error is None:
+                            cleanup_error = caught
+                os.fsync(self.parent_fd)
+            finally:
+                _restore_signal_mask(previous_mask)
+            if cleanup_error is not None:
+                raise CustodyError(
+                    "terminal receipt rollback could not prove exact ownership"
+                ) from cleanup_error
+            raise
+        finally:
+            if not ownership.closed:
+                ownership.close()
+
+    def revalidate_publication(self) -> None:
+        self.revalidate_parent()
+        if (
+            self.published_fd is None
+            or self.published_signature is None
+            or self.published_sha256 is None
+        ):
+            raise CustodyError("terminal receipt publication is not retained")
+        opened = _stat_signature(os.fstat(self.published_fd))
+        current = _stat_signature(
+            os.stat(self.basename, dir_fd=self.parent_fd, follow_symlinks=False)
+        )
+        size, digest = _hash_fd(self.published_fd)
+        if (
+            opened != self.published_signature
+            or current != self.published_signature
+            or size != self.published_signature[4]
+            or digest != self.published_sha256
+        ):
+            raise CustodyError("terminal receipt publication identity drifted")
+
+    def rollback(self) -> None:
+        if self.published_fd is None:
+            return
+        previous_mask = _block_shutdown_signals()
+        try:
+            self.revalidate_publication()
+            os.unlink(self.basename, dir_fd=self.parent_fd)
+            os.fsync(self.parent_fd)
+            os.close(self.published_fd)
+            self.published_fd = None
+            self.published_signature = None
+            self.published_sha256 = None
+            self.committed = False
+        finally:
+            _restore_signal_mask(previous_mask)
+
+    def commit(self) -> None:
+        self.revalidate_publication()
+        self.committed = True
+
+    def close(self) -> None:
+        if not self.closed:
+            try:
+                if self.published_fd is not None:
+                    if self.committed:
+                        self.revalidate_publication()
+                        os.close(self.published_fd)
+                        self.published_fd = None
+                    else:
+                        self.rollback()
+            finally:
+                if self.published_fd is not None:
+                    os.close(self.published_fd)
+                    self.published_fd = None
+                os.close(self.parent_fd)
+                self.closed = True
 
 
 @dataclass(frozen=True)
@@ -1097,6 +1824,14 @@ os.execve(executable_fd, argv, dict(os.environ))
 
 
 _OWNERSHIP_TOKEN = object()
+_SHUTDOWN_SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
+_ACTIVE_OWNED_CHILDREN: dict[int, "OwnedChild"] = {}
+_SIGNAL_GUARD_DEPTH = 0
+_PREVIOUS_SIGNAL_HANDLERS: dict[int, object] = {}
+_HANDLING_SHUTDOWN_SIGNAL = False
+_TERMINAL_OUTPUT_SEALED = False
+_TERMINAL_PAIR_RELEASED = False
+_TERMINAL_SUCCESS_EXIT_ARMED = False
 
 
 @dataclass(frozen=True)
@@ -1111,6 +1846,96 @@ def _owned_child(process: Any) -> OwnedChild:
     if type(pid) is not int or pid <= 1:
         raise CancellationError("launcher returned an invalid child process ID")
     return OwnedChild(process=process, group_id=pid, _token=_OWNERSHIP_TOKEN)
+
+
+def _block_shutdown_signals() -> set[signal.Signals]:
+    pthread_sigmask = getattr(signal, "pthread_sigmask", None)
+    if not callable(pthread_sigmask):
+        raise CancellationError("runner cannot block shutdown signals around child adoption")
+    return pthread_sigmask(signal.SIG_BLOCK, set(_SHUTDOWN_SIGNALS))
+
+
+def _restore_signal_mask(previous: set[signal.Signals]) -> None:
+    signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
+def _register_owned_child(child: OwnedChild) -> None:
+    if child._token is not _OWNERSHIP_TOKEN or child.group_id != getattr(child.process, "pid", None):
+        raise CancellationError("cannot register a child without exact process-group ownership")
+    if child.group_id in _ACTIVE_OWNED_CHILDREN:
+        raise CancellationError("owned child process group is already registered")
+    _ACTIVE_OWNED_CHILDREN[child.group_id] = child
+
+
+def _unregister_owned_child(child: OwnedChild) -> None:
+    registered = _ACTIVE_OWNED_CHILDREN.get(child.group_id)
+    if registered is not None and registered is not child:
+        raise CancellationError("owned child registry identity drifted")
+    _ACTIVE_OWNED_CHILDREN.pop(child.group_id, None)
+
+
+def _cancel_all_registered_children() -> None:
+    failures: list[str] = []
+    for group_id, child in tuple(_ACTIVE_OWNED_CHILDREN.items()):
+        try:
+            if child.process.poll() is None or owned_child_group_exists(child):
+                cancel_owned_child(child)
+            if owned_child_group_exists(child):
+                failures.append(str(group_id))
+                continue
+        except RunnerError as error:
+            failures.append(f"{group_id}:{error}")
+            continue
+        _ACTIVE_OWNED_CHILDREN.pop(group_id, None)
+    if failures:
+        raise CancellationError(
+            "runner-owned process groups survived teardown: " + ",".join(failures)
+        )
+
+
+def _shutdown_signal_handler(signum: int, _frame: object) -> None:
+    global _HANDLING_SHUTDOWN_SIGNAL
+    if _HANDLING_SHUTDOWN_SIGNAL:
+        raise RunnerInterrupted(f"reentrant shutdown signal {signum}")
+    _HANDLING_SHUTDOWN_SIGNAL = True
+    try:
+        _cancel_all_registered_children()
+        if (
+            _TERMINAL_SUCCESS_EXIT_ARMED
+            and _TERMINAL_OUTPUT_SEALED
+            and _TERMINAL_PAIR_RELEASED
+        ):
+            os._exit(0)
+    finally:
+        _HANDLING_SHUTDOWN_SIGNAL = False
+    raise RunnerInterrupted(f"runner interrupted by signal {signum}")
+
+
+class OwnedChildSignalGuard:
+    """Install bounded teardown for runner-owned new-session process groups."""
+
+    def __enter__(self) -> "OwnedChildSignalGuard":
+        global _SIGNAL_GUARD_DEPTH
+        if _SIGNAL_GUARD_DEPTH == 0:
+            if _ACTIVE_OWNED_CHILDREN:
+                raise CancellationError("owned child registry was nonempty before signal guard")
+            for signum in _SHUTDOWN_SIGNALS:
+                _PREVIOUS_SIGNAL_HANDLERS[signum] = signal.getsignal(signum)
+                signal.signal(signum, _shutdown_signal_handler)
+        _SIGNAL_GUARD_DEPTH += 1
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        global _SIGNAL_GUARD_DEPTH
+        if _SIGNAL_GUARD_DEPTH <= 0:
+            raise CancellationError("owned child signal guard depth underflow")
+        _SIGNAL_GUARD_DEPTH -= 1
+        if _SIGNAL_GUARD_DEPTH == 0:
+            try:
+                _cancel_all_registered_children()
+            finally:
+                for signum in _SHUTDOWN_SIGNALS:
+                    signal.signal(signum, _PREVIOUS_SIGNAL_HANDLERS.pop(signum))
 
 
 def _hold_launcher_interpreter() -> FrozenFile:
@@ -1132,16 +1957,14 @@ def _hold_launcher_interpreter() -> FrozenFile:
         size, digest = _hash_fd(descriptor)
         if size != signature[4] or _stat_signature(os.fstat(descriptor)) != signature:
             raise AdmissionError("isolated launcher interpreter changed while held")
-        return FrozenFile(
-            path=path,
-            fd=descriptor,
-            expected_sha256=digest,
-            expected_size=size,
-            signature=signature,
-        )
-    except BaseException:
+    finally:
         os.close(descriptor)
-        raise
+    return FrozenFile.open(
+        path,
+        expected_sha256=digest,
+        expected_size=size,
+        executable=True,
+    )
 
 
 def spawn_fd_executable(
@@ -1204,6 +2027,15 @@ def spawn_fd_executable(
             launcher.close()
 
 
+def _close_process_pipes(process: Any) -> None:
+    for stream_name in ("stdout", "stderr"):
+        stream = getattr(process, stream_name, None)
+        try:
+            stream.close()
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
 def cancel_owned_child(
     child: OwnedChild,
     *,
@@ -1251,6 +2083,7 @@ def cancel_owned_child(
     if not group_exists():
         if child.process.poll() is None:
             child.process.wait(timeout=grace_seconds)
+        _close_process_pipes(child.process)
         return
     killpg(child.group_id, signal.SIGTERM)
     term_limit = monotonic_clock() + grace_seconds
@@ -1260,6 +2093,7 @@ def cancel_owned_child(
         except subprocess.TimeoutExpired:
             pass
     if wait_group_empty(term_limit):
+        _close_process_pipes(child.process)
         return
     killpg(child.group_id, signal.SIGKILL)
     kill_limit = monotonic_clock() + grace_seconds
@@ -1269,7 +2103,9 @@ def cancel_owned_child(
         except subprocess.TimeoutExpired:
             pass
     if not wait_group_empty(kill_limit):
+        _close_process_pipes(child.process)
         raise CancellationError("owned process group survived SIGKILL")
+    _close_process_pipes(child.process)
 
 
 def owned_child_group_exists(
@@ -1393,6 +2229,36 @@ def run_fd_process(
     launcher: FrozenFile | None = None,
     popen_factory: Callable[..., Any] = subprocess.Popen,
 ) -> ProcessEvidence:
+    """Run one child under the runner's shutdown-signal containment guard."""
+
+    with OwnedChildSignalGuard():
+        return _run_fd_process_guarded(
+            executable,
+            argv,
+            inputs=inputs,
+            environment=environment,
+            deadline_epoch=deadline_epoch,
+            teardown_reserve_seconds=teardown_reserve_seconds,
+            clock=clock,
+            label=label,
+            launcher=launcher,
+            popen_factory=popen_factory,
+        )
+
+
+def _run_fd_process_guarded(
+    executable: FrozenFile,
+    argv: Sequence[str],
+    *,
+    inputs: Sequence[FrozenFile],
+    environment: Mapping[str, str],
+    deadline_epoch: float,
+    teardown_reserve_seconds: float,
+    clock: Callable[[], float],
+    label: str,
+    launcher: FrozenFile | None = None,
+    popen_factory: Callable[..., Any] = subprocess.Popen,
+) -> ProcessEvidence:
     """Run one held-FD child and require a bounded, exact zero-status result."""
 
     timeout = _remaining_runtime(
@@ -1400,43 +2266,62 @@ def run_fd_process(
         teardown_reserve_seconds=teardown_reserve_seconds,
         clock=clock,
     )
-    child = spawn_fd_executable(
-        executable,
-        argv,
-        inputs=inputs,
-        environment=environment,
-        launcher=launcher,
-        popen_factory=popen_factory,
-    )
+    previous_mask = _block_shutdown_signals()
+    child: OwnedChild | None = None
     try:
-        stdout, stderr = _communicate_bounded(
-            child.process,
-            timeout=timeout,
-            label=label,
+        child = spawn_fd_executable(
+            executable,
+            argv,
+            inputs=inputs,
+            environment=environment,
+            launcher=launcher,
+            popen_factory=popen_factory,
         )
-    except subprocess.TimeoutExpired as error:
-        cancel_owned_child(child)
-        raise AdmissionError(f"{label} exceeded the bounded P3 deadline") from error
+        _register_owned_child(child)
     except BaseException:
-        if child.process.poll() is None or owned_child_group_exists(child):
+        if child is not None and (
+            child.process.poll() is None or owned_child_group_exists(child)
+        ):
             cancel_owned_child(child)
         raise
-    status = child.process.poll()
-    if owned_child_group_exists(child):
-        cancel_owned_child(child)
-        raise AdmissionError(f"{label} left a surviving owned process-group member")
-    if type(stdout) is not bytes or type(stderr) is not bytes:
-        raise AdmissionError(f"{label} returned non-binary process pipes")
-    if len(stdout) > MAX_FIXTURE_BYTES or len(stderr) > MAX_FIXTURE_BYTES:
-        raise AdmissionError(f"{label} emitted oversized process diagnostics")
-    if type(status) is not int or status != 0:
-        raise AdmissionError(f"{label} did not exit exactly zero")
-    executable.revalidate()
-    for frozen in inputs:
-        frozen.revalidate()
-    if launcher is not None:
-        launcher.revalidate()
-    return ProcessEvidence(stdout=stdout, stderr=stderr)
+    finally:
+        _restore_signal_mask(previous_mask)
+    try:
+        try:
+            stdout, stderr = _communicate_bounded(
+                child.process,
+                timeout=timeout,
+                label=label,
+            )
+        except subprocess.TimeoutExpired as error:
+            cancel_owned_child(child)
+            raise AdmissionError(f"{label} exceeded the bounded P3 deadline") from error
+        except BaseException:
+            if child.process.poll() is None or owned_child_group_exists(child):
+                cancel_owned_child(child)
+            raise
+        status = child.process.poll()
+        if owned_child_group_exists(child):
+            cancel_owned_child(child)
+            raise AdmissionError(f"{label} left a surviving owned process-group member")
+        if type(stdout) is not bytes or type(stderr) is not bytes:
+            raise AdmissionError(f"{label} returned non-binary process pipes")
+        if len(stdout) > MAX_FIXTURE_BYTES or len(stderr) > MAX_FIXTURE_BYTES:
+            raise AdmissionError(f"{label} emitted oversized process diagnostics")
+        if type(status) is not int or status != 0:
+            raise AdmissionError(f"{label} did not exit exactly zero")
+        executable.revalidate()
+        for frozen in inputs:
+            frozen.revalidate()
+        if launcher is not None:
+            launcher.revalidate()
+        return ProcessEvidence(stdout=stdout, stderr=stderr)
+    finally:
+        previous_mask = _block_shutdown_signals()
+        try:
+            _unregister_owned_child(child)
+        finally:
+            _restore_signal_mask(previous_mask)
 
 
 def validate_checkpoint_inspection(stdout: bytes) -> None:
@@ -1776,7 +2661,18 @@ def _open_exclusive(
         raise CustodyError(f"create-new output is unavailable: {path}") from error
     info = os.fstat(descriptor)
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600:
-        os.close(descriptor)
+        try:
+            try:
+                current = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                if (current.st_dev, current.st_ino) == (info.st_dev, info.st_ino):
+                    os.unlink(path, dir_fd=dir_fd)
+                    if dir_fd is not None:
+                        os.fsync(dir_fd)
+        finally:
+            os.close(descriptor)
         raise CustodyError("create-new output did not produce a private single-link regular file")
     return descriptor
 
@@ -1836,31 +2732,34 @@ def capture_rows(
         raise RowFormatError("count authority must be 1 for screening or 9024 for parity")
     if type(classification) is not str or _IDENTIFIER.fullmatch(classification) is None:
         raise RowFormatError("capture classification is not a bounded identifier")
-    descriptors: list[int] = []
+    creations: list[_CreateNewOwnership] = []
     try:
         raw_name = os.fspath(raw_path)
         survivors_name = os.fspath(survivors_path)
         receipt_name = os.fspath(receipt_path)
-        raw_fd = (
+        raw_ownership = (
             output_directory.open_new(raw_name)
             if output_directory is not None
-            else _open_exclusive(raw_name)
+            else _CreateNewOwnership.open(raw_name)
         )
-        descriptors.append(raw_fd)
+        creations.append(raw_ownership)
+        raw_fd = raw_ownership.claim()
         raw_signature = _stat_signature(os.fstat(raw_fd))
-        survivors_fd = (
+        survivors_ownership = (
             output_directory.open_new(survivors_name)
             if output_directory is not None
-            else _open_exclusive(survivors_name)
+            else _CreateNewOwnership.open(survivors_name)
         )
-        descriptors.append(survivors_fd)
+        creations.append(survivors_ownership)
+        survivors_fd = survivors_ownership.claim()
         survivors_signature = _stat_signature(os.fstat(survivors_fd))
-        receipt_fd = (
+        receipt_ownership = (
             output_directory.open_new(receipt_name)
             if output_directory is not None
-            else _open_exclusive(receipt_name)
+            else _CreateNewOwnership.open(receipt_name)
         )
-        descriptors.append(receipt_fd)
+        creations.append(receipt_ownership)
+        receipt_fd = receipt_ownership.claim()
         receipt_signature = _stat_signature(os.fstat(receipt_fd))
 
         raw_digest = hashlib.sha256()
@@ -1960,22 +2859,25 @@ def capture_rows(
             classification=classification,
         )
     finally:
-        for descriptor in reversed(descriptors):
+        for ownership in reversed(creations):
             try:
-                os.close(descriptor)
+                ownership.close()
             except OSError:
                 pass
 
 
-def write_canonical_new(
-    output: OutputDirectory, name: str, document: Mapping[str, object]
+def write_bytes_new(
+    output: OutputDirectory, name: str, data: bytes
 ) -> tuple[bytes, str]:
-    """Publish one canonical receipt through its create-new descriptor only."""
+    """Publish exact bytes through one retained create-new descriptor."""
 
-    data = canonical_json(dict(document))
-    descriptor = output.open_new(name)
+    if type(data) is not bytes or not data:
+        raise CustodyError("create-new output payload is empty or non-binary")
+    ownership = output.open_new(name)
+    descriptor = ownership.descriptor
+    signature = ownership.signature
     try:
-        signature = _stat_signature(os.fstat(descriptor))
+        ownership.claim()
         _write_all(descriptor, data)
         digest = hashlib.sha256(data).hexdigest()
         _verify_written_output(
@@ -1987,8 +2889,312 @@ def write_canonical_new(
         output.retain_publication(name, descriptor, expected_sha256=digest)
         output.sync()
         return data, digest
+    except BaseException:
+        previous_mask = _block_shutdown_signals()
+        try:
+            output.rollback_new(name, descriptor, signature)
+        finally:
+            _restore_signal_mask(previous_mask)
+        raise
     finally:
-        os.close(descriptor)
+        ownership.close()
+
+
+def write_canonical_new(
+    output: OutputDirectory, name: str, document: Mapping[str, object]
+) -> tuple[bytes, str]:
+    """Publish one canonical receipt through its create-new descriptor only."""
+
+    return write_bytes_new(output, name, canonical_json(dict(document)))
+
+
+def revalidate_terminal_receipt_pair(
+    destination: ReceiptDestination,
+    output: OutputDirectory,
+) -> str:
+    """Bind the identity marker bytes to the held terminal receipt inode."""
+
+    marker_name = "receipt.identity"
+    destination.revalidate_publication()
+    output.revalidate_publications()
+    retained = output.published.get(marker_name)
+    if (
+        retained is None
+        or destination.published_signature is None
+        or destination.published_sha256 is None
+    ):
+        raise CustodyError("terminal receipt pair is not retained")
+    marker_fd, marker_signature, marker_digest = retained
+    receipt_signature = destination.published_signature
+    if (
+        receipt_signature[2] != 1
+        or receipt_signature[3] != 0o600
+        or receipt_signature[4] <= 0
+        or marker_signature[2] != 1
+        or marker_signature[3] != 0o600
+    ):
+        raise CustodyError("terminal receipt pair mode or link count is invalid")
+    identity = f"{receipt_signature[0]}:{receipt_signature[1]}"
+    expected_marker = f"{identity}\n".encode("ascii")
+    marker_bytes = os.pread(marker_fd, len(expected_marker) + 1, 0)
+    if (
+        marker_bytes != expected_marker
+        or marker_signature[4] != len(expected_marker)
+        or marker_digest != hashlib.sha256(expected_marker).hexdigest()
+    ):
+        raise CustodyError("terminal receipt identity marker is not exact")
+    destination.revalidate_publication()
+    output.revalidate_publications()
+    return identity
+
+
+def rollback_terminal_receipt_pair(
+    destination: ReceiptDestination,
+    output: OutputDirectory,
+) -> None:
+    """Roll back both exact retained names, preserving any replacement inode."""
+
+    previous_mask = _block_shutdown_signals()
+    failures: list[BaseException] = []
+    try:
+        if "receipt.identity" in output.published:
+            try:
+                output.rollback_publication("receipt.identity")
+            except BaseException as error:
+                failures.append(error)
+        if destination.published_fd is not None:
+            try:
+                destination.rollback()
+            except BaseException as error:
+                failures.append(error)
+    finally:
+        _restore_signal_mask(previous_mask)
+    if failures:
+        raise CustodyError(
+            "terminal receipt pair rollback could not prove exact ownership"
+        ) from failures[0]
+
+
+def publish_terminal_receipt_pair(
+    destination: ReceiptDestination,
+    output: OutputDirectory,
+    payload: bytes,
+) -> str:
+    """Publish receipt and identity as one rollback-capable transaction."""
+
+    try:
+        receipt_identity = destination.publish(payload)
+        write_bytes_new(
+            output,
+            "receipt.identity",
+            f"{receipt_identity}\n".encode("ascii"),
+        )
+        if revalidate_terminal_receipt_pair(destination, output) != receipt_identity:
+            raise CustodyError("terminal receipt pair identity changed before commit")
+        destination.commit()
+        if (
+            not destination.committed
+            or revalidate_terminal_receipt_pair(destination, output) != receipt_identity
+        ):
+            raise CustodyError("terminal receipt pair identity changed during commit")
+        return receipt_identity
+    except BaseException:
+        rollback_terminal_receipt_pair(destination, output)
+        raise
+
+
+def close_terminal_receipt_pair(
+    destination: ReceiptDestination,
+    output: OutputDirectory,
+    *,
+    signals_already_blocked: bool = False,
+) -> None:
+    """Release an exact committed pair or roll back every still-owned name."""
+
+    global _TERMINAL_PAIR_RELEASED
+    _TERMINAL_PAIR_RELEASED = False
+    previous_mask: set[signal.Signals] | None
+    if signals_already_blocked:
+        pthread_sigmask = getattr(signal, "pthread_sigmask", None)
+        if not callable(pthread_sigmask):
+            raise CancellationError("runner cannot verify the final-close signal mask")
+        current_mask = pthread_sigmask(signal.SIG_BLOCK, set())
+        if not set(_SHUTDOWN_SIGNALS).issubset(current_mask):
+            raise CancellationError("final close was not entered with shutdown signals blocked")
+        previous_mask = None
+    else:
+        previous_mask = _block_shutdown_signals()
+    marker_guard = -1
+    receipt_guard = -1
+    marker_parent_guard = -1
+    receipt_parent_guard = -1
+    marker_signature: tuple[int, ...] | None = None
+    marker_digest: str | None = None
+    receipt_signature: tuple[int, ...] | None = None
+    receipt_digest: str | None = None
+
+    retained = output.published.get("receipt.identity")
+    marker_fd = retained[0] if retained is not None else -1
+    marker_signature = retained[1] if retained is not None else None
+    marker_digest = retained[2] if retained is not None else None
+    receipt_fd = destination.published_fd
+    receipt_signature = destination.published_signature
+    receipt_digest = destination.published_sha256
+
+    def guarded_name_is_exact(
+        parent_fd: int,
+        name: str,
+        descriptor: int,
+        signature: tuple[int, ...] | None,
+        digest: str | None,
+    ) -> bool:
+        if parent_fd < 0 or descriptor < 0 or signature is None or digest is None:
+            return False
+        opened = _stat_signature(os.fstat(descriptor))
+        try:
+            current = _stat_signature(
+                os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            )
+        except FileNotFoundError:
+            return False
+        size, current_digest = _hash_fd(descriptor)
+        return (
+            opened == signature
+            and current == signature
+            and signature[2] == 1
+            and signature[3] == 0o600
+            and size == signature[4]
+            and current_digest == digest
+        )
+
+    def rollback_guarded_names() -> list[BaseException]:
+        failures: list[BaseException] = []
+        for parent_fd, name, descriptor, signature, digest in (
+            (
+                marker_parent_guard if marker_parent_guard >= 0 else output.fd,
+                "receipt.identity",
+                marker_guard if marker_guard >= 0 else marker_fd,
+                marker_signature,
+                marker_digest,
+            ),
+            (
+                receipt_parent_guard
+                if receipt_parent_guard >= 0
+                else destination.parent_fd,
+                destination.basename,
+                receipt_guard if receipt_guard >= 0 else receipt_fd,
+                receipt_signature,
+                receipt_digest,
+            ),
+        ):
+            try:
+                if guarded_name_is_exact(
+                    parent_fd,
+                    name,
+                    descriptor,
+                    signature,
+                    digest,
+                ):
+                    os.unlink(name, dir_fd=parent_fd)
+                    os.fsync(parent_fd)
+            except BaseException as error:
+                failures.append(error)
+        return failures
+
+    def force_close_handles() -> None:
+        if not output.closed:
+            for descriptor, _signature, _digest in tuple(output.published.values()):
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+            output.published.clear()
+            try:
+                os.close(output.fd)
+            except OSError:
+                pass
+            output.closed = True
+        if not destination.closed:
+            if destination.published_fd is not None:
+                try:
+                    os.close(destination.published_fd)
+                except OSError:
+                    pass
+                destination.published_fd = None
+            try:
+                os.close(destination.parent_fd)
+            except OSError:
+                pass
+            destination.closed = True
+
+    try:
+        if retained is None and receipt_fd is None:
+            force_close_handles()
+            return
+
+        try:
+            if retained is None or receipt_fd is None:
+                raise CustodyError("terminal receipt pair is only partially retained")
+            marker_guard = os.dup(marker_fd)
+            receipt_guard = os.dup(receipt_fd)
+            marker_parent_guard = os.dup(output.fd)
+            receipt_parent_guard = os.dup(destination.parent_fd)
+            for descriptor in (
+                marker_guard,
+                receipt_guard,
+                marker_parent_guard,
+                receipt_parent_guard,
+            ):
+                os.set_inheritable(descriptor, False)
+
+            identity = revalidate_terminal_receipt_pair(destination, output)
+            if (
+                not destination.committed
+                or receipt_signature is None
+                or identity != f"{receipt_signature[0]}:{receipt_signature[1]}"
+            ):
+                raise CustodyError("terminal receipt pair is not committed exactly")
+
+            output.close()
+            destination.close()
+            if not guarded_name_is_exact(
+                marker_parent_guard,
+                "receipt.identity",
+                marker_guard,
+                marker_signature,
+                marker_digest,
+            ) or not guarded_name_is_exact(
+                receipt_parent_guard,
+                destination.basename,
+                receipt_guard,
+                receipt_signature,
+                receipt_digest,
+            ):
+                raise CustodyError("terminal receipt pair drifted during final close")
+            _TERMINAL_PAIR_RELEASED = True
+        except BaseException as error:
+            rollback_failures = rollback_guarded_names()
+            force_close_handles()
+            if rollback_failures:
+                raise CustodyError(
+                    "terminal receipt final-close rollback was incomplete"
+                ) from rollback_failures[0]
+            raise error
+    finally:
+        force_close_handles()
+        for descriptor in (
+            receipt_guard,
+            marker_guard,
+            receipt_parent_guard,
+            marker_parent_guard,
+        ):
+            if descriptor >= 0:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+        if previous_mask is not None:
+            _restore_signal_mask(previous_mask)
 
 
 P3_PROGRESS_PHASES = (
@@ -2356,7 +3562,17 @@ def _validate_runtime_evidence(runtime: object) -> dict[str, object]:
     }:
         raise ReceiptError("P3 binary identities are malformed")
     for name, identity in binaries.items():
-        _validate_digest_record(identity, f"P3 {name} binary")
+        if (
+            type(identity) is not dict
+            or set(identity) != {"size", "sha256", "storage", "seals"}
+            or identity.get("storage") != "linux_memfd"
+            or identity.get("seals") != list(_MEMFD_SEAL_NAMES)
+        ):
+            raise ReceiptError(f"P3 {name} sealed binary identity is malformed")
+        _validate_digest_record(
+            {"size": identity["size"], "sha256": identity["sha256"]},
+            f"P3 {name} binary",
+        )
     marker = runtime["install_marker"]
     if (
         type(marker) is not dict
@@ -2790,7 +4006,14 @@ def load_receipt(frozen: FrozenFile) -> ReceiptEnvelope:
 
 def _frozen_identity(frozen: FrozenFile) -> dict[str, object]:
     frozen.revalidate()
-    return {"size": frozen.expected_size, "sha256": frozen.expected_sha256}
+    if not frozen.is_sealed_memfd or frozen.required_seals != _required_memfd_seals():
+        raise CustodyError("runtime identity is not backed by the exact sealed memfd contract")
+    return {
+        "size": frozen.expected_size,
+        "sha256": frozen.expected_sha256,
+        "storage": "linux_memfd",
+        "seals": list(_MEMFD_SEAL_NAMES),
+    }
 
 
 def _capture_p3_rows(
@@ -2829,7 +4052,7 @@ def _preflight_p3_outputs(output: OutputDirectory) -> None:
         "p3-parity-gpu",
     ):
         names.extend((f"{prefix}.raw", f"{prefix}.survivors", f"{prefix}.capture.json"))
-    names.append("p3-final.json")
+    names.extend(("p3-final.json", "receipt.identity"))
     for name in names:
         if output.exists(name):
             raise CustodyError(f"preexisting P3 output is forbidden: {name}")
@@ -2865,7 +4088,12 @@ def run_p3_lifecycle(
     _validate_clean_environment(environment)
     if type(jobs) is not int or not 1 <= jobs <= 256:
         raise AdmissionError("P3 CPU jobs must be an integer in 1..256")
-    custody.revalidate()
+    if _is_linux_kernel():
+        custody.require_kernel_seals()
+    else:
+        # Portable unit tests exercise the lifecycle with synthetic processes;
+        # the real CLI is Linux-only and always takes the sealed branch above.
+        custody.revalidate()
     marker = InstallMarkerCustody.open(install_marker)
     output: OutputDirectory | None = None
     launcher: FrozenFile | None = None
@@ -3696,6 +4924,7 @@ def _parser() -> argparse.ArgumentParser:
     p3.add_argument("--custody-manifest")
     p3.add_argument("--install-marker")
     p3.add_argument("--output-dir")
+    p3.add_argument("--receipt")
     p3.add_argument("--provider-instance")
     p3.add_argument("--machine-id", default="/etc/machine-id")
     p3.add_argument("--path", default="/usr/bin:/bin")
@@ -3742,7 +4971,13 @@ def _cli_seconds(raw: str, label: str) -> float:
     return value
 
 
-def _run_p3_cli(arguments: argparse.Namespace, authority: Mapping[str, object]) -> ReceiptEnvelope:
+def _run_p3_cli(
+    arguments: argparse.Namespace,
+    authority: Mapping[str, object],
+) -> tuple[ReceiptEnvelope, str]:
+    global _TERMINAL_OUTPUT_SEALED, _TERMINAL_PAIR_RELEASED
+    _TERMINAL_OUTPUT_SEALED = False
+    _TERMINAL_PAIR_RELEASED = False
     cpu_binary = _required_cli(arguments, "cpu_binary")
     cpu_sha256 = _required_cli(arguments, "cpu_sha256")
     gpu_binary = _required_cli(arguments, "gpu_binary")
@@ -3756,6 +4991,7 @@ def _run_p3_cli(arguments: argparse.Namespace, authority: Mapping[str, object]) 
     custody_manifest = _required_cli(arguments, "custody_manifest")
     install_marker = _required_cli(arguments, "install_marker")
     output_directory = _required_cli(arguments, "output_dir")
+    receipt_path = _required_cli(arguments, "receipt")
     provider_instance = _required_cli(arguments, "provider_instance")
     machine_id = _required_cli(arguments, "machine_id")
     spent_usd = _required_cli(arguments, "spent_usd")
@@ -3795,46 +5031,94 @@ def _run_p3_cli(arguments: argparse.Namespace, authority: Mapping[str, object]) 
     p3_nonces = arguments.p3_nonces or os.path.join(root, P3_NONCES_NAME)
     control_parity = arguments.control_parity or os.path.join(root, CONTROL_PARITY_NAME)
     control_manifest = arguments.control_manifest or os.path.join(root, CONTROL_MANIFEST_NAME)
-    custody = P3Custody.open_paths(
-        cpu_binary_path=cpu_binary,
-        cpu_binary_sha256=cpu_sha256,
-        gpu_binary_path=gpu_binary,
-        gpu_binary_sha256=gpu_sha256,
-        cuobjdump_path=cuobjdump,
-        cuobjdump_sha256=cuobjdump_sha256,
-        ops_path=ops,
-        checkpoint_path=checkpoint,
-        control_nonces_path=control_nonces,
-        p3_nonces_path=p3_nonces,
-        control_parity_path=control_parity,
-        control_manifest_path=control_manifest,
-        live_negative_control_log_path=live_negative_control_log,
-        original_custody_manifest_path=original_custody_manifest,
-        active_custody_manifest_path=custody_manifest,
-    )
+    destination = ReceiptDestination.open(receipt_path)
+    output: OutputDirectory | None = None
+    terminal_mask: set[signal.Signals] | None = None
     try:
-        return run_p3_lifecycle(
-            authority=authority,
-            custody=custody,
-            install_marker=install_marker,
-            output_directory=output_directory,
-            provider_instance=provider_instance,
-            machine_id_path=machine_id,
-            environment=environment,
-            spent_usd=spent_usd,
-            projected_usd=projected_usd,
-            teardown_reserve_usd=teardown_reserve_usd,
-            daily_cap_usd=arguments.daily_cap_usd,
-            deadline_epoch=deadline_epoch,
-            estimated_seconds=estimated_seconds,
-            teardown_reserve_seconds=teardown_reserve_seconds,
-            jobs=int(jobs_raw),
+        custody = P3Custody.open_paths(
+            cpu_binary_path=cpu_binary,
+            cpu_binary_sha256=cpu_sha256,
+            gpu_binary_path=gpu_binary,
+            gpu_binary_sha256=gpu_sha256,
+            cuobjdump_path=cuobjdump,
+            cuobjdump_sha256=cuobjdump_sha256,
+            ops_path=ops,
+            checkpoint_path=checkpoint,
+            control_nonces_path=control_nonces,
+            p3_nonces_path=p3_nonces,
+            control_parity_path=control_parity,
+            control_manifest_path=control_manifest,
+            live_negative_control_log_path=live_negative_control_log,
+            original_custody_manifest_path=original_custody_manifest,
+            active_custody_manifest_path=custody_manifest,
         )
+        try:
+            envelope = run_p3_lifecycle(
+                authority=authority,
+                custody=custody,
+                install_marker=install_marker,
+                output_directory=output_directory,
+                provider_instance=provider_instance,
+                machine_id_path=machine_id,
+                environment=environment,
+                spent_usd=spent_usd,
+                projected_usd=projected_usd,
+                teardown_reserve_usd=teardown_reserve_usd,
+                daily_cap_usd=arguments.daily_cap_usd,
+                deadline_epoch=deadline_epoch,
+                estimated_seconds=estimated_seconds,
+                teardown_reserve_seconds=teardown_reserve_seconds,
+                jobs=int(jobs_raw),
+            )
+        finally:
+            custody.close()
+        output = OutputDirectory.open(output_directory)
+        terminal_mask = _block_shutdown_signals()
+        receipt_identity = publish_terminal_receipt_pair(
+            destination,
+            output,
+            envelope.data,
+        )
+        _emit_sealed_terminal_output(
+            "P3_DEVICE_PARITY_QUALIFIED "
+            f"receipt_sha256={envelope.sha256} "
+            f"receipt_identity={receipt_identity} "
+            f"receipt={arguments.receipt}"
+        )
+        close_terminal_receipt_pair(
+            destination,
+            output,
+            signals_already_blocked=True,
+        )
+        return envelope, receipt_identity
+    except BaseException:
+        _TERMINAL_PAIR_RELEASED = False
+        if (
+            output is not None
+            and not output.closed
+            and not destination.closed
+        ):
+            rollback_terminal_receipt_pair(destination, output)
+        raise
     finally:
-        custody.close()
+        try:
+            if output is not None:
+                if not output.closed or not destination.closed:
+                    close_terminal_receipt_pair(
+                        destination,
+                        output,
+                        signals_already_blocked=terminal_mask is not None,
+                    )
+            elif not destination.closed:
+                destination.close()
+        finally:
+            if terminal_mask is not None:
+                _restore_signal_mask(terminal_mask)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    global _TERMINAL_OUTPUT_SEALED, _TERMINAL_PAIR_RELEASED
+    global _TERMINAL_SUCCESS_EXIT_ARMED
     arguments = _parser().parse_args(argv)
     if not sys.platform.startswith("linux"):
         print("HARD_NACK_PLATFORM: Q1263 FD runner is Linux-only", file=sys.stderr)
@@ -3850,17 +5134,29 @@ def main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
         )
         return HARD_NACK_EXIT
+    _TERMINAL_OUTPUT_SEALED = False
+    _TERMINAL_PAIR_RELEASED = False
+    _TERMINAL_SUCCESS_EXIT_ARMED = True
     try:
-        envelope = _run_p3_cli(arguments, authority)
+        with OwnedChildSignalGuard():
+            try:
+                _run_p3_cli(arguments, authority)
+                if not _TERMINAL_OUTPUT_SEALED or not _TERMINAL_PAIR_RELEASED:
+                    raise CustodyError("terminal receipt handoff did not commit exactly")
+                # Exit inside both the success-aware interrupt scope and the
+                # signal guard.  No post-commit signal may turn this exact
+                # durable handoff into a nonzero parent result.
+                os._exit(0)
+            except RunnerInterrupted:
+                if _TERMINAL_OUTPUT_SEALED and _TERMINAL_PAIR_RELEASED:
+                    os._exit(0)
+                raise
     except (RunnerError, OSError, ValueError) as error:
         print(f"HARD_NACK_P3: {error}", file=sys.stderr)
         return HARD_NACK_EXIT
-    print(
-        "P3_DEVICE_PARITY_QUALIFIED "
-        f"receipt_sha256={envelope.sha256} "
-        f"receipt={os.path.join(arguments.output_dir, 'p3-final.json')}"
-    )
-    return 0
+    finally:
+        _TERMINAL_SUCCESS_EXIT_ARMED = False
+    raise AssertionError("terminal success must exit without interpreter teardown")
 
 
 if __name__ == "__main__":
