@@ -18,23 +18,23 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests" / "fixtures"
-NONCES = FIXTURES / "01c019d-694-693-nonces.txt"
-PARITY = FIXTURES / "01c019d-694-693-parity.tsv"
-MANIFEST = FIXTURES / "01c019d-694-693-parity.manifest.json"
+NONCES = FIXTURES / "7eae186-694-693-nonces.txt"
+PARITY = FIXTURES / "7eae186-694-693-parity.tsv"
+MANIFEST = FIXTURES / "7eae186-694-693-parity.manifest.json"
 COLLECTOR = ROOT / "tools" / "collect_parity_fixtures.py"
 PREDECLARATION_COMMIT = "4a6dcd1b82a3677006cb33d48e70aab0ceb869ac"
-SOURCE_COMMIT = "01c019d5eac64739baf121bb25c5b732552b1106"
-SOURCE_TREE = "2b3b07e278cc1d9a888520b43a6026acc9a08faf"
-SOURCE_PARENT_COMMIT = "037b888f9e43a78b7ad3d31d9f4719b8ca161ae7"
-SOURCE_PARENT_TREE = "a9d641f0ff19110a04aa2125434d0c778bdfbbde"
-OPS_SHA256 = "3d4e466365dc4345e81bc45200ab862da9eaa308780d17e940532b381b1516a5"
-CHECKPOINT_SHA256 = "9f297217bc96d89450230b6e09113280a3ae5b79ffa337c2036aff409fe615e7"
+SOURCE_COMMIT = "7eae1860027d9cc8b311d08d95c2b8b7f9ea0f89"
+SOURCE_TREE = "35f7f7dda756748daaebd2e0f0bcf2d81fc473d2"
+SOURCE_PARENT_COMMIT = "64f9aaa510b338041bc15d54b32c97fc2f1f5442"
+SOURCE_PARENT_TREE = "ee4501ca7700ca90227d0ccb0ea109f9f0a4d2e7"
+OPS_SHA256 = "fa85021cc75985dbec0516d62f4c73a75b3a1c56d0e4a0184cd96d1e0536dbc2"
+CHECKPOINT_SHA256 = "f10b365b3523cf5262a2f94b81f886f3fb82304ffb4b10bc1559b96f0a344b63"
 PARITY_SHA256 = "80e55b3663529af8fb056eacb641c14a4df5bc249a029935e18bf5b17a41b80e"
-MANIFEST_SHA256 = "d402adab34e7b689b538d185478811b6d0f9367920bea3054ec2e5293f15061e"
+MANIFEST_SHA256 = "456056e4ab5462e2d72e39960f4be179ab680ab7cddc8cf3f6d5363b83b9f83e"
 EXECUTABLE_SHA256 = {
-    "build_circuit": "0becf236c1a970fc26f85dff2cf2b8c7f0b32e75866b9d71da9646dbd32f4a00",
-    "eval_circuit": "4f76f53aeff1f0a9800d04455b898c161cbe4e4b435e6b0d22e4c1e9157b12b4",
-    "pingpong_filter": "e5418757d56e2e170609cbf1131574befc2eb156a17e2dc869cc8febe9df8698",
+    "build_circuit": "f290e8e925de8e25becaaf84560765665773d8e58f1278c25789d4c8f1668292",
+    "eval_circuit": "899b03969e110b2975a8dc93bdb98d8262a167a177b49f084c7fda9afc5cd75c",
+    "pingpong_filter": "3b1cec6935c49c31aa2161b3a3862a8d9d83fe7c31fc23e7daf622b93f48f366",
 }
 TSV_COLUMNS = (
     "set",
@@ -113,7 +113,7 @@ class CollectorUnitTests(unittest.TestCase):
             collector.PREDECLARED_CONTROL_INDEX,
             EXPECTED_NONCES.index(collector.PREDECLARED_CONTROL_NONCE),
         )
-        self.assertEqual(collector.LIVE_NEGATIVE_CONTROL_NONCE, 900613964630)
+        self.assertEqual(collector.LIVE_NEGATIVE_CONTROL_NONCE, 1200595782693)
 
     def test_predeclaration_parent_check_rejects_inherited_git_dir_fail_open(self) -> None:
         collector = load_collector(self)
@@ -185,7 +185,7 @@ class CollectorUnitTests(unittest.TestCase):
             )
             false_predeclaration = git("rev-parse", "HEAD")
             canonical_repository = repository.resolve()
-            active_nonce_file = repository / "tests/fixtures/01c019d-694-693-nonces.txt"
+            active_nonce_file = repository / "tests/fixtures/7eae186-694-693-nonces.txt"
             active_nonce_file.write_bytes(EXPECTED_NONCE_BYTES)
 
             with (
@@ -216,11 +216,11 @@ class CollectorUnitTests(unittest.TestCase):
         self.assertIs(collector.CURRENT_REPAIR_AUTHORITY, True)
         self.assertEqual(
             collector.OWNED_PATH_HASHES["src/bin/pingpong_filter.rs"],
-            "21ba315bb1ed39541a10008ecdd1b7d8878110342159e8b4186f46ed30d56bae",
+            "081577fd1aa4df8cba97998d115b30383337724d2b11794abb460c2851658c90",
         )
         self.assertEqual(
             collector.EXPECTED_EXECUTABLE_SHA256["pingpong_filter"],
-            "e5418757d56e2e170609cbf1131574befc2eb156a17e2dc869cc8febe9df8698",
+            "3b1cec6935c49c31aa2161b3a3862a8d9d83fe7c31fc23e7daf622b93f48f366",
         )
         self.assertEqual(
             collector.exact_env(),
@@ -703,7 +703,7 @@ class ParityFixtureContractTests(unittest.TestCase):
             ),
             ("28", "12", "0", "908686.110"),
         )
-        self.assertNotEqual(inherited["nonce"], "900613964630")
+        self.assertNotEqual(inherited["nonce"], "1200595782693")
 
     def test_manifest_seals_authorities_and_double_collection(self) -> None:
         self.assertTrue(MANIFEST.is_file(), "RED: parity manifest has not been collected")
@@ -729,12 +729,12 @@ class ParityFixtureContractTests(unittest.TestCase):
             manifest["live_negative_control"],
             {
                 "classification": "official_live_inherited_negative_control",
-                "nonce": "900613964630",
-                "cpu_classical": "22",
-                "eval_classical": "22",
-                "eval_phase": "12",
+                "nonce": "1200595782693",
+                "cpu_classical": "23",
+                "eval_classical": "23",
+                "eval_phase": "14",
                 "eval_ancilla": "0",
-                "avg_t": "908692.676",
+                "avg_t": "908687.202",
                 "status": "FAIL",
             },
         )

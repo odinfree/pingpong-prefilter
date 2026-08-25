@@ -26,26 +26,26 @@ ROOT = Path(__file__).resolve().parents[1]
 AUTHORITY_CLASSIFICATION = "q1263-local-parity-evidence-only"
 CURRENT_REPAIR_AUTHORITY = True
 PARITY_SCHEMA = "pingpong-parity-v2"
-SOURCE_COMMIT = "01c019d5eac64739baf121bb25c5b732552b1106"
-SOURCE_TREE = "2b3b07e278cc1d9a888520b43a6026acc9a08faf"
-SOURCE_PARENT_COMMIT = "037b888f9e43a78b7ad3d31d9f4719b8ca161ae7"
-SOURCE_PARENT_TREE = "a9d641f0ff19110a04aa2125434d0c778bdfbbde"
+SOURCE_COMMIT = "7eae1860027d9cc8b311d08d95c2b8b7f9ea0f89"
+SOURCE_TREE = "35f7f7dda756748daaebd2e0f0bcf2d81fc473d2"
+SOURCE_PARENT_COMMIT = "64f9aaa510b338041bc15d54b32c97fc2f1f5442"
+SOURCE_PARENT_TREE = "ee4501ca7700ca90227d0ccb0ea109f9f0a4d2e7"
 PREDECLARATION_COMMIT = "4a6dcd1b82a3677006cb33d48e70aab0ceb869ac"
 ROUNDS_DIV = 694
 ROUNDS_MUL = 693
 N_OPS = 12_550_038
-OPS_SIZE = 45_761_654
-OPS_SHA256 = "3d4e466365dc4345e81bc45200ab862da9eaa308780d17e940532b381b1516a5"
-OPS_NAME = "candidate-tree-2b3b07e-nonce-900613964630.ops.bin"
+OPS_SIZE = 45_761_652
+OPS_SHA256 = "fa85021cc75985dbec0516d62f4c73a75b3a1c56d0e4a0184cd96d1e0536dbc2"
+OPS_NAME = "candidate-tree-35f7f7d-nonce-1200595782693.ops.bin"
 CHECKPOINT_SIZE = 8_086
-CHECKPOINT_SHA256 = "9f297217bc96d89450230b6e09113280a3ae5b79ffa337c2036aff409fe615e7"
-CHECKPOINT_NAME = "exact-01c019d-2b3b07e-nonce-900613964630.ppfsckp2"
-BINDING_SHA256 = "fe347482467f03b6fc4cfea041926b4c71ee23ab0aa434c4cfb3bcbfb05c428e"
+CHECKPOINT_SHA256 = "f10b365b3523cf5262a2f94b81f886f3fb82304ffb4b10bc1559b96f0a344b63"
+CHECKPOINT_NAME = "exact-7eae186-35f7f7d-nonce-1200595782693.ppfsckp2"
+BINDING_SHA256 = "641fa1c1692c6990b09e806c85924d16bba1d343d2bbeba091a5b2e2b910d922"
 NONCE_SHA256 = "cbc0eaa39a4369482483d03b1bf1a8db0f2b6453aa2eeccc2c839ba428253eee"
 EXPECTED_EXECUTABLE_SHA256 = {
-    "build_circuit": "0becf236c1a970fc26f85dff2cf2b8c7f0b32e75866b9d71da9646dbd32f4a00",
-    "eval_circuit": "4f76f53aeff1f0a9800d04455b898c161cbe4e4b435e6b0d22e4c1e9157b12b4",
-    "pingpong_filter": "e5418757d56e2e170609cbf1131574befc2eb156a17e2dc869cc8febe9df8698",
+    "build_circuit": "f290e8e925de8e25becaaf84560765665773d8e58f1278c25789d4c8f1668292",
+    "eval_circuit": "899b03969e110b2975a8dc93bdb98d8262a167a177b49f084c7fda9afc5cd75c",
+    "pingpong_filter": "3b1cec6935c49c31aa2161b3a3862a8d9d83fe7c31fc23e7daf622b93f48f366",
 }
 PUBLICATION_INJECTION_ENV = "PINGPONG_PARITY_INJECT_PUBLICATION_FAILURE"
 PUBLICATION_MARKER_BYTES = b"Q1263 parity pair publication incomplete\n"
@@ -58,21 +58,21 @@ PUBLICATION_FAILURE_POINTS = (
 )
 
 PREDECLARED_NONCES = ROOT / "tests/fixtures/5a610ec-694-693-nonces.txt"
-EXACT_NONCES = ROOT / "tests/fixtures/01c019d-694-693-nonces.txt"
-EXACT_OUTPUT = ROOT / "tests/fixtures/01c019d-694-693-parity.tsv"
+EXACT_NONCES = ROOT / "tests/fixtures/7eae186-694-693-nonces.txt"
+EXACT_OUTPUT = ROOT / "tests/fixtures/7eae186-694-693-parity.tsv"
 
 PREDECLARED_CONTROL_NONCE = 82505456522172
-LIVE_NEGATIVE_CONTROL_NONCE = 900613964630
-LIVE_NEGATIVE_CONTROL_EVIDENCE = ("22", "12", "0", "908692.676")
-LIVE_NEGATIVE_CONTROL_LOG_NAME = "official-negative-control-9024.log"
-LIVE_NEGATIVE_CONTROL_LOG_SIZE = 3_261
+LIVE_NEGATIVE_CONTROL_NONCE = 1200595782693
+LIVE_NEGATIVE_CONTROL_EVIDENCE = ("23", "14", "0", "908687.202")
+LIVE_NEGATIVE_CONTROL_LOG_NAME = "official-parent-control-9024.log"
+LIVE_NEGATIVE_CONTROL_LOG_SIZE = 3_262
 LIVE_NEGATIVE_CONTROL_LOG_SHA256 = (
-    "aa864521d64fd8ccb825fb55f24d95d9bc740269e1dee650ad5c602e31fea16d"
+    "e664a630fea22b59d8edb8e689a3842d91dee68168a2cfcc23e87aa30e4af8ff"
 )
-ORIGINAL_CUSTODY_MANIFEST_NAME = "MANIFEST.source-rebase-baf956e5.md"
-ORIGINAL_CUSTODY_MANIFEST_SIZE = 6_792
+ORIGINAL_CUSTODY_MANIFEST_NAME = "MANIFEST.md"
+ORIGINAL_CUSTODY_MANIFEST_SIZE = 6_866
 ORIGINAL_CUSTODY_MANIFEST_SHA256 = (
-    "baf956e50e445c39a206675d295ef3866dd828dd399d05854f8236a247b874b8"
+    "8022a3e0395847801d7e723807e378df46ae88af97427feb2782a899a1583f1e"
 )
 EXPECTED_NONCES = (
     *range(15),
@@ -98,7 +98,7 @@ TSV_COLUMNS = (
 OWNED_PATH_HASHES = {
     "Cargo.toml": "2d58635bb729a3bb7e04cf1cf4ce1fda28096b98dcc23754520c645d32290b8a",
     "Cargo.lock": "a898022e584c7bba293bc5c459c7a02bcd88c498e9b2013c1498ee66df5ab7e2",
-    "src/bin/pingpong_filter.rs": "21ba315bb1ed39541a10008ecdd1b7d8878110342159e8b4186f46ed30d56bae",
+    "src/bin/pingpong_filter.rs": "081577fd1aa4df8cba97998d115b30383337724d2b11794abb460c2851658c90",
     "src/bin/pingpong_binding.rs": BINDING_SHA256,
 }
 
@@ -238,7 +238,7 @@ def validate_predeclaration(nonce_file: Path) -> None:
     if ancestry.returncode != 0:
         raise RuntimeError("predeclaration commit is not an ancestor of Q1263 parity HEAD")
     if nonce_file.resolve() != EXACT_NONCES.resolve():
-        raise RuntimeError("active nonce fixture path is not the exact 01c019d mirror")
+        raise RuntimeError("active nonce fixture path is not the exact 7eae186 mirror")
     relative = PREDECLARED_NONCES.resolve().relative_to(ROOT).as_posix()
     committed = git_bytes(ROOT, "show", f"{PREDECLARATION_COMMIT}:{relative}")
     if committed != EXPECTED_NONCE_BYTES or nonce_file.read_bytes() != committed:
@@ -991,7 +991,7 @@ def collect_live_negative_control(
         trusted["eval_ancilla"],
         trusted["avg_t"],
     )
-    if evidence != LIVE_NEGATIVE_CONTROL_EVIDENCE or cpu_classical != 22:
+    if evidence != LIVE_NEGATIVE_CONTROL_EVIDENCE or cpu_classical != 23:
         raise RuntimeError(
             f"official live inherited negative control drifted: cpu={cpu_classical} eval={evidence}"
         )
@@ -1223,7 +1223,7 @@ def _require_identity_file(
         or identity.get("size") != size
         or identity.get("sha256") != sha256
     ):
-        raise RuntimeError(f"active {key} identity differs from the 01c019d authority")
+        raise RuntimeError(f"active {key} identity differs from the 7eae186 authority")
 
 
 def verify_active_tsv_bytes(tsv: bytes) -> None:
@@ -1330,11 +1330,11 @@ def verify_active_manifest_identity(manifest: dict[str, object]) -> None:
     if manifest.get("live_negative_control") != {
         "classification": "official_live_inherited_negative_control",
         "nonce": str(LIVE_NEGATIVE_CONTROL_NONCE),
-        "cpu_classical": "22",
-        "eval_classical": "22",
-        "eval_phase": "12",
+        "cpu_classical": "23",
+        "eval_classical": "23",
+        "eval_phase": "14",
         "eval_ancilla": "0",
-        "avg_t": "908692.676",
+        "avg_t": "908687.202",
         "status": "FAIL",
     }:
         raise RuntimeError("official live negative control was relabeled or changed")

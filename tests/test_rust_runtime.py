@@ -5,9 +5,7 @@ import unittest
 from pathlib import Path
 
 
-DEFAULT_BINARY = Path(
-    "/Users/odin/Documents/coding with codin/ecdsafail-522-profile-codex/target/release/pingpong_filter"
-)
+DEFAULT_BINARY = Path(__file__).resolve().parents[1] / ".missing-explicit-pingpong-filter-bin"
 BINARY = Path(os.environ.get("PINGPONG_FILTER_BIN", DEFAULT_BINARY))
 INSTALL_MARKER = Path(
     os.environ.get(
@@ -173,8 +171,8 @@ class RuntimeBindingTests(unittest.TestCase):
             text=True,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("source_commit=01c019d5eac64739baf121bb25c5b732552b1106", result.stdout)
-        self.assertIn("candidate_nonce=900613964630", result.stdout)
+        self.assertIn("source_commit=7eae1860027d9cc8b311d08d95c2b8b7f9ea0f89", result.stdout)
+        self.assertIn("candidate_nonce=1200595782693", result.stdout)
 
     def test_incomplete_install_marker_invalidates_the_runtime(self):
         with tempfile.TemporaryDirectory(

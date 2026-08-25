@@ -5,14 +5,14 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-CHALLENGE = Path("/Users/odin/Documents/coding with codin/ecdsafail-037-q1263-rebase-codex")
-EXPECTED_COMMIT = "01c019d5eac64739baf121bb25c5b732552b1106"
-EXPECTED_TREE = "2b3b07e278cc1d9a888520b43a6026acc9a08faf"
-EXPECTED_PARENT = "037b888f9e43a78b7ad3d31d9f4719b8ca161ae7"
-EXPECTED_PARENT_TREE = "a9d641f0ff19110a04aa2125434d0c778bdfbbde"
+CHALLENGE = Path("/Users/odin/Documents/coding with codin/ecdsafail-64f-q1263-rebase-codex")
+EXPECTED_COMMIT = "7eae1860027d9cc8b311d08d95c2b8b7f9ea0f89"
+EXPECTED_TREE = "35f7f7dda756748daaebd2e0f0bcf2d81fc473d2"
+EXPECTED_PARENT = "64f9aaa510b338041bc15d54b32c97fc2f1f5442"
+EXPECTED_PARENT_TREE = "ee4501ca7700ca90227d0ccb0ea109f9f0a4d2e7"
 PINGPONG_PATH = "src/point_add/pingpong_div.rs"
 ROUTE_PATH = "src/point_add/mod.rs"
-GENERATED = ROOT / "generated/01c019d-694-693-binding.rs"
+GENERATED = ROOT / "generated/7eae186-694-693-binding.rs"
 SPEC = importlib.util.spec_from_file_location("extract_binding", ROOT / "tools/extract_source_binding.py")
 mod = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(mod)
@@ -45,7 +45,7 @@ class BindingTests(unittest.TestCase):
         self.assertEqual(binding["source_tree"], EXPECTED_TREE)
         self.assertEqual(binding["source_parent_commit"], EXPECTED_PARENT)
         self.assertEqual(binding["source_parent_tree"], EXPECTED_PARENT_TREE)
-        self.assertEqual(binding["candidate_nonce"], 900613964630)
+        self.assertEqual(binding["candidate_nonce"], 1200595782693)
         self.assertEqual(binding["rounds_default"], 704)
         self.assertEqual((binding["rounds_div"], binding["rounds_mul"]), (694, 693))
         self.assertEqual((binding["fold_div"], binding["fold_mul"]), (54, 53))

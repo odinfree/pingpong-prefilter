@@ -2,8 +2,8 @@
 // pingpong_gpu -- CUDA classical prefilter for the ping-pong divider circuit.
 //
 // A function-by-function transliteration of the admitted CPU reference and its
-// sealed PPFSCKP2 wire authority for source 01c019d5eac64739baf121bb25c5b732552b1106
-// / tree 2b3b07e278cc1d9a888520b43a6026acc9a08faf.  Every device function below
+// sealed PPFSCKP2 wire authority for source 7eae1860027d9cc8b311d08d95c2b8b7f9ea0f89
+// / tree 35f7f7dda756748daaebd2e0f0bcf2d81fc473d2.  Every device function below
 // names the Rust function it mirrors; the committed Rust implementation and
 // mutation tests are authoritative.
 //
@@ -50,11 +50,11 @@ typedef unsigned char      u8;
 #define FCV          0x1000003d1ULL
 #define TAPE_WORDS   (MAX_ROUNDS / 32)
 
-static const char EXACT_SOURCE_COMMIT[] = "01c019d5eac64739baf121bb25c5b732552b1106";
-static const char EXACT_SOURCE_TREE[] = "2b3b07e278cc1d9a888520b43a6026acc9a08faf";
-static const char EXACT_BINDING_SHA256[] = "fe347482467f03b6fc4cfea041926b4c71ee23ab0aa434c4cfb3bcbfb05c428e";
-static const char EXACT_OPS_SHA256[] = "3d4e466365dc4345e81bc45200ab862da9eaa308780d17e940532b381b1516a5";
-static const char EXACT_CHECKPOINT_SHA256[] = "9f297217bc96d89450230b6e09113280a3ae5b79ffa337c2036aff409fe615e7";
+static const char EXACT_SOURCE_COMMIT[] = "7eae1860027d9cc8b311d08d95c2b8b7f9ea0f89";
+static const char EXACT_SOURCE_TREE[] = "35f7f7dda756748daaebd2e0f0bcf2d81fc473d2";
+static const char EXACT_BINDING_SHA256[] = "641fa1c1692c6990b09e806c85924d16bba1d343d2bbeba091a5b2e2b910d922";
+static const char EXACT_OPS_SHA256[] = "fa85021cc75985dbec0516d62f4c73a75b3a1c56d0e4a0184cd96d1e0536dbc2";
+static const char EXACT_CHECKPOINT_SHA256[] = "f10b365b3523cf5262a2f94b81f886f3fb82304ffb4b10bc1559b96f0a344b63";
 static const u64 EXACT_N_OPS = 12550038ULL;
 static const u64 EXACT_NONCE_DOMAIN = 1ULL << 48;
 

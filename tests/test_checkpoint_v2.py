@@ -10,9 +10,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_BINARY = Path(
-    "/Users/odin/Documents/coding with codin/ecdsafail-522-profile-codex/target/release/pingpong_filter"
-)
+DEFAULT_BINARY = ROOT / ".missing-explicit-pingpong-filter-bin"
 BINARY = Path(os.environ.get("PINGPONG_FILTER_BIN", DEFAULT_BINARY))
 BUILDER = BINARY.with_name("build_circuit")
 INSTALL_MARKER = Path(
@@ -22,21 +20,21 @@ INSTALL_MARKER = Path(
     )
 )
 OPS_BIN = Path(os.environ.get("PINGPONG_FILTER_OPS_BIN", ""))
-BINDING = ROOT / "generated/01c019d-694-693-binding.rs"
+BINDING = ROOT / "generated/7eae186-694-693-binding.rs"
 
-SOURCE_COMMIT = b"01c019d5eac64739baf121bb25c5b732552b1106"
-SOURCE_TREE = b"2b3b07e278cc1d9a888520b43a6026acc9a08faf"
+SOURCE_COMMIT = b"7eae1860027d9cc8b311d08d95c2b8b7f9ea0f89"
+SOURCE_TREE = b"35f7f7dda756748daaebd2e0f0bcf2d81fc473d2"
 BINDING_SHA256 = bytes.fromhex(
-    "fe347482467f03b6fc4cfea041926b4c71ee23ab0aa434c4cfb3bcbfb05c428e"
+    "641fa1c1692c6990b09e806c85924d16bba1d343d2bbeba091a5b2e2b910d922"
 )
 OPS_SHA256 = bytes.fromhex(
-    "3d4e466365dc4345e81bc45200ab862da9eaa308780d17e940532b381b1516a5"
+    "fa85021cc75985dbec0516d62f4c73a75b3a1c56d0e4a0184cd96d1e0536dbc2"
 )
 CHECKPOINT_SHA256 = bytes.fromhex(
-    "9f297217bc96d89450230b6e09113280a3ae5b79ffa337c2036aff409fe615e7"
+    "f10b365b3523cf5262a2f94b81f886f3fb82304ffb4b10bc1559b96f0a344b63"
 )
 N_OPS = 12_550_038
-OPS_SIZE = 45_761_654
+OPS_SIZE = 45_761_652
 ROUNDS_DIV = 694
 ROUNDS_MUL = 693
 

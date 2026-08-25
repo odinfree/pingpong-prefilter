@@ -167,23 +167,34 @@ print(start + count - 1)
   [ -n "$PROGRESS_DIR" ] || die "normal hunt requires --progress-dir"
 fi
 
-SOURCE_COMMIT=01c019d5eac64739baf121bb25c5b732552b1106
-SOURCE_TREE=2b3b07e278cc1d9a888520b43a6026acc9a08faf
-SOURCE_PARENT_COMMIT=037b888f9e43a78b7ad3d31d9f4719b8ca161ae7
-SOURCE_PARENT_TREE=a9d641f0ff19110a04aa2125434d0c778bdfbbde
-BINDING_SHA256=fe347482467f03b6fc4cfea041926b4c71ee23ab0aa434c4cfb3bcbfb05c428e
-OPS_SHA256=3d4e466365dc4345e81bc45200ab862da9eaa308780d17e940532b381b1516a5
-OPS_SIZE=45761654
+SOURCE_COMMIT=7eae1860027d9cc8b311d08d95c2b8b7f9ea0f89
+SOURCE_TREE=35f7f7dda756748daaebd2e0f0bcf2d81fc473d2
+SOURCE_PARENT_COMMIT=64f9aaa510b338041bc15d54b32c97fc2f1f5442
+SOURCE_PARENT_TREE=ee4501ca7700ca90227d0ccb0ea109f9f0a4d2e7
+QUBITS=1263
+CANDIDATE_NONCE=1200595782693
+OPS_NAME=candidate-tree-35f7f7d-nonce-1200595782693.ops.bin
+CHECKPOINT_NAME=exact-7eae186-35f7f7d-nonce-1200595782693.ppfsckp2
+AUTHORITY_NAMESPACE=Q1263-candidate-7eae186-official-parent-64f9aaa-nonce-1200595782693
+P4_PROTOCOL_DOMAIN=Q1263-candidate-7eae186-official-parent-64f9aaa-nonce-1200595782693-P4-v1
+P4_POSTRUN_DOMAIN=Q1263-candidate-7eae186-official-parent-64f9aaa-nonce-1200595782693-P4-postrun-v1
+DERIVED_AUTHORITY_NAMESPACE="Q${QUBITS}-candidate-${SOURCE_COMMIT:0:7}-official-parent-${SOURCE_PARENT_COMMIT:0:7}-nonce-${CANDIDATE_NONCE}"
+[ "$AUTHORITY_NAMESPACE" = "$DERIVED_AUTHORITY_NAMESPACE" ] || die "live authority namespace is inconsistent"
+[ "$P4_PROTOCOL_DOMAIN" = "${AUTHORITY_NAMESPACE}-P4-v1" ] || die "P4 protocol domain is inconsistent"
+[ "$P4_POSTRUN_DOMAIN" = "${AUTHORITY_NAMESPACE}-P4-postrun-v1" ] || die "P4 post-run domain is inconsistent"
+BINDING_SHA256=641fa1c1692c6990b09e806c85924d16bba1d343d2bbeba091a5b2e2b910d922
+OPS_SHA256=fa85021cc75985dbec0516d62f4c73a75b3a1c56d0e4a0184cd96d1e0536dbc2
+OPS_SIZE=45761652
 OPS_COUNT=12550038
-CHECKPOINT_SHA256=9f297217bc96d89450230b6e09113280a3ae5b79ffa337c2036aff409fe615e7
+CHECKPOINT_SHA256=f10b365b3523cf5262a2f94b81f886f3fb82304ffb4b10bc1559b96f0a344b63
 CHECKPOINT_SIZE=8086
 NONCES_SHA256=cbc0eaa39a4369482483d03b1bf1a8db0f2b6453aa2eeccc2c839ba428253eee
 PARITY_SHA256=80e55b3663529af8fb056eacb641c14a4df5bc249a029935e18bf5b17a41b80e
-MANIFEST_SHA256=d402adab34e7b689b538d185478811b6d0f9367920bea3054ec2e5293f15061e
+MANIFEST_SHA256=456056e4ab5462e2d72e39960f4be179ab680ab7cddc8cf3f6d5363b83b9f83e
 P3_NONCES_SHA256=558218012f4b52afd8a64be7f0c09aef6c85a64ee11ef1463685ce25558667df
 RUST_TOOLCHAIN_SHA256=92b454c1ccf330de9b94242f73bc3214370fb420d5152baeec12dc82ceef9dcc
 RUST_CHANNEL=1.93.0
-RUST_FILTER_SHA256=21ba315bb1ed39541a10008ecdd1b7d8878110342159e8b4186f46ed30d56bae
+RUST_FILTER_SHA256=081577fd1aa4df8cba97998d115b30383337724d2b11794abb460c2851658c90
 EVAL_SOURCE_ORIGINAL_SHA256=b35314bc47a5f8eecbf60459e6c76c9b43aa034eeb9b7ec3421655d74f9e890b
 EVAL_RUNTIME_OVERLAY_SHA256=f9b8837c0e251b5531d3b0aa4838748fe64e16577f56ffffbf28412454917ebf
 EVAL_RUNTIME_HELPER_SHA256=0f984c23d9a3fc8b154fcce8cf69d052f60560f2bf3b2092cd2b1649f4acc743
@@ -266,6 +277,8 @@ if [ "$QUALIFY_ONLY" -eq 0 ]; then
 fi
 
 [ "$PROVIDER_HARD_NACK" -eq 0 ] || die "$PROVIDER_ADMISSION_STATUS: hunt.sh is discovery-only and must not run P3/P4 until runtime/input FD binding and validator-output sealing are complete"
+[ "$(basename "$OPS_BIN")" = "$OPS_NAME" ] || die "--ops-bin must use the exact live custody filename $OPS_NAME"
+[ "$(basename "$CHECKPOINT")" = "$CHECKPOINT_NAME" ] || die "--checkpoint must use the exact live custody filename $CHECKPOINT_NAME"
 
 LOCK_REEXEC_CODE='
 import fcntl, os, stat, sys, time
@@ -864,10 +877,10 @@ check_hash "$REPO/src/bin/pingpong_binding.rs" "$BINDING_SHA256" "installed sour
 [ -f "$REPO/rust-toolchain" ] && [ ! -L "$REPO/rust-toolchain" ] || die "challenge rust-toolchain must be a regular non-symlink file"
 check_hash "$REPO/rust-toolchain" "$RUST_TOOLCHAIN_SHA256" "challenge rust-toolchain"
 
-NONCES_32="$SCRIPT_DIR/tests/fixtures/01c019d-694-693-nonces.txt"
-PARITY_32="$SCRIPT_DIR/tests/fixtures/01c019d-694-693-parity.tsv"
-MANIFEST_32="$SCRIPT_DIR/tests/fixtures/01c019d-694-693-parity.manifest.json"
-NONCES_256="$SCRIPT_DIR/tests/fixtures/01c019d-694-693-p3-nonces-256.txt"
+NONCES_32="$SCRIPT_DIR/tests/fixtures/7eae186-694-693-nonces.txt"
+PARITY_32="$SCRIPT_DIR/tests/fixtures/7eae186-694-693-parity.tsv"
+MANIFEST_32="$SCRIPT_DIR/tests/fixtures/7eae186-694-693-parity.manifest.json"
+NONCES_256="$SCRIPT_DIR/tests/fixtures/7eae186-694-693-p3-nonces-256.txt"
 check_hash "$NONCES_32" "$NONCES_SHA256" "sealed nonce fixture"
 check_hash "$PARITY_32" "$PARITY_SHA256" "sealed parity fixture"
 check_hash "$MANIFEST_32" "$MANIFEST_SHA256" "sealed parity manifest"
@@ -1034,11 +1047,11 @@ hostname = os.uname().nodename
 try: hostname.encode("ascii")
 except UnicodeEncodeError: raise SystemExit(2)
 if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}", hostname) is None: raise SystemExit(2)
-machine_sha = hashlib.sha256(b"MC-522-machine-id-v1\0" + machine_id.encode("ascii")).hexdigest()
-hostname_sha = hashlib.sha256(b"MC-522-hostname-v1\0" + hostname.encode("ascii")).hexdigest()
-fingerprint = hashlib.sha256(b"MC-522-physical-host-v1\0" + machine_id.encode("ascii") + b"\0" + hostname.encode("ascii")).hexdigest()
+machine_sha = hashlib.sha256(b"Q1263-machine-id-v1\0" + machine_id.encode("ascii")).hexdigest()
+hostname_sha = hashlib.sha256(b"Q1263-hostname-v1\0" + hostname.encode("ascii")).hexdigest()
+fingerprint = hashlib.sha256(b"Q1263-physical-host-v1\0" + machine_id.encode("ascii") + b"\0" + hostname.encode("ascii")).hexdigest()
 document = {
-    "method": "linux-machine-id-hostname-sha256-v1",
+    "method": "q1263-linux-machine-id-hostname-sha256-v1",
     "machine_id_sha256": machine_sha,
     "hostname_sha256": hostname_sha,
     "fingerprint_sha256": fingerprint,
@@ -1456,8 +1469,8 @@ authorized_overlays = {
     "challenge": {
         "Cargo.toml": "2d58635bb729a3bb7e04cf1cf4ce1fda28096b98dcc23754520c645d32290b8a",
         "Cargo.lock": "a898022e584c7bba293bc5c459c7a02bcd88c498e9b2013c1498ee66df5ab7e2",
-        "src/bin/pingpong_filter.rs": "21ba315bb1ed39541a10008ecdd1b7d8878110342159e8b4186f46ed30d56bae",
-        "src/bin/pingpong_binding.rs": "fe347482467f03b6fc4cfea041926b4c71ee23ab0aa434c4cfb3bcbfb05c428e",
+        "src/bin/pingpong_filter.rs": "081577fd1aa4df8cba97998d115b30383337724d2b11794abb460c2851658c90",
+        "src/bin/pingpong_binding.rs": "641fa1c1692c6990b09e806c85924d16bba1d343d2bbeba091a5b2e2b910d922",
         "src/bin/eval_circuit.rs": "f9b8837c0e251b5531d3b0aa4838748fe64e16577f56ffffbf28412454917ebf",
         "src/bin/pingpong_eval_runtime.rs": "0f984c23d9a3fc8b154fcce8cf69d052f60560f2bf3b2092cd2b1649f4acc743",
     },
@@ -1768,7 +1781,8 @@ if [ "$QUALIFY_ONLY" -eq 0 ]; then
 import datetime, hashlib, json, os, re, stat, sys
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
-(path, source_commit, source_tree, prefilter_commit, prefilter_tree,
+(path, source_commit, source_tree, source_parent_commit, source_parent_tree,
+ candidate_nonce, authority_namespace, ops_name, checkpoint_name, prefilter_commit, prefilter_tree,
  ops_sha, checkpoint_sha, population_sha, rust_toolchain_sha, challenge_manifest_sha,
  prefilter_manifest_sha, p4_instance, current_machine_sha, current_host_fingerprint, output_name) = sys.argv[1:]
 before = os.lstat(path)
@@ -1803,7 +1817,8 @@ def exact_keys(value, keys):
 def is_sha(value): return type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 def is_absolute(value): return type(value) is str and os.path.isabs(value) and not any(c in value for c in "\r\n\0")
 top_keys = {
-    "schema", "terminal", "decision", "source_commit", "source_tree", "prefilter_commit", "prefilter_tree",
+    "schema", "terminal", "decision", "source_commit", "source_tree", "source_parent_commit", "source_parent_tree",
+    "candidate_nonce", "authority_namespace", "prefilter_commit", "prefilter_tree",
     "geometry", "arithmetic", "ops", "checkpoint", "binaries", "runtime_build", "range",
     "started_utc", "finished_utc", "started_zurich", "finished_zurich", "utc_calendar_date", "zurich_calendar_date",
     "utc_calendar_dates", "zurich_calendar_dates", "elapsed_seconds", "provider", "instance", "authorized_spend_cap_usd",
@@ -1813,8 +1828,10 @@ top_keys = {
 }
 exact_keys(document, top_keys)
 expected = {
-    "schema": "pingpong-hunt-p3-receipt-v1", "terminal": "P3_DEVICE_PARITY_QUALIFIED", "decision": "ADMIT_P4",
+    "schema": "pingpong-hunt-p3-receipt-v2", "terminal": "P3_DEVICE_PARITY_QUALIFIED", "decision": "ADMIT_P4",
     "source_commit": source_commit, "source_tree": source_tree,
+    "source_parent_commit": source_parent_commit, "source_parent_tree": source_parent_tree,
+    "candidate_nonce": int(candidate_nonce), "authority_namespace": authority_namespace,
     "prefilter_commit": prefilter_commit, "prefilter_tree": prefilter_tree,
     "range": None,
     "screen_performed": False, "screen_is_validator": False, "qualification_is_validator": False,
@@ -1832,21 +1849,21 @@ for key in ("provider", "instance"):
 if document["instance"] == p4_instance: raise SystemExit(2)
 physical = document.get("physical_host")
 exact_keys(physical, {"method", "gpu_uuid", "machine_id_sha256", "hostname_sha256", "fingerprint_sha256"})
-if physical["method"] != "linux-machine-id-hostname-sha256-v1" or type(physical["gpu_uuid"]) is not str or re.fullmatch(r"GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", physical["gpu_uuid"]) is None: raise SystemExit(2)
+if physical["method"] != "q1263-linux-machine-id-hostname-sha256-v1" or type(physical["gpu_uuid"]) is not str or re.fullmatch(r"GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", physical["gpu_uuid"]) is None: raise SystemExit(2)
 if any(not is_sha(physical[key]) for key in ("machine_id_sha256", "hostname_sha256", "fingerprint_sha256")): raise SystemExit(2)
 if physical["machine_id_sha256"] == current_machine_sha or physical["fingerprint_sha256"] == current_host_fingerprint: raise SystemExit(2)
 try: spend = Decimal(document.get("authorized_spend_cap_usd"))
 except (InvalidOperation, TypeError): raise SystemExit(2)
 spend_text = document.get("authorized_spend_cap_usd")
 if type(spend_text) is not str or re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.[0-9]{1,2})?", spend_text) is None or ("." in spend_text and spend_text.endswith("0")) or spend > Decimal("5"): raise SystemExit(2)
-if document.get("geometry") != {"rounds_div": 694, "rounds_mul": 693, "qubits": 1266} or any(type(value) is not int for value in document["geometry"].values()): raise SystemExit(2)
+if document.get("geometry") != {"rounds_div": 694, "rounds_mul": 693, "qubits": 1263} or any(type(value) is not int for value in document["geometry"].values()): raise SystemExit(2)
 if document.get("arithmetic") != {"fold_div": 54, "fold_mul": 53, "endpoint_div": 54, "endpoint_mul": 53, "round1": 58, "seed": 66} or any(type(value) is not int for value in document["arithmetic"].values()): raise SystemExit(2)
 ops = document.get("ops")
-exact_keys(ops, {"path", "sha256", "size", "count"})
-if not is_absolute(ops["path"]) or ops["sha256"] != ops_sha or type(ops["size"]) is not int or ops["size"] != 45761654 or type(ops["count"]) is not int or ops["count"] != 12550038: raise SystemExit(2)
+exact_keys(ops, {"name", "path", "sha256", "size", "count"})
+if ops["name"] != ops_name or not is_absolute(ops["path"]) or ops["sha256"] != ops_sha or type(ops["size"]) is not int or ops["size"] != 45761654 or type(ops["count"]) is not int or ops["count"] != 12550038: raise SystemExit(2)
 checkpoint = document.get("checkpoint")
-exact_keys(checkpoint, {"path", "sha256", "size", "schema"})
-if not is_absolute(checkpoint["path"]) or checkpoint["sha256"] != checkpoint_sha or type(checkpoint["size"]) is not int or checkpoint["size"] != 8086 or checkpoint["schema"] != "PPFSCKP2": raise SystemExit(2)
+exact_keys(checkpoint, {"name", "path", "sha256", "size", "schema"})
+if checkpoint["name"] != checkpoint_name or not is_absolute(checkpoint["path"]) or checkpoint["sha256"] != checkpoint_sha or type(checkpoint["size"]) is not int or checkpoint["size"] != 8086 or checkpoint["schema"] != "PPFSCKP2": raise SystemExit(2)
 binaries = document.get("binaries")
 exact_keys(binaries, {"pingpong_filter", "pingpong_gpu"})
 exact_keys(binaries["pingpong_filter"], {"path", "sha256", "origin"})
@@ -1855,7 +1872,7 @@ if binaries["pingpong_filter"]["path"] != "private-cargo-target/release/pingpong
 if binaries["pingpong_gpu"]["path"] != "private-gpu-build/sm_89/pingpong_gpu" or binaries["pingpong_gpu"]["origin"] != "fresh_private_cuda_build" or binaries["pingpong_gpu"]["architecture"] != "sm_89" or not is_sha(binaries["pingpong_gpu"]["sha256"]): raise SystemExit(2)
 population = document.get("parity_population")
 exact_keys(population, {"path", "count", "sha256", "cpu_rows_sha256", "gpu_rows_sha256"})
-if population["path"] != "tests/fixtures/01c019d-694-693-p3-nonces-256.txt": raise SystemExit(2)
+if population["path"] != "tests/fixtures/7eae186-694-693-p3-nonces-256.txt": raise SystemExit(2)
 if type(population.get("count")) is not int or population["count"] != 256: raise SystemExit(2)
 if population.get("sha256") != population_sha: raise SystemExit(2)
 cpu_sha = population.get("cpu_rows_sha256")
@@ -1897,8 +1914,8 @@ exact_keys(prefilter_snapshot, {"commit", "tree", "manifest_sha256", "overlays",
 expected_overlays = {
     "Cargo.toml": "2d58635bb729a3bb7e04cf1cf4ce1fda28096b98dcc23754520c645d32290b8a",
     "Cargo.lock": "a898022e584c7bba293bc5c459c7a02bcd88c498e9b2013c1498ee66df5ab7e2",
-    "src/bin/pingpong_filter.rs": "21ba315bb1ed39541a10008ecdd1b7d8878110342159e8b4186f46ed30d56bae",
-    "src/bin/pingpong_binding.rs": "fe347482467f03b6fc4cfea041926b4c71ee23ab0aa434c4cfb3bcbfb05c428e",
+    "src/bin/pingpong_filter.rs": "081577fd1aa4df8cba97998d115b30383337724d2b11794abb460c2851658c90",
+    "src/bin/pingpong_binding.rs": "641fa1c1692c6990b09e806c85924d16bba1d343d2bbeba091a5b2e2b910d922",
     "src/bin/eval_circuit.rs": "f9b8837c0e251b5531d3b0aa4838748fe64e16577f56ffffbf28412454917ebf",
     "src/bin/pingpong_eval_runtime.rs": "0f984c23d9a3fc8b154fcce8cf69d052f60560f2bf3b2092cd2b1649f4acc743",
 }
@@ -1945,7 +1962,7 @@ with open(output_name, "x", encoding="ascii", newline="\n") as output:
   verify_p3_receipt() {
     p3_verify_label=$1
     p3_verify_identity=$2
-    run_tracked "$W/$p3_verify_label.out" "$W/$p3_verify_label.err" - "${EXACT_ENV[@]}" "$CORE_PYTHON" -I -c "$P3_VERIFY_CODE" "$P3_RECEIPT" "$SOURCE_COMMIT" "$SOURCE_TREE" "$PREFILTER_COMMIT" "$PREFILTER_TREE" "$OPS_SHA256" "$CHECKPOINT_SHA256" "$P3_NONCES_SHA256" "$RUST_TOOLCHAIN_SHA256" "$CHALLENGE_SOURCE_MANIFEST_SHA256" "$PREFILTER_SOURCE_MANIFEST_SHA256" "$INSTANCE" "$HOST_MACHINE_ID_SHA256" "$HOST_FINGERPRINT_SHA256" "$p3_verify_identity" || die "--p3-receipt failed strict qualification verification"
+    run_tracked "$W/$p3_verify_label.out" "$W/$p3_verify_label.err" - "${EXACT_ENV[@]}" "$CORE_PYTHON" -I -c "$P3_VERIFY_CODE" "$P3_RECEIPT" "$SOURCE_COMMIT" "$SOURCE_TREE" "$SOURCE_PARENT_COMMIT" "$SOURCE_PARENT_TREE" "$CANDIDATE_NONCE" "$AUTHORITY_NAMESPACE" "$OPS_NAME" "$CHECKPOINT_NAME" "$PREFILTER_COMMIT" "$PREFILTER_TREE" "$OPS_SHA256" "$CHECKPOINT_SHA256" "$P3_NONCES_SHA256" "$RUST_TOOLCHAIN_SHA256" "$CHALLENGE_SOURCE_MANIFEST_SHA256" "$PREFILTER_SOURCE_MANIFEST_SHA256" "$INSTANCE" "$HOST_MACHINE_ID_SHA256" "$HOST_FINGERPRINT_SHA256" "$p3_verify_identity" || die "--p3-receipt failed strict qualification verification"
     [ ! -s "$W/$p3_verify_label.out" ] && [ ! -s "$W/$p3_verify_label.err" ] || die "--p3-receipt verification emitted unexpected output"
   }
   verify_p3_receipt p3-verify "$W/p3.identity"
@@ -2489,6 +2506,7 @@ PROGRESS_RESUME_CODE='
 import hashlib, json, os, re, stat, sys
 
 (progress, lock_identity, state_name, survivors_name, instances_name, source_commit, source_tree,
+ source_parent_commit, source_parent_tree, candidate_nonce, authority_namespace, ops_name, checkpoint_name,
  prefilter_commit, prefilter_tree, ops_sha, checkpoint_sha, p3_sha, p3_instance,
  p3_gpu_uuid, p3_machine_sha, p3_host_fingerprint,
  cpu_sha, gpu_sha, spend_cap, start_text, count_text, chunk_max_text) = sys.argv[1:]
@@ -2574,15 +2592,21 @@ acks_dir = os.path.join(progress, "acks")
 bundles_dir = os.path.join(progress, "bundles")
 postrun_dir = os.path.join(progress, "postrun")
 expected_manifest = {
-    "schema": "pingpong-p4-progress-manifest-v1",
-    "protocol_domain": "MC-522-LEAD-A-P4-v1",
+    "schema": "pingpong-p4-progress-manifest-v2",
+    "protocol_domain": "Q1263-candidate-7eae186-official-parent-64f9aaa-nonce-1200595782693-P4-v1",
     "source_commit": source_commit,
     "source_tree": source_tree,
+    "source_parent_commit": source_parent_commit,
+    "source_parent_tree": source_parent_tree,
+    "candidate_nonce": int(candidate_nonce),
+    "authority_namespace": authority_namespace,
     "prefilter_commit": prefilter_commit,
     "prefilter_tree": prefilter_tree,
+    "ops_name": ops_name,
     "ops_sha256": ops_sha,
+    "checkpoint_name": checkpoint_name,
     "checkpoint_sha256": checkpoint_sha,
-    "geometry": {"rounds_div": 694, "rounds_mul": 693, "qubits": 1266},
+    "geometry": {"rounds_div": 694, "rounds_mul": 693, "qubits": 1263},
     "qualification": {
         "p3_receipt_sha256": p3_sha, "p3_instance": p3_instance,
         "p3_gpu_uuid": p3_gpu_uuid, "p3_machine_id_sha256": p3_machine_sha,
@@ -2603,7 +2627,7 @@ expected_manifest = {
         ],
     },
     "authorized_spend_cap_usd": spend_cap,
-    "sampling": {"domain": "MC-522-P4-postrun-v1", "count": 64},
+    "sampling": {"domain": "Q1263-candidate-7eae186-official-parent-64f9aaa-nonce-1200595782693-P4-postrun-v1", "count": 64},
     "ack_required_before_next_chunk": True,
     "screen_is_validator": False,
     "submit": "CLOSED",
@@ -2695,7 +2719,7 @@ for index, filename in enumerate(chunk_names):
     })
     expected_fixed = {
         "schema": "pingpong-p4-chunk-receipt-v1", "terminal": "P4_CHUNK_SCREEN_COMPLETE",
-        "protocol": "MC-522-LEAD-A-P4-v1", "manifest_sha256": manifest_sha,
+        "protocol": "Q1263-candidate-7eae186-official-parent-64f9aaa-nonce-1200595782693-P4-v1", "manifest_sha256": manifest_sha,
         "screen_is_validator": False, "submit": "CLOSED", "no_submit_ack": "yes",
     }
     if any(document.get(key) != value or type(document.get(key)) is not type(value) for key, value in expected_fixed.items()): raise SystemExit(2)
@@ -2718,7 +2742,7 @@ for index, filename in enumerate(chunk_names):
     if document["instance"] == p3_instance: raise SystemExit(2)
     physical = document["physical_host"]
     exact_keys(physical, {"method", "gpu_uuid", "machine_id_sha256", "hostname_sha256", "fingerprint_sha256"})
-    if physical["method"] != "linux-machine-id-hostname-sha256-v1" or type(physical["gpu_uuid"]) is not str or re.fullmatch(r"GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", physical["gpu_uuid"]) is None: raise SystemExit(2)
+    if physical["method"] != "q1263-linux-machine-id-hostname-sha256-v1" or type(physical["gpu_uuid"]) is not str or re.fullmatch(r"GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", physical["gpu_uuid"]) is None: raise SystemExit(2)
     if any(not is_sha(physical[key]) for key in ("machine_id_sha256", "hostname_sha256", "fingerprint_sha256")): raise SystemExit(2)
     if physical["gpu_uuid"] == p3_gpu_uuid or physical["machine_id_sha256"] == p3_machine_sha or physical["fingerprint_sha256"] == p3_host_fingerprint: raise SystemExit(2)
     for key in ("started_utc", "finished_utc"):
@@ -2805,7 +2829,7 @@ physical_data = open(physical_name, "rb").read()
 try: physical = json.loads(physical_data.decode("ascii"))
 except (UnicodeDecodeError, json.JSONDecodeError): raise SystemExit(2)
 if physical_data != (json.dumps(physical, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("ascii") or type(physical) is not dict or set(physical) != {"method", "gpu_uuid", "machine_id_sha256", "hostname_sha256", "fingerprint_sha256"}: raise SystemExit(2)
-if physical["method"] != "linux-machine-id-hostname-sha256-v1" or re.fullmatch(r"GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", physical["gpu_uuid"]) is None or any(re.fullmatch(r"[0-9a-f]{64}", physical[key]) is None for key in ("machine_id_sha256", "hostname_sha256", "fingerprint_sha256")): raise SystemExit(2)
+if physical["method"] != "q1263-linux-machine-id-hostname-sha256-v1" or re.fullmatch(r"GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", physical["gpu_uuid"]) is None or any(re.fullmatch(r"[0-9a-f]{64}", physical[key]) is None for key in ("machine_id_sha256", "hostname_sha256", "fingerprint_sha256")): raise SystemExit(2)
 if physical["gpu_uuid"] == p3_gpu_uuid or physical["machine_id_sha256"] == p3_machine_sha or physical["fingerprint_sha256"] == p3_host_fingerprint: raise SystemExit(2)
 def hash_regular(path):
     before = os.lstat(path)
@@ -2829,7 +2853,7 @@ raw_sha = hash_regular(raw_name)
 stderr_sha = hash_regular(stderr_name)
 document = {
     "schema": "pingpong-p4-chunk-receipt-v1", "terminal": "P4_CHUNK_SCREEN_COMPLETE",
-    "protocol": "MC-522-LEAD-A-P4-v1", "manifest_sha256": manifest_sha, "index": index,
+    "protocol": "Q1263-candidate-7eae186-official-parent-64f9aaa-nonce-1200595782693-P4-v1", "manifest_sha256": manifest_sha, "index": index,
     "half_open_range": {"from": start, "to_exclusive": start + count}, "row_count": count,
     "row_count_sha256": raw_sha, "screen_stdout_sha256": raw_sha, "screen_stderr_sha256": stderr_sha,
     "survivor_count": len(survivors), "survivors": survivors,
@@ -2939,7 +2963,8 @@ resume_progress() {
   PROGRESS_INSTANCES="$W/progress-instances.$progress_serial.json"
   run_tracked "$W/progress-resume.$progress_serial.out" "$W/progress-resume.$progress_serial.err" - "${EXACT_ENV[@]}" "$CORE_PYTHON" -I -c "$PROGRESS_RESUME_CODE" \
     "$PROGRESS_DIR" "$PROGRESS_LOCK_ID" "$PROGRESS_STATE" "$PROGRESS_SURVIVORS" "$PROGRESS_INSTANCES" \
-    "$SOURCE_COMMIT" "$SOURCE_TREE" "$PREFILTER_COMMIT" "$PREFILTER_TREE" "$OPS_SHA256" "$CHECKPOINT_SHA256" \
+    "$SOURCE_COMMIT" "$SOURCE_TREE" "$SOURCE_PARENT_COMMIT" "$SOURCE_PARENT_TREE" "$CANDIDATE_NONCE" "$AUTHORITY_NAMESPACE" "$OPS_NAME" "$CHECKPOINT_NAME" \
+    "$PREFILTER_COMMIT" "$PREFILTER_TREE" "$OPS_SHA256" "$CHECKPOINT_SHA256" \
     "$P3_RECEIPT_SHA256" "$P3_INSTANCE" "$P3_GPU_UUID" "$P3_MACHINE_ID_SHA256" "$P3_HOST_FINGERPRINT_SHA256" \
     "$FLT_SHA256" "$GPU_SHA256" "$SPEND_CAP_USD" "$FROM" "$CNT" "$P4_CHUNK_MAX" || die "P4 durable progress chain is corrupt or noncanonical"
   [ ! -s "$W/progress-resume.$progress_serial.out" ] && [ ! -s "$W/progress-resume.$progress_serial.err" ] || die "P4 progress verification emitted unexpected diagnostics"
@@ -3025,7 +3050,7 @@ start = int(start_text)
 count = int(count_text)
 sample_count = int(sample_text)
 seed = (
-    "MC-522-P4-postrun-v1\n"
+    "Q1263-candidate-7eae186-official-parent-64f9aaa-nonce-1200595782693-P4-postrun-v1\n"
     f"p3_receipt_sha256={p3_sha}\n"
     f"source_commit={source_commit}\n"
     f"source_tree={source_tree}\n"
@@ -3086,7 +3111,8 @@ POSTRUN_EVIDENCE_CODE='
 import hashlib, io, json, os, signal, stat, sys, tarfile, tempfile
 def interrupted(*_): raise SystemExit(143)
 for signal_number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM): signal.signal(signal_number, interrupted)
-(progress, state_name, p3_sha, source_commit, source_tree, ops_sha, checkpoint_sha,
+(progress, state_name, p3_sha, source_commit, source_tree, source_parent_commit, source_parent_tree,
+ candidate_nonce, authority_namespace, ops_name, checkpoint_name, ops_sha, checkpoint_sha,
  start_text, count_text, sample_text, seed_name, nonces_name, cpu_name, gpu_name) = sys.argv[1:]
 final_path = os.path.join(progress, "postrun", "postrun-parity.tar")
 source_paths = {"cpu-rows.tsv": cpu_name, "gpu-rows.tsv": gpu_name, "nonces.txt": nonces_name, "seed-input.txt": seed_name}
@@ -3111,9 +3137,12 @@ def read_regular(path, sealed=False):
 contents = {name: read_regular(path) for name, path in source_paths.items()}
 files = {name: {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()} for name, data in contents.items()}
 manifest = {
-    "schema": "pingpong-p4-postrun-parity-evidence-v1", "domain": "MC-522-P4-postrun-v1",
+    "schema": "pingpong-p4-postrun-parity-evidence-v2", "domain": "Q1263-candidate-7eae186-official-parent-64f9aaa-nonce-1200595782693-P4-postrun-v1",
     "p3_receipt_sha256": p3_sha, "source_commit": source_commit, "source_tree": source_tree,
-    "ops_sha256": ops_sha, "checkpoint_sha256": checkpoint_sha,
+    "source_parent_commit": source_parent_commit, "source_parent_tree": source_parent_tree,
+    "candidate_nonce": int(candidate_nonce), "authority_namespace": authority_namespace,
+    "ops_name": ops_name, "ops_sha256": ops_sha,
+    "checkpoint_name": checkpoint_name, "checkpoint_sha256": checkpoint_sha,
     "range": {"from": int(start_text), "count": int(count_text)}, "sample_count": int(sample_text),
     "files": files, "exact_cpu_gpu_match": files["cpu-rows.tsv"]["sha256"] == files["gpu-rows.tsv"]["sha256"],
     "is_validator": False, "submit": "CLOSED", "no_submit_ack": "yes",
@@ -3192,7 +3221,7 @@ finally: os.close(descriptor)
 '
 verify_progress_lock
 run_tracked "$W/postrun-evidence.out" "$W/postrun-evidence.err" - "${EXACT_ENV[@]}" "$CORE_PYTHON" -I -c "$POSTRUN_EVIDENCE_CODE" \
-  "$PROGRESS_DIR" "$W/postrun-evidence.state.json" "$P3_RECEIPT_SHA256" "$SOURCE_COMMIT" "$SOURCE_TREE" "$OPS_SHA256" "$CHECKPOINT_SHA256" \
+  "$PROGRESS_DIR" "$W/postrun-evidence.state.json" "$P3_RECEIPT_SHA256" "$SOURCE_COMMIT" "$SOURCE_TREE" "$SOURCE_PARENT_COMMIT" "$SOURCE_PARENT_TREE" "$CANDIDATE_NONCE" "$AUTHORITY_NAMESPACE" "$OPS_NAME" "$CHECKPOINT_NAME" "$OPS_SHA256" "$CHECKPOINT_SHA256" \
   "$FROM" "$CNT" "$P4_SAMPLE_EFFECTIVE" "$W/postrun-seed.txt" "$W/postrun-nonces.txt" "$W/postrun-cpu.actual" "$W/postrun-gpu.actual" || die "failed to publish immutable P4 post-run parity evidence"
 [ ! -s "$W/postrun-evidence.out" ] && [ ! -s "$W/postrun-evidence.err" ] || die "P4 post-run evidence publication emitted unexpected diagnostics"
 verify_progress_lock
@@ -3260,7 +3289,7 @@ timestamp, commit, avg_t, avg_cliff, qubits, n_ops, correct, note = fields
 patterns = (
     (timestamp, r"[0-9]{1,20}"), (commit, r"(?:[0-9a-f]{7,40}|nogit)"),
     (avg_t, r"[0-9]+\.[0-9]{3}"), (avg_cliff, r"[0-9]+\.[0-9]{3}"),
-    (qubits, r"1266"), (n_ops, r"12550038"), (correct, r"(?:OK|FAIL)"),
+    (qubits, r"1263"), (n_ops, r"12550038"), (correct, r"(?:OK|FAIL)"),
 )
 if any(re.fullmatch(pattern, value) is None for value, pattern in patterns): raise SystemExit(2)
 prefix = f"pingpong-hunt-{nonce}"
@@ -3377,7 +3406,7 @@ def parse_producer(data):
     for tool in tools.values():
         if type(tool) is not dict or set(tool) != {"logical_path", "resolved_path", "sha256", "version"} or not os.path.isabs(tool["logical_path"]) or not os.path.isabs(tool["resolved_path"]) or not is_sha(tool["sha256"]) or type(tool["version"]) is not str or not tool["version"] or len(tool["version"].encode()) > 4096: raise SystemExit(2)
     physical = producer["physical_host"]
-    if type(physical) is not dict or set(physical) != {"method", "gpu_uuid", "machine_id_sha256", "hostname_sha256", "fingerprint_sha256"} or physical["method"] != "linux-machine-id-hostname-sha256-v1": raise SystemExit(2)
+    if type(physical) is not dict or set(physical) != {"method", "gpu_uuid", "machine_id_sha256", "hostname_sha256", "fingerprint_sha256"} or physical["method"] != "q1263-linux-machine-id-hostname-sha256-v1": raise SystemExit(2)
     if type(physical["gpu_uuid"]) is not str or re.fullmatch(r"GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", physical["gpu_uuid"]) is None or any(not is_sha(physical[key]) for key in ("machine_id_sha256", "hostname_sha256", "fingerprint_sha256")): raise SystemExit(2)
     if physical["gpu_uuid"] == p3_gpu_uuid or physical["machine_id_sha256"] == p3_machine_sha or physical["fingerprint_sha256"] == p3_host_fingerprint: raise SystemExit(2)
     return producer
@@ -3434,7 +3463,7 @@ def verify_archive(path):
     except UnicodeDecodeError: raise SystemExit(2)
     if len(ledger_fields) != 8: raise SystemExit(2)
     timestamp, commit, avg_t, avg_cliff, qubits, n_ops, correct, note = ledger_fields
-    if re.fullmatch(r"[0-9]{1,20}", timestamp) is None or re.fullmatch(r"(?:[0-9a-f]{7,40}|nogit)", commit) is None or avg_t != trusted[4] or re.fullmatch(r"[0-9]+\.[0-9]{3}", avg_cliff) is None or qubits != "1266" or n_ops != "12550038" or correct != trusted[5]: raise SystemExit(2)
+    if re.fullmatch(r"[0-9]{1,20}", timestamp) is None or re.fullmatch(r"(?:[0-9a-f]{7,40}|nogit)", commit) is None or avg_t != trusted[4] or re.fullmatch(r"[0-9]+\.[0-9]{3}", avg_cliff) is None or qubits != "1263" or n_ops != "12550038" or correct != trusted[5]: raise SystemExit(2)
     prefix = f"pingpong-hunt-{nonce}"
     if (correct == "OK" and note != prefix) or (correct == "FAIL" and (not note.startswith(prefix + " | ") or len(note) <= len(prefix) + 3)): raise SystemExit(2)
     return bundle_sha, trusted_line
@@ -3572,7 +3601,7 @@ else: raise SystemExit(2)
     triple=$(awk -F '\t' 'NR == 1 {print $2 "/" $3 "/" $4}' "$confirm_dir/trusted.tsv")
     if [ "$triple" = "0/0/0" ]; then
       avg_t=$(awk -F '\t' 'NR == 1 {print $5}' "$confirm_dir/trusted.tsv")
-      printf 'ISLAND %s q=1266 T=%s (trusted local evaluator confirmation; submit=CLOSED)\n' "$nonce" "$avg_t"
+      printf 'ISLAND %s q=1263 T=%s (trusted local evaluator confirmation; submit=CLOSED)\n' "$nonce" "$avg_t"
     fi
   done < "$W/order.txt"
 fi
@@ -3626,7 +3655,7 @@ if [ "$QUALIFY_ONLY" -eq 0 ]; then
 
   verify_progress_lock
   run_tracked "$W/postrun-final-verify.out" "$W/postrun-final-verify.err" - "${EXACT_ENV[@]}" "$CORE_PYTHON" -I -c "$POSTRUN_EVIDENCE_CODE" \
-    "$PROGRESS_DIR" "$W/postrun-final.state.json" "$P3_RECEIPT_SHA256" "$SOURCE_COMMIT" "$SOURCE_TREE" "$OPS_SHA256" "$CHECKPOINT_SHA256" \
+    "$PROGRESS_DIR" "$W/postrun-final.state.json" "$P3_RECEIPT_SHA256" "$SOURCE_COMMIT" "$SOURCE_TREE" "$SOURCE_PARENT_COMMIT" "$SOURCE_PARENT_TREE" "$CANDIDATE_NONCE" "$AUTHORITY_NAMESPACE" "$OPS_NAME" "$CHECKPOINT_NAME" "$OPS_SHA256" "$CHECKPOINT_SHA256" \
     "$FROM" "$CNT" "$P4_SAMPLE_EFFECTIVE" "$W/postrun-seed.txt" "$W/postrun-nonces.txt" "$W/postrun-cpu.actual" "$W/postrun-gpu.actual" || die "P4 post-run parity evidence drifted before final receipt publication"
   [ ! -s "$W/postrun-final-verify.out" ] && [ ! -s "$W/postrun-final-verify.err" ] || die "P4 post-run final verification emitted unexpected diagnostics"
   [ "$(hash_file "$W/postrun-final.state.json")" = "$P4_POSTRUN_STATE_SHA256" ] || die "P4 post-run parity evidence identity drifted before final receipt publication"
@@ -3652,8 +3681,9 @@ pairs = list(zip(arguments[::2], arguments[1::2]))
 if any(not key.startswith("--") for key, _ in pairs) or len({key for key, _ in pairs}) != len(pairs): raise SystemExit(2)
 p = {key[2:].replace("-", "_"): value for key, value in pairs}
 required = {
-    "path", "identity_name", "mode", "source_commit", "source_tree", "prefilter_commit", "prefilter_tree",
-    "ops_path", "ops_sha", "checkpoint_path", "checkpoint_sha", "cpu_path", "cpu_sha", "gpu_path", "gpu_sha",
+    "path", "identity_name", "mode", "source_commit", "source_tree", "source_parent_commit", "source_parent_tree",
+    "candidate_nonce", "authority_namespace", "prefilter_commit", "prefilter_tree",
+    "ops_name", "ops_path", "ops_sha", "checkpoint_name", "checkpoint_path", "checkpoint_sha", "cpu_path", "cpu_sha", "gpu_path", "gpu_sha",
     "build_path", "build_sha", "eval_path", "eval_sha", "cargo_stdout_sha", "cargo_stderr_sha",
     "gpu_stdout_sha", "gpu_stderr_sha", "gpu_sass_sha", "rust_toolchain", "rust_channel", "rust_toolchain_sha",
     "rust_sysroot", "rust_host", "bounded_path", "cargo_home", "rustup_home", "cuda_visible", "nvidia_visible", "cuda_order",
@@ -3729,7 +3759,7 @@ if type(device) is not dict or set(device) != {"index", "name", "sms", "architec
 if type(device["index"]) is not int or device["index"] != 0 or type(device["sms"]) is not int or device["sms"] != 128 or type(device["name"]) is not str or device["name"] != "NVIDIA GeForce RTX 4090" or type(device["architecture"]) is not str or device["architecture"] != "sm_89" or type(device["gpu_uuid"]) is not str or re.fullmatch(r"GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", device["gpu_uuid"]) is None: raise SystemExit(2)
 physical_host = strict_json(read_bound(p["physical_host_name"], p["physical_host_sha"], 64 * 1024))
 if type(physical_host) is not dict or set(physical_host) != {"method", "gpu_uuid", "machine_id_sha256", "hostname_sha256", "fingerprint_sha256"}: raise SystemExit(2)
-if physical_host["method"] != "linux-machine-id-hostname-sha256-v1" or physical_host["gpu_uuid"] != device["gpu_uuid"] or any(type(physical_host[name]) is not str or re.fullmatch(r"[0-9a-f]{64}", physical_host[name]) is None for name in ("machine_id_sha256", "hostname_sha256", "fingerprint_sha256")): raise SystemExit(2)
+if physical_host["method"] != "q1263-linux-machine-id-hostname-sha256-v1" or physical_host["gpu_uuid"] != device["gpu_uuid"] or any(type(physical_host[name]) is not str or re.fullmatch(r"[0-9a-f]{64}", physical_host[name]) is None for name in ("machine_id_sha256", "hostname_sha256", "fingerprint_sha256")): raise SystemExit(2)
 trusted = []
 def validate_trusted_fields(fields, expected_nonce=None):
     if len(fields) != 8: raise SystemExit(2)
@@ -3797,7 +3827,7 @@ def producer_from_bundle(bundle_path, expected_bundle_sha, expected_nonce):
     for tool in tools.values():
         if type(tool) is not dict or set(tool) != {"logical_path", "resolved_path", "sha256", "version"} or not os.path.isabs(tool["logical_path"]) or not os.path.isabs(tool["resolved_path"]) or not is_sha(tool["sha256"]) or type(tool["version"]) is not str or not tool["version"]: raise SystemExit(2)
     physical = producer["physical_host"]
-    if type(physical) is not dict or set(physical) != {"method", "gpu_uuid", "machine_id_sha256", "hostname_sha256", "fingerprint_sha256"} or physical.get("method") != "linux-machine-id-hostname-sha256-v1": raise SystemExit(2)
+    if type(physical) is not dict or set(physical) != {"method", "gpu_uuid", "machine_id_sha256", "hostname_sha256", "fingerprint_sha256"} or physical.get("method") != "q1263-linux-machine-id-hostname-sha256-v1": raise SystemExit(2)
     if re.fullmatch(r"GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", physical.get("gpu_uuid", "")) is None or any(not is_sha(physical.get(name)) for name in ("machine_id_sha256", "hostname_sha256", "fingerprint_sha256")): raise SystemExit(2)
     if physical["gpu_uuid"] == p["p3_gpu_uuid"] or physical["machine_id_sha256"] == p["p3_machine_sha"] or physical["fingerprint_sha256"] == p["p3_host_fingerprint"]: raise SystemExit(2)
     try: trusted_row = trusted_row_data.decode("ascii")
@@ -3840,7 +3870,7 @@ def producer_from_bundle(bundle_path, expected_bundle_sha, expected_nonce):
     except UnicodeDecodeError: raise SystemExit(2)
     if len(ledger_fields) != 8: raise SystemExit(2)
     timestamp, commit, ledger_avg, avg_cliff, qubits, n_ops, correct, note = ledger_fields
-    if re.fullmatch(r"[0-9]{1,20}", timestamp) is None or re.fullmatch(r"(?:[0-9a-f]{7,40}|nogit)", commit) is None or ledger_avg != trusted_avg or re.fullmatch(r"[0-9]+\.[0-9]{3}", avg_cliff) is None or qubits != "1266" or n_ops != "12550038" or correct != trusted_status: raise SystemExit(2)
+    if re.fullmatch(r"[0-9]{1,20}", timestamp) is None or re.fullmatch(r"(?:[0-9a-f]{7,40}|nogit)", commit) is None or ledger_avg != trusted_avg or re.fullmatch(r"[0-9]+\.[0-9]{3}", avg_cliff) is None or qubits != "1263" or n_ops != "12550038" or correct != trusted_status: raise SystemExit(2)
     prefix = f"pingpong-hunt-{expected_nonce}"
     if (correct == "OK" and note != prefix) or (correct == "FAIL" and (not note.startswith(prefix + " | ") or len(note) <= len(prefix) + 3)): raise SystemExit(2)
     if worker_provider == p["provider"] and worker_instance == p["instance"] and producer["physical_host"] != physical_host: raise SystemExit(2)
@@ -3906,7 +3936,8 @@ if not mode_p3:
     except UnicodeDecodeError: raise SystemExit(2)
     expected_p3_identity = " ".join((p["p3_sha"], p["p3_cpu_sha"], p["p3_gpu_sha"], p["p3_provider"], p["p3_instance"], p["p3_gpu_uuid"], p["p3_machine_sha"], p["p3_host_fingerprint"]))
     if p3_identity_fields != [expected_p3_identity]: raise SystemExit(2)
-    if type(p3_document) is not dict or p3_document.get("schema") != "pingpong-hunt-p3-receipt-v1" or p3_document.get("terminal") != "P3_DEVICE_PARITY_QUALIFIED" or p3_document.get("decision") != "ADMIT_P4" or p3_document.get("source_commit") != p["source_commit"] or p3_document.get("source_tree") != p["source_tree"] or p3_document.get("prefilter_commit") != p["prefilter_commit"] or p3_document.get("prefilter_tree") != p["prefilter_tree"] or p3_document.get("provider") != p["p3_provider"] or p3_document.get("instance") != p["p3_instance"]: raise SystemExit(2)
+    if type(p3_document) is not dict or p3_document.get("schema") != "pingpong-hunt-p3-receipt-v2" or p3_document.get("terminal") != "P3_DEVICE_PARITY_QUALIFIED" or p3_document.get("decision") != "ADMIT_P4" or p3_document.get("source_commit") != p["source_commit"] or p3_document.get("source_tree") != p["source_tree"] or p3_document.get("source_parent_commit") != p["source_parent_commit"] or p3_document.get("source_parent_tree") != p["source_parent_tree"] or p3_document.get("candidate_nonce") != int(p["candidate_nonce"]) or p3_document.get("authority_namespace") != p["authority_namespace"] or p3_document.get("prefilter_commit") != p["prefilter_commit"] or p3_document.get("prefilter_tree") != p["prefilter_tree"] or p3_document.get("provider") != p["p3_provider"] or p3_document.get("instance") != p["p3_instance"]: raise SystemExit(2)
+    if p3_document.get("ops", {}).get("name") != p["ops_name"] or p3_document.get("checkpoint", {}).get("name") != p["checkpoint_name"]: raise SystemExit(2)
     p3_population = p3_document.get("parity_population")
     if type(p3_population) is not dict or p3_population.get("cpu_rows_sha256") != p["p3_cpu_sha"] or p3_population.get("gpu_rows_sha256") != p["p3_gpu_sha"] or p["p3_cpu_sha"] != p["p3_gpu_sha"]: raise SystemExit(2)
     p3_physical = p3_document.get("physical_host")
@@ -3934,9 +3965,9 @@ if not mode_p3:
     manifest_data, manifest_sha = read_sealed(manifest_name)
     if manifest_sha != p["progress_manifest_sha"]: raise SystemExit(2)
     manifest = strict_json(manifest_data)
-    manifest_keys = {"schema", "protocol_domain", "source_commit", "source_tree", "prefilter_commit", "prefilter_tree", "ops_sha256", "checkpoint_sha256", "geometry", "qualification", "cpu_binary_sha256", "gpu_binary_sha256", "range", "chunking", "authorized_spend_cap_usd", "sampling", "ack_required_before_next_chunk", "screen_is_validator", "submit", "no_submit_ack"}
+    manifest_keys = {"schema", "protocol_domain", "source_commit", "source_tree", "source_parent_commit", "source_parent_tree", "candidate_nonce", "authority_namespace", "prefilter_commit", "prefilter_tree", "ops_name", "ops_sha256", "checkpoint_name", "checkpoint_sha256", "geometry", "qualification", "cpu_binary_sha256", "gpu_binary_sha256", "range", "chunking", "authorized_spend_cap_usd", "sampling", "ack_required_before_next_chunk", "screen_is_validator", "submit", "no_submit_ack"}
     if type(manifest) is not dict or set(manifest) != manifest_keys: raise SystemExit(2)
-    fixed_manifest = {"schema": "pingpong-p4-progress-manifest-v1", "protocol_domain": "MC-522-LEAD-A-P4-v1", "source_commit": p["source_commit"], "source_tree": p["source_tree"], "prefilter_commit": p["prefilter_commit"], "prefilter_tree": p["prefilter_tree"], "ops_sha256": p["ops_sha"], "checkpoint_sha256": p["checkpoint_sha"], "geometry": {"rounds_div": 694, "rounds_mul": 693, "qubits": 1266}, "qualification": {"p3_receipt_sha256": p["p3_sha"], "p3_instance": p["p3_instance"], "p3_gpu_uuid": p["p3_gpu_uuid"], "p3_machine_id_sha256": p["p3_machine_sha"], "p3_host_fingerprint_sha256": p["p3_host_fingerprint"]}, "cpu_binary_sha256": p["cpu_sha"], "gpu_binary_sha256": p["gpu_sha"], "range": {"from": int(p["start"]), "count": int(p["count"]), "to_exclusive": int(p["end"]) + 1, "to_inclusive": int(p["end"])}, "authorized_spend_cap_usd": p["spend_cap"], "sampling": {"domain": "MC-522-P4-postrun-v1", "count": 64}, "ack_required_before_next_chunk": True, "screen_is_validator": False, "submit": "CLOSED", "no_submit_ack": "yes"}
+    fixed_manifest = {"schema": "pingpong-p4-progress-manifest-v2", "protocol_domain": "Q1263-candidate-7eae186-official-parent-64f9aaa-nonce-1200595782693-P4-v1", "source_commit": p["source_commit"], "source_tree": p["source_tree"], "source_parent_commit": p["source_parent_commit"], "source_parent_tree": p["source_parent_tree"], "candidate_nonce": int(p["candidate_nonce"]), "authority_namespace": p["authority_namespace"], "prefilter_commit": p["prefilter_commit"], "prefilter_tree": p["prefilter_tree"], "ops_name": p["ops_name"], "ops_sha256": p["ops_sha"], "checkpoint_name": p["checkpoint_name"], "checkpoint_sha256": p["checkpoint_sha"], "geometry": {"rounds_div": 694, "rounds_mul": 693, "qubits": 1263}, "qualification": {"p3_receipt_sha256": p["p3_sha"], "p3_instance": p["p3_instance"], "p3_gpu_uuid": p["p3_gpu_uuid"], "p3_machine_id_sha256": p["p3_machine_sha"], "p3_host_fingerprint_sha256": p["p3_host_fingerprint"]}, "cpu_binary_sha256": p["cpu_sha"], "gpu_binary_sha256": p["gpu_sha"], "range": {"from": int(p["start"]), "count": int(p["count"]), "to_exclusive": int(p["end"]) + 1, "to_inclusive": int(p["end"])}, "authorized_spend_cap_usd": p["spend_cap"], "sampling": {"domain": "Q1263-candidate-7eae186-official-parent-64f9aaa-nonce-1200595782693-P4-postrun-v1", "count": 64}, "ack_required_before_next_chunk": True, "screen_is_validator": False, "submit": "CLOSED", "no_submit_ack": "yes"}
     if any(manifest.get(key) != value or type(manifest.get(key)) is not type(value) for key, value in fixed_manifest.items()): raise SystemExit(2)
     chunking = manifest["chunking"]
     if type(chunking) is not dict or set(chunking) != {"max_count", "chunks"} or type(chunking["max_count"]) is not int or not 1 <= chunking["max_count"] <= (1 << 23) or type(chunking["chunks"]) is not list: raise SystemExit(2)
@@ -3961,14 +3992,14 @@ if not mode_p3:
         chunk = strict_json(chunk_data)
         chunk_keys = {"schema", "terminal", "protocol", "manifest_sha256", "index", "half_open_range", "row_count", "row_count_sha256", "screen_stdout_sha256", "screen_stderr_sha256", "survivor_count", "survivors", "previous_receipt_sha256", "provider", "instance", "physical_host", "started_utc", "finished_utc", "elapsed_ns", "screen_is_validator", "submit", "no_submit_ack"}
         if type(chunk) is not dict or set(chunk) != chunk_keys: raise SystemExit(2)
-        fixed_chunk = {"schema": "pingpong-p4-chunk-receipt-v1", "terminal": "P4_CHUNK_SCREEN_COMPLETE", "protocol": "MC-522-LEAD-A-P4-v1", "manifest_sha256": manifest_sha, "index": index, "half_open_range": {"from": plan["from"], "to_exclusive": plan["to_exclusive"]}, "row_count": plan["count"], "previous_receipt_sha256": previous_sha, "screen_is_validator": False, "submit": "CLOSED", "no_submit_ack": "yes"}
+        fixed_chunk = {"schema": "pingpong-p4-chunk-receipt-v1", "terminal": "P4_CHUNK_SCREEN_COMPLETE", "protocol": "Q1263-candidate-7eae186-official-parent-64f9aaa-nonce-1200595782693-P4-v1", "manifest_sha256": manifest_sha, "index": index, "half_open_range": {"from": plan["from"], "to_exclusive": plan["to_exclusive"]}, "row_count": plan["count"], "previous_receipt_sha256": previous_sha, "screen_is_validator": False, "submit": "CLOSED", "no_submit_ack": "yes"}
         if any(chunk.get(key) != value or type(chunk.get(key)) is not type(value) for key, value in fixed_chunk.items()): raise SystemExit(2)
         if any(type(chunk[key]) is not str or re.fullmatch(r"[0-9a-f]{64}", chunk[key]) is None for key in ("row_count_sha256", "screen_stdout_sha256", "screen_stderr_sha256")) or chunk["row_count_sha256"] != chunk["screen_stdout_sha256"]: raise SystemExit(2)
         survivors = chunk["survivors"]
         if type(survivors) is not list or any(type(nonce) is not int for nonce in survivors) or survivors != sorted(set(survivors)) or any(nonce < plan["from"] or nonce >= plan["to_exclusive"] for nonce in survivors) or type(chunk["survivor_count"]) is not int or chunk["survivor_count"] != len(survivors): raise SystemExit(2)
         if type(chunk["provider"]) is not str or re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", chunk["provider"]) is None or type(chunk["instance"]) is not str or re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", chunk["instance"]) is None or chunk["instance"] == p["p3_instance"]: raise SystemExit(2)
         chunk_host = chunk["physical_host"]
-        if type(chunk_host) is not dict or set(chunk_host) != {"method", "gpu_uuid", "machine_id_sha256", "hostname_sha256", "fingerprint_sha256"} or chunk_host.get("method") != "linux-machine-id-hostname-sha256-v1" or type(chunk_host.get("gpu_uuid")) is not str or re.fullmatch(r"GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", chunk_host["gpu_uuid"]) is None or any(type(chunk_host.get(key)) is not str or re.fullmatch(r"[0-9a-f]{64}", chunk_host[key]) is None for key in ("machine_id_sha256", "hostname_sha256", "fingerprint_sha256")): raise SystemExit(2)
+        if type(chunk_host) is not dict or set(chunk_host) != {"method", "gpu_uuid", "machine_id_sha256", "hostname_sha256", "fingerprint_sha256"} or chunk_host.get("method") != "q1263-linux-machine-id-hostname-sha256-v1" or type(chunk_host.get("gpu_uuid")) is not str or re.fullmatch(r"GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", chunk_host["gpu_uuid"]) is None or any(type(chunk_host.get(key)) is not str or re.fullmatch(r"[0-9a-f]{64}", chunk_host[key]) is None for key in ("machine_id_sha256", "hostname_sha256", "fingerprint_sha256")): raise SystemExit(2)
         if chunk_host["gpu_uuid"] == p["p3_gpu_uuid"] or chunk_host["machine_id_sha256"] == p["p3_machine_sha"] or chunk_host["fingerprint_sha256"] == p["p3_host_fingerprint"]: raise SystemExit(2)
         if any(type(chunk[key]) is not str or re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", chunk[key]) is None for key in ("started_utc", "finished_utc")) or type(chunk["elapsed_ns"]) is not int or chunk["elapsed_ns"] < 0: raise SystemExit(2)
         ack_data, _ = read_sealed(os.path.join(acks_dir, expected_ack_names[index]), 1024 * 1024)
@@ -3988,7 +4019,7 @@ if not mode_p3:
     for expected_index, chunk in enumerate(chunk_instances):
         if type(chunk) is not dict or set(chunk) != {"index", "provider", "instance", "physical_host", "receipt_sha256"} or type(chunk["index"]) is not int or chunk["index"] != expected_index or type(chunk["provider"]) is not str or re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", chunk["provider"]) is None or type(chunk["instance"]) is not str or re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", chunk["instance"]) is None or chunk["instance"] == p["p3_instance"] or len(chunk["receipt_sha256"]) != 64 or any(c not in "0123456789abcdef" for c in chunk["receipt_sha256"]): raise SystemExit(2)
         chunk_host = chunk["physical_host"]
-        if type(chunk_host) is not dict or set(chunk_host) != {"method", "gpu_uuid", "machine_id_sha256", "hostname_sha256", "fingerprint_sha256"} or chunk_host["method"] != "linux-machine-id-hostname-sha256-v1": raise SystemExit(2)
+        if type(chunk_host) is not dict or set(chunk_host) != {"method", "gpu_uuid", "machine_id_sha256", "hostname_sha256", "fingerprint_sha256"} or chunk_host["method"] != "q1263-linux-machine-id-hostname-sha256-v1": raise SystemExit(2)
         if re.fullmatch(r"GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", chunk_host["gpu_uuid"]) is None or any(re.fullmatch(r"[0-9a-f]{64}", chunk_host[name]) is None for name in ("machine_id_sha256", "hostname_sha256", "fingerprint_sha256")): raise SystemExit(2)
         if chunk_host["gpu_uuid"] == p["p3_gpu_uuid"] or chunk_host["machine_id_sha256"] == p["p3_machine_sha"] or chunk_host["fingerprint_sha256"] == p["p3_host_fingerprint"]: raise SystemExit(2)
         if chunk["provider"] == p["provider"] and chunk["instance"] == p["instance"] and chunk_host != physical_host: raise SystemExit(2)
@@ -4022,7 +4053,7 @@ if not mode_p3:
             if len(postrun_contents[member.name]) != member.size: raise SystemExit(2)
     postrun_manifest = strict_json(postrun_contents["manifest.json"])
     postrun_files = {name: {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()} for name, data in postrun_contents.items() if name != "manifest.json"}
-    expected_postrun_manifest = {"schema": "pingpong-p4-postrun-parity-evidence-v1", "domain": "MC-522-P4-postrun-v1", "p3_receipt_sha256": p["p3_sha"], "source_commit": p["source_commit"], "source_tree": p["source_tree"], "ops_sha256": p["ops_sha"], "checkpoint_sha256": p["checkpoint_sha"], "range": {"from": int(p["start"]), "count": int(p["count"])}, "sample_count": int(p["postrun_sample_count"]), "files": postrun_files, "exact_cpu_gpu_match": True, "is_validator": False, "submit": "CLOSED", "no_submit_ack": "yes"}
+    expected_postrun_manifest = {"schema": "pingpong-p4-postrun-parity-evidence-v2", "domain": "Q1263-candidate-7eae186-official-parent-64f9aaa-nonce-1200595782693-P4-postrun-v1", "p3_receipt_sha256": p["p3_sha"], "source_commit": p["source_commit"], "source_tree": p["source_tree"], "source_parent_commit": p["source_parent_commit"], "source_parent_tree": p["source_parent_tree"], "candidate_nonce": int(p["candidate_nonce"]), "authority_namespace": p["authority_namespace"], "ops_name": p["ops_name"], "ops_sha256": p["ops_sha"], "checkpoint_name": p["checkpoint_name"], "checkpoint_sha256": p["checkpoint_sha"], "range": {"from": int(p["start"]), "count": int(p["count"])}, "sample_count": int(p["postrun_sample_count"]), "files": postrun_files, "exact_cpu_gpu_match": True, "is_validator": False, "submit": "CLOSED", "no_submit_ack": "yes"}
     expected_postrun_bytes = (json.dumps(expected_postrun_manifest, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("ascii")
     if postrun_contents["manifest.json"] != expected_postrun_bytes or postrun_contents["cpu-rows.tsv"] != postrun_contents["gpu-rows.tsv"]: raise SystemExit(2)
     if postrun_files["seed-input.txt"]["sha256"] != p["postrun_seed_sha"] or postrun_files["nonces.txt"]["sha256"] != p["postrun_nonces_sha"] or postrun_files["cpu-rows.tsv"]["sha256"] != p["postrun_cpu_sha"] or postrun_files["gpu-rows.tsv"]["sha256"] != p["postrun_gpu_sha"]: raise SystemExit(2)
@@ -4038,14 +4069,16 @@ if not mode_p3:
 cargo_argv = ["cargo", "build", "--release", "--locked", "--offline", "--manifest-path", "Cargo.toml", "--target-dir", "<private-workspace>/cargo-target"]
 cargo_argv += ["--bin", "pingpong_filter"] if mode_p3 else ["--bin", "build_circuit", "--bin", "eval_circuit", "--bin", "pingpong_filter"]
 document = {
-  "schema": "pingpong-hunt-p3-receipt-v1" if mode_p3 else "pingpong-hunt-p4-receipt-v1",
+  "schema": "pingpong-hunt-p3-receipt-v2" if mode_p3 else "pingpong-hunt-p4-receipt-v2",
   "terminal": "P3_DEVICE_PARITY_QUALIFIED" if mode_p3 else ("P4_ACKNOWLEDGED_SCREEN_COMPLETE_NO_SURVIVORS" if not trusted else "P4_WRAPPER_OVERLAY_LOCAL_CONFIRMATIONS_COMPLETE"),
   "source_commit": p["source_commit"], "source_tree": p["source_tree"],
+  "source_parent_commit": p["source_parent_commit"], "source_parent_tree": p["source_parent_tree"],
+  "candidate_nonce": int(p["candidate_nonce"]), "authority_namespace": p["authority_namespace"],
   "prefilter_commit": p["prefilter_commit"], "prefilter_tree": p["prefilter_tree"],
-  "geometry": {"rounds_div": 694, "rounds_mul": 693, "qubits": 1266},
+  "geometry": {"rounds_div": 694, "rounds_mul": 693, "qubits": 1263},
   "arithmetic": {"fold_div": 54, "fold_mul": 53, "endpoint_div": 54, "endpoint_mul": 53, "round1": 58, "seed": 66},
-  "ops": {"path": p["ops_path"], "sha256": p["ops_sha"], "size": 45761654, "count": 12550038},
-  "checkpoint": {"path": p["checkpoint_path"], "sha256": p["checkpoint_sha"], "size": 8086, "schema": "PPFSCKP2"},
+  "ops": {"name": p["ops_name"], "path": p["ops_path"], "sha256": p["ops_sha"], "size": 45761654, "count": 12550038},
+  "checkpoint": {"name": p["checkpoint_name"], "path": p["checkpoint_path"], "sha256": p["checkpoint_sha"], "size": 8086, "schema": "PPFSCKP2"},
   "physical_host": physical_host,
   "binaries": binaries,
   "runtime_build": {
@@ -4062,8 +4095,8 @@ document = {
         "overlays": {
           "Cargo.toml": "2d58635bb729a3bb7e04cf1cf4ce1fda28096b98dcc23754520c645d32290b8a",
           "Cargo.lock": "a898022e584c7bba293bc5c459c7a02bcd88c498e9b2013c1498ee66df5ab7e2",
-          "src/bin/pingpong_filter.rs": "21ba315bb1ed39541a10008ecdd1b7d8878110342159e8b4186f46ed30d56bae",
-          "src/bin/pingpong_binding.rs": "fe347482467f03b6fc4cfea041926b4c71ee23ab0aa434c4cfb3bcbfb05c428e",
+          "src/bin/pingpong_filter.rs": "081577fd1aa4df8cba97998d115b30383337724d2b11794abb460c2851658c90",
+          "src/bin/pingpong_binding.rs": "641fa1c1692c6990b09e806c85924d16bba1d343d2bbeba091a5b2e2b910d922",
           "src/bin/eval_circuit.rs": "f9b8837c0e251b5531d3b0aa4838748fe64e16577f56ffffbf28412454917ebf",
           "src/bin/pingpong_eval_runtime.rs": "0f984c23d9a3fc8b154fcce8cf69d052f60560f2bf3b2092cd2b1649f4acc743",
         },
@@ -4119,7 +4152,7 @@ if not mode_p3:
             "chunks": chunk_instances, "all_chunks_controller_acknowledged": True,
         },
         "postrun_parity": {
-            "domain": "MC-522-P4-postrun-v1", "sample_count": int(p["postrun_sample_count"]),
+            "domain": "Q1263-candidate-7eae186-official-parent-64f9aaa-nonce-1200595782693-P4-postrun-v1", "sample_count": int(p["postrun_sample_count"]),
             "seed_input_sha256": p["postrun_seed_sha"], "nonce_file_sha256": p["postrun_nonces_sha"],
             "cpu_rows_sha256": p["postrun_cpu_sha"], "gpu_rows_sha256": p["postrun_gpu_sha"], "exact_match": True,
             "evidence_bundle_path": p["postrun_bundle_path"], "evidence_bundle_sha256": p["postrun_bundle_sha"],
@@ -4213,10 +4246,11 @@ RECEIPT_MODE=p4
 if [ "$QUALIFY_ONLY" -eq 1 ]; then RECEIPT_MODE=p3; fi
 run_tracked "$W/receipt.out" "$W/receipt.err" - "${EXACT_ENV[@]}" "$CORE_PYTHON" -I -c "$RECEIPT_CODE" \
   --path "$RECEIPT" --identity-name "$RECEIPT_ID_READY" --mode "$RECEIPT_MODE" \
-  --source-commit "$SOURCE_COMMIT" --source-tree "$SOURCE_TREE" --prefilter-commit "$PREFILTER_COMMIT" --prefilter-tree "$PREFILTER_TREE" \
+  --source-commit "$SOURCE_COMMIT" --source-tree "$SOURCE_TREE" --source-parent-commit "$SOURCE_PARENT_COMMIT" --source-parent-tree "$SOURCE_PARENT_TREE" \
+  --candidate-nonce "$CANDIDATE_NONCE" --authority-namespace "$AUTHORITY_NAMESPACE" --prefilter-commit "$PREFILTER_COMMIT" --prefilter-tree "$PREFILTER_TREE" \
   --challenge-source-manifest-sha "$CHALLENGE_SOURCE_MANIFEST_SHA256" --prefilter-source-manifest-sha "$PREFILTER_SOURCE_MANIFEST_SHA256" --physical-host-name "$W/physical-host.json" --physical-host-sha "$PHYSICAL_HOST_FINAL_SHA256" \
   --eval-overlay-name "$W/eval-runtime-overlay.json" --eval-overlay-identity-sha "$EVAL_RUNTIME_OVERLAY_IDENTITY_SHA256" \
-  --ops-path "$OPS_BIN" --ops-sha "$OPS_SHA256" --checkpoint-path "$CHECKPOINT" --checkpoint-sha "$CHECKPOINT_SHA256" \
+  --ops-name "$OPS_NAME" --ops-path "$OPS_BIN" --ops-sha "$OPS_SHA256" --checkpoint-name "$CHECKPOINT_NAME" --checkpoint-path "$CHECKPOINT" --checkpoint-sha "$CHECKPOINT_SHA256" \
   --cpu-path private-cargo-target/release/pingpong_filter --cpu-sha "$FLT_SHA256" --gpu-path private-gpu-build/sm_89/pingpong_gpu --gpu-sha "$GPU_SHA256" \
   --build-path private-cargo-target/release/build_circuit --build-sha "$BUILD_SHA256" --eval-path private-cargo-target/release/eval_circuit --eval-sha "$EVAL_SHA256" \
   --cargo-stdout-sha "$CARGO_BUILD_STDOUT_SHA256" --cargo-stderr-sha "$CARGO_BUILD_STDERR_SHA256" --gpu-stdout-sha "$GPU_BUILD_STDOUT_SHA256" --gpu-stderr-sha "$GPU_BUILD_STDERR_SHA256" --gpu-sass-sha "$GPU_SASS_SHA256" \
@@ -4237,7 +4271,7 @@ run_tracked "$W/receipt.out" "$W/receipt.err" - "${EXACT_ENV[@]}" "$CORE_PYTHON"
   --ld-logical "$LD_COMMAND" --ld-resolved "$LD_RESOLVED" --ld-sha "$LD_TOOL_SHA256" --ld-version-name "$W/ld-version.out" --ld-version-sha "$LD_VERSION_SHA256" \
   --start "$FROM" --count "$CNT" --end "$TO" --provider "$PROVIDER" --instance "$INSTANCE" --spend-cap "$SPEND_CAP_USD" --started "$START_EPOCH" --finished "$FINISH_EPOCH" \
   --survivors "$NS" --cpu32-sha "$CPU32_SHA256" --gpu32-sha "$GPU32_SHA256" --cpu256-sha "$CPU256_SHA256" --gpu256-sha "$GPU256_SHA256" \
-  --population-path tests/fixtures/01c019d-694-693-p3-nonces-256.txt --population-sha "$P3_NONCES_SHA256" \
+  --population-path tests/fixtures/7eae186-694-693-p3-nonces-256.txt --population-sha "$P3_NONCES_SHA256" \
   --trusted-name "$W/trusted.tsv" --trusted-sha "$TRUSTED_FINAL_SHA256" --survivor-name "$W/survivors.txt" --survivor-sha "$SURVIVOR_FINAL_SHA256" --p3-path "$P3_RECEIPT" --p3-sha "$P3_RECEIPT_SHA256" --p3-identity-name "$P3_FINAL_IDENTITY_NAME" --p3-identity-sha "$P3_FINAL_IDENTITY_SHA256" --p3-provider "$P3_PROVIDER" --p3-cpu-sha "$P3_CPU_ROWS_SHA256" --p3-gpu-sha "$P3_GPU_ROWS_SHA256" \
   --progress-path "$PROGRESS_DIR" --progress-manifest-sha "$PROGRESS_MANIFEST_SHA256" --progress-tail-sha "$PROGRESS_FINAL_RECEIPT_SHA" --progress-chunk-count "$PROGRESS_CHUNK_COUNT" --progress-state-name "$PROGRESS_STATE" --progress-state-sha "$PROGRESS_FINAL_STATE_SHA256" --progress-survivors-name "$PROGRESS_SURVIVORS" --progress-survivors-sha "$PROGRESS_FINAL_SURVIVORS_SHA256" --chunk-instances-name "$PROGRESS_INSTANCES" --chunk-instances-sha "$PROGRESS_FINAL_INSTANCES_SHA256" --p3-instance "$P3_INSTANCE" --p3-gpu-uuid "$P3_GPU_UUID" --p3-machine-sha "$P3_MACHINE_ID_SHA256" --p3-host-fingerprint "$P3_HOST_FINGERPRINT_SHA256" \
   --postrun-sample-count "$P4_SAMPLE_EFFECTIVE" --postrun-seed-sha "$P4_SAMPLE_SEED_SHA256" --postrun-nonces-sha "$P4_SAMPLE_NONCES_SHA256" --postrun-cpu-sha "$P4_SAMPLE_CPU_SHA256" --postrun-gpu-sha "$P4_SAMPLE_GPU_SHA256" \

@@ -11,22 +11,22 @@ a paid screen, candidate validation, promotion, and submission are not closed.
 
 | field | admitted value |
 |---|---|
-| challenge commit | `01c019d5eac64739baf121bb25c5b732552b1106` |
-| challenge tree | `2b3b07e278cc1d9a888520b43a6026acc9a08faf` |
-| parent commit | `037b888f9e43a78b7ad3d31d9f4719b8ca161ae7` |
-| parent tree | `a9d641f0ff19110a04aa2125434d0c778bdfbbde` |
-| candidate nonce | `900613964630` |
+| challenge commit | `7eae1860027d9cc8b311d08d95c2b8b7f9ea0f89` |
+| challenge tree | `35f7f7dda756748daaebd2e0f0bcf2d81fc473d2` |
+| parent commit | `64f9aaa510b338041bc15d54b32c97fc2f1f5442` |
+| parent tree | `ee4501ca7700ca90227d0ccb0ea109f9f0a4d2e7` |
+| candidate nonce | `1200595782693` |
 | effective geometry | divide `694`, multiply `693` |
 | required elisions | lazy odd `1`, round-zero a0 `1`, generic s2 `1` |
 | peak qubits | `1263` |
-| generated binding SHA-256 | `fe347482467f03b6fc4cfea041926b4c71ee23ab0aa434c4cfb3bcbfb05c428e` |
+| generated binding SHA-256 | `641fa1c1692c6990b09e806c85924d16bba1d343d2bbeba091a5b2e2b910d922` |
 | operation count | `12,550,038` |
-| compressed `QECCOPSZ` size | `45,761,654` bytes |
-| compressed `QECCOPSZ` SHA-256 | `3d4e466365dc4345e81bc45200ab862da9eaa308780d17e940532b381b1516a5` |
+| compressed `QECCOPSZ` size | `45,761,652` bytes |
+| compressed `QECCOPSZ` SHA-256 | `fa85021cc75985dbec0516d62f4c73a75b3a1c56d0e4a0184cd96d1e0536dbc2` |
 | checkpoint schema | `PPFSCKP2` |
 | checkpoint size / payload | `8,086` / `8,070` bytes |
 | checkpoint residual length | `72` bytes |
-| checkpoint SHA-256 | `9f297217bc96d89450230b6e09113280a3ae5b79ffa337c2036aff409fe615e7` |
+| checkpoint SHA-256 | `f10b365b3523cf5262a2f94b81f886f3fb82304ffb4b10bc1559b96f0a344b63` |
 
 The exact coefficient-replay fold widths are divide `54` and multiply `53`.
 Both value-walk round-zero reverse paths use fold `54`; multiply fold `53` is
@@ -52,7 +52,7 @@ Source/model/artifact closure:
 
 - `tools/extract_source_binding.py` binds the exact commit/tree, width data,
   source defaults, and the Q1263 generic-s2 selector/materialization blocks;
-- `generated/01c019d-694-693-binding.rs` is 4,585 bytes at the pinned digest;
+- `generated/7eae186-694-693-binding.rs` is 4,586 bytes at the pinned digest;
 - the source selftests and schedule dump controls are forbidden in production;
 - the runtime requires all five exact Q1263 variables even though the source
   supplies defaults when used outside this diagnostic.
@@ -75,18 +75,18 @@ Fresh Q1263 CPU/trusted-evaluator parity closure:
   counts equal to the trusted evaluator;
 - `82505456522172` remains only the historical explicit-nonce parity control at
   `28/12/0`, average T-count `908686.110`;
-- the separately recollected official live inherited control `900613964630`
-  matched CPU/evaluator classical `22/22`, phase `12`, ancilla `0`, average
-  T-count `908692.676`, in both passes;
+- the separately recollected official inherited-source control `1200595782693`
+  matched CPU/evaluator classical `23/23`, phase `14`, ancilla `0`, average
+  T-count `908687.202`, in both passes;
 - the sealed TSV SHA-256 is
   `80e55b3663529af8fb056eacb641c14a4df5bc249a029935e18bf5b17a41b80e`;
 - the authority manifest SHA-256 is
-  `d402adab34e7b689b538d185478811b6d0f9367920bea3054ec2e5293f15061e`.
+  `456056e4ab5462e2d72e39960f4be179ab680ab7cddc8cf3f6d5363b83b9f83e`.
 
 The `522d002-694-693-*` files are historical Q1266 evidence. The
 `5a610ec-694-693-*` files are historical Q1263 parity/predeclaration evidence.
 The active collector, runner, and provider wrapper select only the
-`01c019d-694-693-*` names and require the v2 live-context manifest with the
+`7eae186-694-693-*` names and require the v2 live-context manifest with the
 parity TSV. Historical fixture references remain solely in clearly historical
 files and tests. The provider wrapper is live-source-bound but remains inert:
 its preserved `HARD_NACK_PROVIDER` gate prevents P3/P4 execution or production
@@ -115,7 +115,7 @@ not production authority.
 ```bash
 python3 tools/install_into_challenge.py \
   --challenge /absolute/path/to/q1263-challenge \
-  --binding generated/01c019d-694-693-binding.rs
+  --binding generated/7eae186-694-693-binding.rs
 
 /usr/bin/env -i PATH=/usr/bin:/bin HOME=/absolute/build-home \
   SUB4_PP_ROUNDS=694 SUB4_PP_ROUNDS_MUL=693 \

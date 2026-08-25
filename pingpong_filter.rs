@@ -49,9 +49,9 @@ mod source_binding {
 }
 use source_binding as bound;
 
-// Pinned to generated/01c019d-694-693-binding.rs. The installer verifies the
+// Pinned to generated/7eae186-694-693-binding.rs. The installer verifies the
 // selected binding bytes against this digest before placing the pair together.
-const BINDING_FILE_SHA256: &str = "fe347482467f03b6fc4cfea041926b4c71ee23ab0aa434c4cfb3bcbfb05c428e";
+const BINDING_FILE_SHA256: &str = "641fa1c1692c6990b09e806c85924d16bba1d343d2bbeba091a5b2e2b910d922";
 
 fn canonical_install_marker(raw: &str) -> Result<std::path::PathBuf, String> {
     let path = std::path::PathBuf::from(raw);
@@ -817,7 +817,7 @@ impl Model {
     fn from_binding() -> Self {
         reject_unsupported_geometry_env();
         assert_eq!(bound::BINDING_SCHEMA, "pingpong-source-binding-v3");
-        assert_eq!(bound::CANDIDATE_NONCE, 900_613_964_630);
+        assert_eq!(bound::CANDIDATE_NONCE, 1_200_595_782_693);
         assert!((36..=64).contains(&bound::FOLD_DIV));
         assert!((36..=64).contains(&bound::FOLD_MUL));
         assert_eq!(bound::WIDTH_SCHEDULE.len(), bound::ROUNDS_DEFAULT);
@@ -1549,9 +1549,9 @@ fn point_add_classical(tx: &U4, ty: &U4, ox: &U4, oy: &U4, m: &Model, s: &mut Sc
 // ===========================================================================
 
 const EXACT_N_OPS: u64 = 12_550_038;
-const EXACT_OPS_SIZE: u64 = 45_761_654;
-const EXACT_OPS_SHA256: &str = "3d4e466365dc4345e81bc45200ab862da9eaa308780d17e940532b381b1516a5";
-const EXACT_CHECKPOINT_SHA256: &str = "9f297217bc96d89450230b6e09113280a3ae5b79ffa337c2036aff409fe615e7";
+const EXACT_OPS_SIZE: u64 = 45_761_652;
+const EXACT_OPS_SHA256: &str = "fa85021cc75985dbec0516d62f4c73a75b3a1c56d0e4a0184cd96d1e0536dbc2";
+const EXACT_CHECKPOINT_SHA256: &str = "f10b365b3523cf5262a2f94b81f886f3fb82304ffb4b10bc1559b96f0a344b63";
 const OPS_MAGIC: &[u8; 8] = b"QECCOPSZ";
 const CHECKPOINT_MAGIC: &[u8; 8] = b"PPFSCKP2";
 const TAIL_OPS: usize = 96;

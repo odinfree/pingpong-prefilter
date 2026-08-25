@@ -113,11 +113,11 @@ class AuthorityTests(unittest.TestCase):
             {
                 "classification": "official_live_inherited_negative_control",
                 "nonce": str(runner.CANDIDATE_NONCE),
-                "cpu_classical": "22",
-                "eval_classical": "22",
-                "eval_phase": "12",
+                "cpu_classical": "23",
+                "eval_classical": "23",
+                "eval_phase": "14",
                 "eval_ancilla": "0",
-                "avg_t": "908692.676",
+                "avg_t": "908687.202",
                 "status": "FAIL",
             },
         )
@@ -137,7 +137,7 @@ class AuthorityTests(unittest.TestCase):
         )
         self.assertEqual(
             runner.CHECKPOINT_SHA256,
-            "9f297217bc96d89450230b6e09113280a3ae5b79ffa337c2036aff409fe615e7",
+            "f10b365b3523cf5262a2f94b81f886f3fb82304ffb4b10bc1559b96f0a344b63",
         )
         with mock.patch.object(runner, "CONTROL_MANIFEST_SHA256", SHA_A), mock.patch.object(
             runner, "CONTROL_MANIFEST_SIZE", 12_345
@@ -1790,7 +1790,6 @@ class BudgetAndCancellationTests(unittest.TestCase):
             if process.poll() is None:
                 os.killpg(process.pid, signal.SIGKILL)
                 process.wait(timeout=5)
-
 
 if __name__ == "__main__":
     unittest.main()
