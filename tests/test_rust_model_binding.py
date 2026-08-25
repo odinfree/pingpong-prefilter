@@ -11,9 +11,9 @@ from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
-BINDING = ROOT / "generated/522d002-694-693-binding.rs"
+BINDING = ROOT / "generated/5a610ec-694-693-binding.rs"
 INSTALLER = ROOT / "tools/install_into_challenge.py"
-CHALLENGE = Path("/Users/odin/Documents/coding with codin/ecdsafail-522-profile-codex")
+CHALLENGE = Path("/Users/odin/Documents/coding with codin/ecdsafail-522-q1263-rebind-codex")
 
 
 class RustModelTests(unittest.TestCase):
@@ -26,13 +26,16 @@ class RustModelTests(unittest.TestCase):
         self.assertIn("symlink_metadata", src)
         self.assertIn("std::io::ErrorKind::NotFound", src)
 
-    def test_readme_documents_exact_522_binding_and_fail_closed_install(self):
+    def test_readme_documents_exact_q1263_binding_and_fail_closed_install(self):
         readme = (ROOT / "README.md").read_text()
-        self.assertIn("522d00296ab014b0f4d128915b53851516f17f4d", readme)
-        self.assertIn("eab2326ce33549eceeb5c10aa64eae33f148b0ac", readme)
+        self.assertIn("5a610ec0fc1025d06faa3117333d2dc8248a6a5d", readme)
+        self.assertIn("40f31e2c31f04e480042dcf1ed3f705d3fe262a3", readme)
         self.assertIn("tools/install_into_challenge.py", readme)
         self.assertIn("SUB4_PP_ROUNDS=694", readme)
         self.assertIn("SUB4_PP_ROUNDS_MUL=693", readme)
+        self.assertIn("SUB4_PP_LAZY_ODD_RESTORE=1", readme)
+        self.assertIn("SUB4_PP_ELIDE_ROUND0_A0=1", readme)
+        self.assertIn("SUB4_PP_ELIDE_GENERIC_S2=1", readme)
         self.assertIn("--print-binding", readme)
         self.assertNotIn("frontier commit `8d7051b`", readme)
 
@@ -78,7 +81,30 @@ class RustModelTests(unittest.TestCase):
             'require_exact_usize_env("SUB4_PP_ROUNDS_MUL", bound::ROUNDS_MUL);',
             src,
         )
+        for name in (
+            "SUB4_PP_LAZY_ODD_RESTORE",
+            "SUB4_PP_ELIDE_ROUND0_A0",
+            "SUB4_PP_ELIDE_GENERIC_S2",
+        ):
+            with self.subTest(name=name):
+                self.assertIn(f'require_exact_string_env("{name}", "1");', src)
         self.assertLess(src.index("if print_binding {"), src.index("let m = Model::from_binding();"))
+
+    def test_source_selftests_and_schedule_dump_are_production_forbidden(self):
+        src = (ROOT / "pingpong_filter.rs").read_text()
+        guard = src.split("fn reject_unsupported_geometry_env()", 1)[1].split(
+            "fn bound_width", 1
+        )[0]
+        for name in (
+            "SUB4_PRODUCT_SQUARE_SELFTEST",
+            "SUB4_PP_GENERIC_S2_SELFTEST",
+            "SUB4_PP_ROUND0_A0_SELFTEST",
+            "SUB4_PP_LAZY_ODD_SELFTEST",
+            "SUB4_PINGPONG_POINT_ADD_SELFTEST",
+            "SUB4_DUMP_WSCHED",
+        ):
+            with self.subTest(name=name):
+                self.assertIn(f'"{name}"', guard)
 
     def test_multiply_value_walkback_uses_the_common_source_fold(self):
         src = (ROOT / "pingpong_filter.rs").read_text()
@@ -307,6 +333,17 @@ class InstallerTests(unittest.TestCase):
             mutant.write_bytes(BINDING.read_bytes() + b"// mutation\n")
 
             result = self.run_installer(challenge, mutant)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("binding SHA-256", result.stderr)
+            self.assertFalse((challenge / "src/bin/pingpong_filter.rs").exists())
+
+    def test_historical_522_binding_cannot_be_selected_for_production(self):
+        with tempfile.TemporaryDirectory(prefix="pingpong-install-historical-binding-") as temporary:
+            challenge = Path(temporary) / "challenge"
+            self.clone_challenge(challenge)
+            result = self.run_installer(
+                challenge, ROOT / "generated/522d002-694-693-binding.rs"
+            )
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("binding SHA-256", result.stderr)
             self.assertFalse((challenge / "src/bin/pingpong_filter.rs").exists())

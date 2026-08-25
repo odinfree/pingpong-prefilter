@@ -22,7 +22,13 @@ class RuntimeBindingTests(unittest.TestCase):
             "RUST_BACKTRACE": "0",
         }
         if include_rounds:
-            env.update(SUB4_PP_ROUNDS="694", SUB4_PP_ROUNDS_MUL="693")
+            env.update(
+                SUB4_PP_ROUNDS="694",
+                SUB4_PP_ROUNDS_MUL="693",
+                SUB4_PP_LAZY_ODD_RESTORE="1",
+                SUB4_PP_ELIDE_ROUND0_A0="1",
+                SUB4_PP_ELIDE_GENERIC_S2="1",
+            )
         if overrides:
             env.update(overrides)
         return subprocess.run(
@@ -56,6 +62,28 @@ class RuntimeBindingTests(unittest.TestCase):
         self.assertNotEqual(missing_mul.returncode, 0)
         self.assertIn("SUB4_PP_ROUNDS_MUL must be set to 693", missing_mul.stderr)
 
+        exact_rounds = {
+            "SUB4_PP_ROUNDS": "694",
+            "SUB4_PP_ROUNDS_MUL": "693",
+        }
+        for name in (
+            "SUB4_PP_LAZY_ODD_RESTORE",
+            "SUB4_PP_ELIDE_ROUND0_A0",
+            "SUB4_PP_ELIDE_GENERIC_S2",
+        ):
+            with self.subTest(missing=name):
+                exact = dict(exact_rounds)
+                for required in (
+                    "SUB4_PP_LAZY_ODD_RESTORE",
+                    "SUB4_PP_ELIDE_ROUND0_A0",
+                    "SUB4_PP_ELIDE_GENERIC_S2",
+                ):
+                    if required != name:
+                        exact[required] = "1"
+                missing = self.run_probe(exact, include_rounds=False)
+                self.assertNotEqual(missing.returncode, 0)
+                self.assertIn(f"{name} must be set to 1", missing.stderr)
+
     def test_exact_source_numeric_defaults_are_enforced(self):
         exact = {
             "SUB4_PP_R1": "335",
@@ -83,6 +111,9 @@ class RuntimeBindingTests(unittest.TestCase):
             "SUB4_PP_SIGNED_FRAME": "0",
             "SUB4_PP_FUSE_ROUND1": "1",
             "SUB4_PP_ROUND0_SPARSE_FWD": "1",
+            "SUB4_PP_LAZY_ODD_RESTORE": "1",
+            "SUB4_PP_ELIDE_ROUND0_A0": "1",
+            "SUB4_PP_ELIDE_GENERIC_S2": "1",
         }
         accepted = self.run_probe(exact)
         self.assertEqual(accepted.returncode, 0, accepted.stderr)
@@ -91,6 +122,9 @@ class RuntimeBindingTests(unittest.TestCase):
             "SUB4_PP_SIGNED_FRAME": "1",
             "SUB4_PP_FUSE_ROUND1": "0",
             "SUB4_PP_ROUND0_SPARSE_FWD": "0",
+            "SUB4_PP_LAZY_ODD_RESTORE": "0",
+            "SUB4_PP_ELIDE_ROUND0_A0": "0",
+            "SUB4_PP_ELIDE_GENERIC_S2": "0",
         }.items():
             with self.subTest(name=name):
                 self.assert_refused({name: wrong}, f"{name} disagrees with generated binding")
@@ -115,7 +149,12 @@ class RuntimeBindingTests(unittest.TestCase):
             "SUB4_PINGPONG_UNFUSED_INVERSE",
             "SUB4_PINGPONG_GENERIC_WALK",
             "SUB4_PINGPONG_KEEP_ODD_LIFT",
+            "SUB4_PRODUCT_SQUARE_SELFTEST",
+            "SUB4_PP_GENERIC_S2_SELFTEST",
+            "SUB4_PP_ROUND0_A0_SELFTEST",
+            "SUB4_PP_LAZY_ODD_SELFTEST",
             "SUB4_PINGPONG_POINT_ADD_SELFTEST",
+            "SUB4_DUMP_WSCHED",
             "SUB4_PINGPONG_TAIL_NONCE",
             "SUB4_LEGACY_POINT_ADD",
         )
@@ -134,13 +173,13 @@ class RuntimeBindingTests(unittest.TestCase):
             text=True,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("source_commit=522d00296ab014b0f4d128915b53851516f17f4d", result.stdout)
+        self.assertIn("source_commit=5a610ec0fc1025d06faa3117333d2dc8248a6a5d", result.stdout)
 
     def test_incomplete_install_marker_invalidates_the_runtime(self):
         with tempfile.TemporaryDirectory(
             prefix="pingpong-runtime-marker-"
         ) as temporary:
-            marker = Path(temporary) / ".pingpong-filter-installing"
+            marker = Path(temporary).resolve() / ".pingpong-filter-installing"
             marker.write_text("runtime marker test\n")
             result = self.run_probe(marker=marker)
             self.assertNotEqual(result.returncode, 0, result.stdout)

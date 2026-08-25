@@ -130,7 +130,7 @@ def check_source_structure(rust_source: str, cuda_source: str) -> None:
     assert "fn from_binding() -> Self" in rust_source
     assert "fold_div: bound::FOLD_DIV as u32" in rust_source
     assert "fold_mul: bound::FOLD_MUL as u32" in rust_source
-    assert "const EXACT_N_OPS: u64 = 12_553_305;" in rust_source
+    assert "const EXACT_N_OPS: u64 = 12_550_038;" in rust_source
     assert 'const CHECKPOINT_MAGIC: &[u8; 8] = b"PPFSCKP2";' in rust_source
     assert "VALIDATED_OPS" not in rust_source
     assert "c_fold_div, c_fold_mul" in cuda_source

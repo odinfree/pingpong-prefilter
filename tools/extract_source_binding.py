@@ -6,8 +6,8 @@ import subprocess
 from pathlib import Path
 
 
-EXPECTED_SOURCE_COMMIT = "522d00296ab014b0f4d128915b53851516f17f4d"
-EXPECTED_SOURCE_TREE = "eab2326ce33549eceeb5c10aa64eae33f148b0ac"
+EXPECTED_SOURCE_COMMIT = "5a610ec0fc1025d06faa3117333d2dc8248a6a5d"
+EXPECTED_SOURCE_TREE = "40f31e2c31f04e480042dcf1ed3f705d3fe262a3"
 EXPECTED_ROUNDS_DIV = 694
 EXPECTED_ROUNDS_MUL = 693
 EXPECTED_ROUNDS_DEFAULT = 704
@@ -23,6 +23,33 @@ EXPECTED_DEFAULTS = {
     "SUB4_PP_ENDPOINT_FOLD_WINDOW": 26,
     "SUB4_PP_REPLAY_FLAG_COMPARE": 22,
     "SUB4_PP_REPLAY_CHUNK_COMPARE": 22,
+}
+EXPECTED_GENERIC_S2_BLOCKS = {
+    "selector": (
+        "fn generic_s2_elision_enabled() -> bool {",
+        "\n\nfn toggle_local_s2_host",
+        "14dde6e1b105a51407881855f0dc18107f4c648ac2399fc3a5d8e29edafc434c",
+    ),
+    "local host": (
+        "fn toggle_local_s2_host(",
+        "\n\n/// Toggle the retained",
+        "84a566c6f6b7820ce2d2101bbf4c2963749d2921b2ad9f52e077ec98e57956af",
+    ),
+    "checkpoint host": (
+        "fn toggle_checkpoint_s2_host(",
+        "\n\n/// REPORT5",
+        "83b3efa097970eb941cda9186320045e0e6e9c1afe49265389d1bf25dc9a1fed",
+    ),
+    "walk forward": (
+        "fn walk_round2_with_s1_host(",
+        "\n\n/// One forward walk round",
+        "ec11005ab05310054edf4a14d90d49a9117d8aafef7eb84c02fac2a9928427e8",
+    ),
+    "walk reverse": (
+        "fn walk_back_round2_with_s1_host(",
+        "\n\n/// Forward walk with both",
+        "c3052d36f1fb33afafbf6bf605779c7a011661b3662a03051acf28af51b1e651",
+    ),
 }
 
 
@@ -43,6 +70,19 @@ def numbers(body: str) -> list[int]:
 def numbers_sha256(values: list[int]) -> str:
     encoded = ",".join(map(str, values)).encode("ascii")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def validate_generic_s2_source(text: str) -> None:
+    """Bind the exact Q1263 selector and its four materialization blocks."""
+    for label, (start, end, expected_sha256) in EXPECTED_GENERIC_S2_BLOCKS.items():
+        match = exactly_one(
+            re.escape(start) + r"(.*?)" + re.escape(end),
+            text,
+            f"generic_s2 {label}",
+        )
+        block = (start + match.group(1)).encode("utf-8")
+        if hashlib.sha256(block).hexdigest() != expected_sha256:
+            raise ValueError(f"generic_s2 {label} exact binding mismatch")
 
 
 def extract_pingpong(text: str) -> dict:
@@ -161,9 +201,9 @@ def extract_binding(challenge: Path, rounds_div: int, rounds_mul: int) -> dict:
         raise ValueError(
             f"source tree mismatch: found {tree}, expected {EXPECTED_SOURCE_TREE}"
         )
-    ping = extract_pingpong(
-        git_blob(challenge, commit, "src/point_add/pingpong_div.rs")
-    )
+    pingpong_source = git_blob(challenge, commit, "src/point_add/pingpong_div.rs")
+    validate_generic_s2_source(pingpong_source)
+    ping = extract_pingpong(pingpong_source)
     route = git_blob(challenge, commit, "src/point_add/mod.rs")
     return {
         "schema": "pingpong-source-binding-v2",

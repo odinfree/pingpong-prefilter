@@ -22,21 +22,21 @@ INSTALL_MARKER = Path(
     )
 )
 OPS_BIN = Path(os.environ.get("PINGPONG_FILTER_OPS_BIN", ""))
-BINDING = ROOT / "generated/522d002-694-693-binding.rs"
+BINDING = ROOT / "generated/5a610ec-694-693-binding.rs"
 
-SOURCE_COMMIT = b"522d00296ab014b0f4d128915b53851516f17f4d"
-SOURCE_TREE = b"eab2326ce33549eceeb5c10aa64eae33f148b0ac"
+SOURCE_COMMIT = b"5a610ec0fc1025d06faa3117333d2dc8248a6a5d"
+SOURCE_TREE = b"40f31e2c31f04e480042dcf1ed3f705d3fe262a3"
 BINDING_SHA256 = bytes.fromhex(
-    "82c6e68ef58a3420cda948da9c4125bfb2fadd757221d4d4299ad087cc2e3c12"
+    "a2b78ba0f097c97ec6604efbce433df3a1fff14e22581f021927b8c8fe0e82f1"
 )
 OPS_SHA256 = bytes.fromhex(
-    "a4995dc4be4b7b314853d379941141b3b5753110412c07e8a2bc5d097d218ed1"
+    "961049d362033b9d7168ce9d87de96f07e0aa675b68780aaf5a0fddd4421502d"
 )
 CHECKPOINT_SHA256 = bytes.fromhex(
-    "d8a7179adefae378ce27cfdd1355078378b5457e720c481764309934ac07d22e"
+    "7fb030d5a1b3eeea02a31cf8dcee63ed31f8cffeebc3aa31f987c5dd0fafd056"
 )
-N_OPS = 12_553_305
-OPS_SIZE = 45_725_252
+N_OPS = 12_550_038
+OPS_SIZE = 45_761_657
 ROUNDS_DIV = 694
 ROUNDS_MUL = 693
 
@@ -72,6 +72,9 @@ def exact_env(**extra: str) -> dict[str, str]:
         "RUST_BACKTRACE": "0",
         "SUB4_PP_ROUNDS": "694",
         "SUB4_PP_ROUNDS_MUL": "693",
+        "SUB4_PP_LAZY_ODD_RESTORE": "1",
+        "SUB4_PP_ELIDE_ROUND0_A0": "1",
+        "SUB4_PP_ELIDE_GENERIC_S2": "1",
     }
     env.update(extra)
     return env
@@ -214,7 +217,7 @@ class CheckpointV2Tests(unittest.TestCase):
         self.assertEqual(len(self.blob), 8_086)
         self.assertEqual(hashlib.sha256(self.blob).digest(), CHECKPOINT_SHA256)
         residual_len = struct.unpack_from("<Q", self.blob, OFF["residual_len"])[0]
-        self.assertEqual(residual_len, 83)
+        self.assertEqual(residual_len, 72)
         residual_start = mul_start + 2 * ROUNDS_MUL + 25 * 8
         self.assertLess(residual_len, 136)
         self.assertEqual(
@@ -348,7 +351,7 @@ class CheckpointV2Tests(unittest.TestCase):
                         self.changed(self.blob, start + 2 * index),
                         f"bad-{family}-width-{index}",
                     )
-        for residual_len in (82, 84, 136, (1 << 64) - 1):
+        for residual_len in (71, 73, 136, (1 << 64) - 1):
             with self.subTest(residual_len=residual_len):
                 self.assert_checkpoint_rejected(
                     self.changed_u64(
@@ -564,7 +567,7 @@ class CheckpointV2Tests(unittest.TestCase):
             "1",
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, "82505456522172 17\n")
+        self.assertEqual(result.stdout, "82505456522172 28\n")
 
     def test_real_nonce_varying_artifact_is_authenticated_against_checkpoint(self):
         candidate = self.build_candidate(10, "candidate-nonce-10")

@@ -2,8 +2,8 @@
 // pingpong_gpu -- CUDA classical prefilter for the ping-pong divider circuit.
 //
 // A function-by-function transliteration of the admitted CPU reference and its
-// sealed PPFSCKP2 wire authority for source 522d00296ab014b0f4d128915b53851516f17f4d
-// / tree eab2326ce33549eceeb5c10aa64eae33f148b0ac.  Every device function below
+// sealed PPFSCKP2 wire authority for source 5a610ec0fc1025d06faa3117333d2dc8248a6a5d
+// / tree 40f31e2c31f04e480042dcf1ed3f705d3fe262a3.  Every device function below
 // names the Rust function it mirrors; the committed Rust implementation and
 // mutation tests are authoritative.
 //
@@ -50,12 +50,12 @@ typedef unsigned char      u8;
 #define FCV          0x1000003d1ULL
 #define TAPE_WORDS   (MAX_ROUNDS / 32)
 
-static const char EXACT_SOURCE_COMMIT[] = "522d00296ab014b0f4d128915b53851516f17f4d";
-static const char EXACT_SOURCE_TREE[] = "eab2326ce33549eceeb5c10aa64eae33f148b0ac";
-static const char EXACT_BINDING_SHA256[] = "82c6e68ef58a3420cda948da9c4125bfb2fadd757221d4d4299ad087cc2e3c12";
-static const char EXACT_OPS_SHA256[] = "a4995dc4be4b7b314853d379941141b3b5753110412c07e8a2bc5d097d218ed1";
-static const char EXACT_CHECKPOINT_SHA256[] = "d8a7179adefae378ce27cfdd1355078378b5457e720c481764309934ac07d22e";
-static const u64 EXACT_N_OPS = 12553305ULL;
+static const char EXACT_SOURCE_COMMIT[] = "5a610ec0fc1025d06faa3117333d2dc8248a6a5d";
+static const char EXACT_SOURCE_TREE[] = "40f31e2c31f04e480042dcf1ed3f705d3fe262a3";
+static const char EXACT_BINDING_SHA256[] = "a2b78ba0f097c97ec6604efbce433df3a1fff14e22581f021927b8c8fe0e82f1";
+static const char EXACT_OPS_SHA256[] = "961049d362033b9d7168ce9d87de96f07e0aa675b68780aaf5a0fddd4421502d";
+static const char EXACT_CHECKPOINT_SHA256[] = "7fb030d5a1b3eeea02a31cf8dcee63ed31f8cffeebc3aa31f987c5dd0fafd056";
+static const u64 EXACT_N_OPS = 12550038ULL;
 static const u64 EXACT_NONCE_DOMAIN = 1ULL << 48;
 
 struct CheckpointV2 {
@@ -258,7 +258,7 @@ static CheckpointV2 read_checkpoint_v2(const char *path) {
     u64 wid_div_len = c.u64le(), wid_mul_len = c.u64le();
 
     require_u64("operation count", out.n_ops, EXACT_N_OPS);
-    require_u64("residual length", out.residual_len, 83);
+    require_u64("residual length", out.residual_len, 72);
     if (out.source_commit != EXACT_SOURCE_COMMIT) throw std::runtime_error("bad source commit");
     if (out.source_tree != EXACT_SOURCE_TREE) throw std::runtime_error("bad source tree");
     if (hex_bytes(out.binding_sha256.data(), 32) != EXACT_BINDING_SHA256)

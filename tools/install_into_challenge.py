@@ -924,8 +924,8 @@ def publish_transactionally(
         verify_destination_parents(parents)
         marker_identity = create_install_marker(
             parents["."],
-            b"source_commit=522d00296ab014b0f4d128915b53851516f17f4d\n"
-            b"binding_sha256=82c6e68ef58a3420cda948da9c4125bfb2fadd757221d4d4299ad087cc2e3c12\n",
+            b"source_commit=5a610ec0fc1025d06faa3117333d2dc8248a6a5d\n"
+            b"binding_sha256=a2b78ba0f097c97ec6604efbce433df3a1fff14e22581f021927b8c8fe0e82f1\n",
         )
         published = (
             ("src/bin/pingpong_filter.rs", "after-rust"),

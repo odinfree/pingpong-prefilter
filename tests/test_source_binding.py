@@ -5,12 +5,12 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-CHALLENGE = Path("/Users/odin/Documents/coding with codin/ecdsafail-522-profile-codex")
-EXPECTED_COMMIT = "522d00296ab014b0f4d128915b53851516f17f4d"
-EXPECTED_TREE = "eab2326ce33549eceeb5c10aa64eae33f148b0ac"
+CHALLENGE = Path("/Users/odin/Documents/coding with codin/ecdsafail-522-q1263-rebind-codex")
+EXPECTED_COMMIT = "5a610ec0fc1025d06faa3117333d2dc8248a6a5d"
+EXPECTED_TREE = "40f31e2c31f04e480042dcf1ed3f705d3fe262a3"
 PINGPONG_PATH = "src/point_add/pingpong_div.rs"
 ROUTE_PATH = "src/point_add/mod.rs"
-GENERATED = ROOT / "generated/522d002-694-693-binding.rs"
+GENERATED = ROOT / "generated/5a610ec-694-693-binding.rs"
 SPEC = importlib.util.spec_from_file_location("extract_binding", ROOT / "tools/extract_source_binding.py")
 mod = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(mod)
@@ -37,7 +37,7 @@ class BindingTests(unittest.TestCase):
             text=True,
         )
 
-    def test_exact_522_candidate_binding(self):
+    def test_exact_q1263_candidate_binding(self):
         binding = mod.extract_binding(CHALLENGE, 694, 693)
         self.assertEqual(binding["source_commit"], EXPECTED_COMMIT)
         self.assertEqual(binding["source_tree"], EXPECTED_TREE)
@@ -49,6 +49,35 @@ class BindingTests(unittest.TestCase):
         self.assertEqual(binding["width_schedule"][-4:], [8, 8, 8, 8])
         self.assertEqual(len(binding["width_repair"]), 100)
         self.assertEqual(binding["width_repair"], sorted(set(binding["width_repair"])))
+
+    def test_generic_s2_source_blocks_are_exactly_bound(self):
+        mod.validate_generic_s2_source(self.pingpong_source)
+
+    def test_generic_s2_selector_mutation_fails(self):
+        mutant = self.pingpong_source.replace(
+            'std::env::var_os("SUB4_PP_ELIDE_GENERIC_S2") {\n'
+            '        None => true,\n'
+            '        Some(value) if value == "0" => false,\n'
+            '        Some(value) if value == "1" => true,',
+            'std::env::var_os("SUB4_PP_ELIDE_GENERIC_S2") {\n'
+            '        None => true,\n'
+            '        Some(value) if value == "0" => false,\n'
+            '        Some(value) if value == "1" => false,',
+            1,
+        )
+        self.assertNotEqual(mutant, self.pingpong_source)
+        with self.assertRaisesRegex(ValueError, "generic_s2 selector exact binding"):
+            mod.validate_generic_s2_source(mutant)
+
+    def test_generic_s2_function_mutation_fails(self):
+        mutant = self.pingpong_source.replace(
+            "    b.cx(source[1], host);\n}",
+            "    b.cx(source[2], host);\n}",
+            1,
+        )
+        self.assertNotEqual(mutant, self.pingpong_source)
+        with self.assertRaisesRegex(ValueError, "generic_s2 local host exact binding"):
+            mod.validate_generic_s2_source(mutant)
 
     def test_duplicate_or_missing_declaration_fails(self):
         source = self.pingpong_source

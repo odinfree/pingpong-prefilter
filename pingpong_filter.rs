@@ -49,9 +49,9 @@ mod source_binding {
 }
 use source_binding as bound;
 
-// Pinned to generated/522d002-694-693-binding.rs. The installer verifies the
+// Pinned to generated/5a610ec-694-693-binding.rs. The installer verifies the
 // selected binding bytes against this digest before placing the pair together.
-const BINDING_FILE_SHA256: &str = "82c6e68ef58a3420cda948da9c4125bfb2fadd757221d4d4299ad087cc2e3c12";
+const BINDING_FILE_SHA256: &str = "a2b78ba0f097c97ec6604efbce433df3a1fff14e22581f021927b8c8fe0e82f1";
 
 fn canonical_install_marker(raw: &str) -> Result<std::path::PathBuf, String> {
     let path = std::path::PathBuf::from(raw);
@@ -725,6 +725,13 @@ fn assert_exact_string_env(name: &str, want: &str) {
     assert_eq!(got, want, "{name} disagrees with generated binding");
 }
 
+fn require_exact_string_env(name: &str, want: &str) {
+    if std::env::var_os(name).is_none() {
+        panic!("{name} must be set to {want} for the exact candidate binding");
+    }
+    assert_exact_string_env(name, want);
+}
+
 fn reject_unsupported_geometry_env() {
     // Complete source-derived map of ping-pong controls whose exact state is
     // absence. Presence changes the circuit stream, classical route, builder
@@ -748,7 +755,12 @@ fn reject_unsupported_geometry_env() {
         "SUB4_PINGPONG_UNFUSED_INVERSE",
         "SUB4_PINGPONG_GENERIC_WALK",
         "SUB4_PINGPONG_KEEP_ODD_LIFT",
+        "SUB4_PRODUCT_SQUARE_SELFTEST",
+        "SUB4_PP_GENERIC_S2_SELFTEST",
+        "SUB4_PP_ROUND0_A0_SELFTEST",
+        "SUB4_PP_LAZY_ODD_SELFTEST",
         "SUB4_PINGPONG_POINT_ADD_SELFTEST",
+        "SUB4_DUMP_WSCHED",
         "SUB4_PINGPONG_TAIL_NONCE",
         "SUB4_LEGACY_POINT_ADD",
     ] {
@@ -758,6 +770,9 @@ fn reject_unsupported_geometry_env() {
     }
     require_exact_usize_env("SUB4_PP_ROUNDS", bound::ROUNDS_DIV);
     require_exact_usize_env("SUB4_PP_ROUNDS_MUL", bound::ROUNDS_MUL);
+    require_exact_string_env("SUB4_PP_LAZY_ODD_RESTORE", "1");
+    require_exact_string_env("SUB4_PP_ELIDE_ROUND0_A0", "1");
+    require_exact_string_env("SUB4_PP_ELIDE_GENERIC_S2", "1");
     // These values are set by exact source `point_add::build`; a caller may
     // omit them or repeat the exact default, but may not override it.
     for (name, want) in [
@@ -1516,15 +1531,16 @@ fn point_add_classical(tx: &U4, ty: &U4, ox: &U4, oy: &U4, m: &Model, s: &mut Sc
 // Fiat-Shamir: prefix checkpoint + per-nonce tail
 // ===========================================================================
 
-const EXACT_N_OPS: u64 = 12_553_305;
-const EXACT_OPS_SIZE: u64 = 45_725_252;
-const EXACT_OPS_SHA256: &str = "a4995dc4be4b7b314853d379941141b3b5753110412c07e8a2bc5d097d218ed1";
-const EXACT_CHECKPOINT_SHA256: &str = "d8a7179adefae378ce27cfdd1355078378b5457e720c481764309934ac07d22e";
+const EXACT_N_OPS: u64 = 12_550_038;
+const EXACT_OPS_SIZE: u64 = 45_761_657;
+const EXACT_OPS_SHA256: &str = "961049d362033b9d7168ce9d87de96f07e0aa675b68780aaf5a0fddd4421502d";
+const EXACT_CHECKPOINT_SHA256: &str = "7fb030d5a1b3eeea02a31cf8dcee63ed31f8cffeebc3aa31f987c5dd0fafd056";
 const OPS_MAGIC: &[u8; 8] = b"QECCOPSZ";
 const CHECKPOINT_MAGIC: &[u8; 8] = b"PPFSCKP2";
 const TAIL_OPS: usize = 96;
 const ABSORB_BYTES_PER_OP: usize = 49;
 const CHECKPOINT_PAYLOAD_BYTES: usize = 8_070;
+const EXACT_RESIDUAL_LEN: usize = 72;
 const MAX_CANDIDATE_OPS_SIZE: u64 = 64 << 20;
 const ZSTD_WINDOW_LOG_MAX: u32 = 27;
 
@@ -2054,9 +2070,9 @@ impl Checkpoint {
         if residual_len_u64 >= RATE as u64 {
             return Err(format!("bad residual length {residual_len_u64}"));
         }
-        if residual_len_u64 != 83 {
+        if residual_len_u64 != EXACT_RESIDUAL_LEN as u64 {
             return Err(format!(
-                "unexpected exact residual length {residual_len_u64}, expected 83"
+                "unexpected exact residual length {residual_len_u64}, expected {EXACT_RESIDUAL_LEN}"
             ));
         }
         let residual_len = usize::try_from(residual_len_u64)
@@ -2236,10 +2252,10 @@ impl Checkpoint {
         {
             return Err("compressed ops artifact has trailing bytes".to_string());
         }
-        if sponge.len != 83 {
+        if sponge.len != EXACT_RESIDUAL_LEN {
             return Err(format!(
-                "unexpected exact prefix residual length {}, expected 83",
-                sponge.len
+                "unexpected exact prefix residual length {}, expected {EXACT_RESIDUAL_LEN}",
+                sponge.len,
             ));
         }
         sponge.buf[sponge.len..].fill(0);
@@ -2326,10 +2342,10 @@ impl Checkpoint {
         // `permute_block` intentionally leaves old bytes beyond `len`. They are
         // semantically dead, but a portable checkpoint has one canonical byte
         // representation, so zero the dead suffix before serialization/use.
-        if sp.len != 83 {
+        if sp.len != EXACT_RESIDUAL_LEN {
             return Err(format!(
-                "unexpected exact prefix residual length {}, expected 83",
-                sp.len
+                "unexpected exact prefix residual length {}, expected {EXACT_RESIDUAL_LEN}",
+                sp.len,
             ));
         }
         sp.buf[sp.len..].fill(0);
