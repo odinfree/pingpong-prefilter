@@ -558,6 +558,7 @@ PROGRESS_LOCK_ID=${PINGPONG_PROGRESS_LOCK_ID-}
 ACTIVE_PID=
 ACTIVE_PGID=
 ACTIVE_READY=
+ACTIVE_LEADER_REAPED=0
 TRACKED_SEQUENCE=0
 RECEIPT_PUBLISHED=0
 RECEIPT_ID=
@@ -764,40 +765,61 @@ adopt_active_group() {
 
 terminate_active_group() {
   termination_rc=0
+  [ -n "$ACTIVE_PID" ] || [ -n "$ACTIVE_PGID" ] || return 0
   if [ -z "$ACTIVE_PGID" ]; then adopt_active_group || true; fi
-  if [ -z "$ACTIVE_PGID" ] && [ -n "$ACTIVE_PID" ]; then
+  termination_direct_pid_safe=0
+  [ -n "$ACTIVE_PGID" ] || termination_direct_pid_safe=1
+  termination_candidate=${ACTIVE_PGID:-$ACTIVE_PID}
+  case "$termination_candidate" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$termination_candidate" -gt 1 ] && [ "$termination_candidate" != "$WRAPPER_PGID" ] || return 1
+  termination_leader_reaped=${ACTIVE_LEADER_REAPED:-0}
+
+  # ACTIVE_PID is an unreaped direct child until ACTIVE_LEADER_REAPED is set.
+  # TRACKED_CODE makes that same PID the new-session PGID before publishing its
+  # ready record.  Target both identities while registration is incomplete so
+  # a signal cannot strand descendants on either side of the setsid boundary.
+  kill -TERM -- "-$termination_candidate" 2>/dev/null || true
+  if [ "$termination_direct_pid_safe" -eq 1 ] && [ "$termination_leader_reaped" -eq 0 ] && [ -n "$ACTIVE_PID" ]; then
     kill -TERM "$ACTIVE_PID" 2>/dev/null || true
-    adoption_attempt=0
-    while [ -z "$ACTIVE_PGID" ] && [ "$adoption_attempt" -lt 10 ]; do
-      adopt_active_group || true
-      [ -n "$ACTIVE_PGID" ] && break
-      kill -0 "$ACTIVE_PID" 2>/dev/null || break
-      adoption_attempt=$((adoption_attempt + 1))
-      sleep 0.01
-    done
   fi
-  if [ -n "$ACTIVE_PGID" ]; then
-    kill -TERM -- "-$ACTIVE_PGID" 2>/dev/null || true
-    active_attempt=0
-    while kill -0 -- "-$ACTIVE_PGID" 2>/dev/null && [ "$active_attempt" -lt 50 ]; do
-      active_attempt=$((active_attempt + 1))
-      sleep 0.02
-    done
-    if kill -0 -- "-$ACTIVE_PGID" 2>/dev/null; then
-      kill -KILL -- "-$ACTIVE_PGID" 2>/dev/null || true
-      sleep 0.02
+  kill -TERM -- "-$termination_candidate" 2>/dev/null || true
+  termination_attempt=0
+  while [ "$termination_attempt" -lt 50 ]; do
+    termination_group_alive=0
+    termination_leader_alive=0
+    kill -0 -- "-$termination_candidate" 2>/dev/null && termination_group_alive=1
+    if [ "$termination_direct_pid_safe" -eq 1 ] && [ "$termination_leader_reaped" -eq 0 ] && [ -n "$ACTIVE_PID" ]; then
+      kill -0 "$ACTIVE_PID" 2>/dev/null && termination_leader_alive=1
     fi
-    kill -0 -- "-$ACTIVE_PGID" 2>/dev/null && termination_rc=1
-  elif [ -n "$ACTIVE_PID" ]; then
-    kill "$ACTIVE_PID" 2>/dev/null || true
+    [ "$termination_group_alive" -eq 1 ] || [ "$termination_leader_alive" -eq 1 ] || break
+    kill -TERM -- "-$termination_candidate" 2>/dev/null || true
+    if [ "$termination_leader_alive" -eq 1 ]; then kill -TERM "$ACTIVE_PID" 2>/dev/null || true; fi
+    termination_attempt=$((termination_attempt + 1))
+    sleep 0.02
+  done
+  if kill -0 -- "-$termination_candidate" 2>/dev/null; then
+    kill -KILL -- "-$termination_candidate" 2>/dev/null || true
   fi
-  if [ -n "$ACTIVE_PID" ]; then wait "$ACTIVE_PID" 2>/dev/null || true; fi
+  if [ "$termination_leader_reaped" -eq 0 ] && [ -n "$ACTIVE_PID" ]; then
+    if [ "$termination_direct_pid_safe" -eq 1 ]; then kill -KILL "$ACTIVE_PID" 2>/dev/null || true; fi
+    kill -KILL -- "-$termination_candidate" 2>/dev/null || true
+    wait "$ACTIVE_PID" 2>/dev/null || true
+    termination_leader_reaped=1
+  fi
+  termination_attempt=0
+  while kill -0 -- "-$termination_candidate" 2>/dev/null && [ "$termination_attempt" -lt 100 ]; do
+    kill -KILL -- "-$termination_candidate" 2>/dev/null || true
+    termination_attempt=$((termination_attempt + 1))
+    sleep 0.02
+  done
+  kill -0 -- "-$termination_candidate" 2>/dev/null && termination_rc=1
   if [ "$termination_rc" -ne 0 ]; then
     return "$termination_rc"
   fi
   ACTIVE_PID=
   ACTIVE_PGID=
   ACTIVE_READY=
+  ACTIVE_LEADER_REAPED=0
   return 0
 }
 
@@ -930,15 +952,30 @@ print(value)
 capture_receipt_auth_output() {
   [ -z "$RECEIPT_AUTH_LINE" ] || return 0
   [ "$RECEIPT_AUTH_MEMFD_FD" = 196 ] || return 1
+  begin_shutdown_deferral || return 2
   capture_rc=0
   captured_auth_line=$("$CORE_PYTHON" -I -c "$P3_AUTH_MEMFD_CODE" \
     capture "$RECEIPT_AUTH_MEMFD_FD") || capture_rc=$?
-  exec 196>&-
-  RECEIPT_AUTH_MEMFD_FD=
-  [ "$capture_rc" -eq 0 ] || return "$capture_rc"
-  [ -n "$captured_auth_line" ] || return 1
-  RECEIPT_AUTH_LINE=$captured_auth_line
-  return 0
+  if [ "$capture_rc" -eq 0 ] && [ -n "$captured_auth_line" ]; then
+    RECEIPT_AUTH_LINE=$captured_auth_line
+  else
+    [ "$capture_rc" -ne 0 ] || capture_rc=1
+  fi
+  if [ "$capture_rc" -eq 0 ]; then
+    if exec 196>&-; then
+      RECEIPT_AUTH_MEMFD_FD=
+    else
+      capture_rc=2
+    fi
+  fi
+  finish_shutdown_deferral
+  return "$capture_rc"
+}
+
+receipt_identity_evidence_present() {
+  if [ -n "$RECEIPT" ] && { [ -e "$RECEIPT" ] || [ -L "$RECEIPT" ]; }; then return 0; fi
+  if [ -n "$RECEIPT_ID_READY" ] && { [ -e "$RECEIPT_ID_READY" ] || [ -L "$RECEIPT_ID_READY" ]; }; then return 0; fi
+  return 1
 }
 
 cleanup() {
@@ -946,13 +983,38 @@ cleanup() {
   cleanup_failed=0
   trap - EXIT
   trap '' HUP INT TERM
-  terminate_active_group || cleanup_failed=1
-  capture_receipt_auth_output || true
-  adopt_published_receipt || true
+  if ! terminate_active_group; then
+    cleanup_failed=1
+    RECOVERY_REQUIRED=1
+  fi
+  receipt_auth_failed=0
+  if [ "$RECEIPT_AUTH_REQUIRED" -eq 1 ] && receipt_identity_evidence_present; then
+    capture_receipt_auth_output || receipt_auth_failed=1
+    if [ "$receipt_auth_failed" -eq 0 ]; then
+      adopt_published_receipt || receipt_auth_failed=1
+    fi
+    if [ "$receipt_auth_failed" -ne 0 ]; then
+      printf '%s\n' 'hunt.sh: receipt authentication/adoption failed; preserving committed identity evidence' >&2
+      rc=2
+      cleanup_failed=1
+      RECOVERY_REQUIRED=1
+    fi
+  else
+    capture_receipt_auth_output || true
+    adopt_published_receipt || true
+  fi
   if ! restore_managed_state finalize; then
     printf '%s\n' 'hunt.sh: failed to restore exact evaluator results.tsv/score.json state' >&2
     rc=2
     cleanup_failed=1
+  fi
+  if [ "$RECEIPT_PUBLISHED" -eq 1 ] && { [ "$rc" -ne 0 ] || [ "$cleanup_failed" -ne 0 ]; }; then
+    if ! rollback_published_receipt; then
+      printf '%s\n' 'hunt.sh: failed to roll back receipt after an unsuccessful EXIT cleanup' >&2
+      rc=2
+      cleanup_failed=1
+      RECOVERY_REQUIRED=1
+    fi
   fi
   if [ "$WORKSPACE_READY" -eq 1 ] && [ "$RECOVERY_REQUIRED" -eq 1 ]; then
     printf 'hunt.sh: recovery evidence preserved at %s (anchors: %s %s)\n' "$W" "$LEDGER_ANCHOR" "$SCORE_ANCHOR" >&2
@@ -983,12 +1045,6 @@ if not stat.S_ISDIR(info.st_mode) or f"{info.st_dev}:{info.st_ino}" != sys.argv[
         cleanup_failed=1
         ;;
     esac
-  fi
-  if [ "$RECEIPT_PUBLISHED" -eq 1 ] && { [ "$rc" -ne 0 ] || [ "$cleanup_failed" -ne 0 ]; }; then
-    if ! rollback_published_receipt; then
-      printf '%s\n' 'hunt.sh: failed to roll back receipt after an unsuccessful EXIT cleanup' >&2
-      rc=2
-    fi
   fi
   release_ledger_lock
   release_progress_lock
@@ -1191,6 +1247,60 @@ with os.fdopen(descriptor, "w", encoding="ascii") as output:
 os.execvp(command[0], command)
 '
 
+SHUTDOWN_DEFERRAL_ACTIVE=0
+SHUTDOWN_DEFERRED_STATUS=
+SHUTDOWN_SAVED_HUP_TRAP=
+SHUTDOWN_SAVED_INT_TRAP=
+SHUTDOWN_SAVED_TERM_TRAP=
+
+record_deferred_shutdown() {
+  [ -n "$SHUTDOWN_DEFERRED_STATUS" ] || SHUTDOWN_DEFERRED_STATUS=$1
+}
+
+begin_shutdown_deferral() {
+  [ "$SHUTDOWN_DEFERRAL_ACTIVE" -eq 0 ] || return 2
+  SHUTDOWN_SAVED_HUP_TRAP=$(trap -p HUP)
+  SHUTDOWN_SAVED_INT_TRAP=$(trap -p INT)
+  SHUTDOWN_SAVED_TERM_TRAP=$(trap -p TERM)
+  [ -n "$SHUTDOWN_SAVED_HUP_TRAP" ] && [ -n "$SHUTDOWN_SAVED_INT_TRAP" ] && [ -n "$SHUTDOWN_SAVED_TERM_TRAP" ] || return 2
+  SHUTDOWN_DEFERRED_STATUS=
+  trap 'record_deferred_shutdown 129' HUP
+  trap 'record_deferred_shutdown 130' INT
+  trap 'record_deferred_shutdown 143' TERM
+  SHUTDOWN_DEFERRAL_ACTIVE=1
+  return 0
+}
+
+finish_shutdown_deferral() {
+  [ "$SHUTDOWN_DEFERRAL_ACTIVE" -eq 1 ] || return 2
+  shutdown_pending=$SHUTDOWN_DEFERRED_STATUS
+  shutdown_drain_failed=0
+  if [ -n "$shutdown_pending" ] && { [ -n "$ACTIVE_PID" ] || [ -n "$ACTIVE_PGID" ]; }; then
+    terminate_active_group || shutdown_drain_failed=1
+  fi
+  eval "$SHUTDOWN_SAVED_HUP_TRAP"
+  eval "$SHUTDOWN_SAVED_INT_TRAP"
+  eval "$SHUTDOWN_SAVED_TERM_TRAP"
+  [ -n "$SHUTDOWN_DEFERRED_STATUS" ] && shutdown_pending=$SHUTDOWN_DEFERRED_STATUS
+  SHUTDOWN_DEFERRAL_ACTIVE=0
+  SHUTDOWN_SAVED_HUP_TRAP=
+  SHUTDOWN_SAVED_INT_TRAP=
+  SHUTDOWN_SAVED_TERM_TRAP=
+  SHUTDOWN_DEFERRED_STATUS=
+  if [ "$shutdown_drain_failed" -ne 0 ]; then
+    RECOVERY_REQUIRED=1
+    exit 2
+  fi
+  [ -z "$shutdown_pending" ] || exit "$shutdown_pending"
+  return 0
+}
+
+abort_tracked_registration() {
+  terminate_active_group || true
+  finish_shutdown_deferral || true
+  return 2
+}
+
 run_tracked() {
   tracked_stdout=$1
   tracked_stderr=$2
@@ -1199,9 +1309,11 @@ run_tracked() {
   TRACKED_SEQUENCE=$((TRACKED_SEQUENCE + 1))
   tracked_ready="$W/tracked.$TRACKED_SEQUENCE.ready"
   ACTIVE_READY=$tracked_ready
+  begin_shutdown_deferral || return 2
   "$CORE_PYTHON" -I -c "$TRACKED_CODE" "$tracked_ready" "$tracked_cwd" "$@" > "$tracked_stdout" 2> "$tracked_stderr" &
   ACTIVE_PID=$!
   ACTIVE_PGID=
+  ACTIVE_LEADER_REAPED=0
   tracked_attempt=0
   while [ ! -f "$tracked_ready" ]; do
     kill -0 "$ACTIVE_PID" 2>/dev/null || break
@@ -1211,22 +1323,27 @@ run_tracked() {
   done
   if [ ! -f "$tracked_ready" ]; then
     if kill -0 "$ACTIVE_PID" 2>/dev/null; then
-      terminate_active_group
-      return 2
+      abort_tracked_registration
+      return $?
     fi
     if wait "$ACTIVE_PID"; then tracked_rc=0; else tracked_rc=$?; fi
+    ACTIVE_LEADER_REAPED=1
     ACTIVE_PID=
     ACTIVE_PGID=
     ACTIVE_READY=
+    ACTIVE_LEADER_REAPED=0
+    finish_shutdown_deferral
     return "$tracked_rc"
   fi
   tracked_pgid=$(/usr/bin/tr -d '[:space:]' < "$tracked_ready")
-  case "$tracked_pgid" in ''|*[!0-9]*) terminate_active_group; return 2 ;; esac
-  [ "$tracked_pgid" -gt 1 ] || { terminate_active_group; return 2; }
-  [ "$tracked_pgid" != "$WRAPPER_PGID" ] || { terminate_active_group; return 2; }
-  [ "$tracked_pgid" = "$ACTIVE_PID" ] || { terminate_active_group; return 2; }
+  case "$tracked_pgid" in ''|*[!0-9]*) abort_tracked_registration; return $? ;; esac
+  [ "$tracked_pgid" -gt 1 ] || { abort_tracked_registration; return $?; }
+  [ "$tracked_pgid" != "$WRAPPER_PGID" ] || { abort_tracked_registration; return $?; }
+  [ "$tracked_pgid" = "$ACTIVE_PID" ] || { abort_tracked_registration; return $?; }
   ACTIVE_PGID=$tracked_pgid
+  finish_shutdown_deferral
   if wait "$ACTIVE_PID"; then tracked_rc=0; else tracked_rc=$?; fi
+  ACTIVE_LEADER_REAPED=1
   if kill -0 -- "-$ACTIVE_PGID" 2>/dev/null; then
     printf '%s\n' 'hunt.sh: tracked leader exited with a surviving same-group descendant; draining and rejecting command' >&2
     if terminate_active_group; then
@@ -1237,6 +1354,7 @@ run_tracked() {
   ACTIVE_PID=
   ACTIVE_PGID=
   ACTIVE_READY=
+  ACTIVE_LEADER_REAPED=0
   unlink "$tracked_ready" || return 2
   return "$tracked_rc"
 }
@@ -1249,10 +1367,12 @@ run_tracked_auth_memfd() {
   TRACKED_SEQUENCE=$((TRACKED_SEQUENCE + 1))
   auth_tracked_ready="$W/tracked.$TRACKED_SEQUENCE.ready"
   ACTIVE_READY=$auth_tracked_ready
+  begin_shutdown_deferral || return 2
   "$CORE_PYTHON" -I -c "$TRACKED_CODE" \
     "$auth_tracked_ready" "$auth_tracked_cwd" "$@" >&196 2> "$auth_tracked_stderr" &
   ACTIVE_PID=$!
   ACTIVE_PGID=
+  ACTIVE_LEADER_REAPED=0
   auth_tracked_attempt=0
   while [ ! -f "$auth_tracked_ready" ]; do
     kill -0 "$ACTIVE_PID" 2>/dev/null || break
@@ -1262,22 +1382,27 @@ run_tracked_auth_memfd() {
   done
   if [ ! -f "$auth_tracked_ready" ]; then
     if kill -0 "$ACTIVE_PID" 2>/dev/null; then
-      terminate_active_group
-      return 2
+      abort_tracked_registration
+      return $?
     fi
     if wait "$ACTIVE_PID"; then auth_tracked_rc=0; else auth_tracked_rc=$?; fi
+    ACTIVE_LEADER_REAPED=1
     ACTIVE_PID=
     ACTIVE_PGID=
     ACTIVE_READY=
+    ACTIVE_LEADER_REAPED=0
+    finish_shutdown_deferral
     return "$auth_tracked_rc"
   fi
   auth_tracked_pgid=$(/usr/bin/tr -d '[:space:]' < "$auth_tracked_ready")
-  case "$auth_tracked_pgid" in ''|*[!0-9]*) terminate_active_group; return 2 ;; esac
-  [ "$auth_tracked_pgid" -gt 1 ] || { terminate_active_group; return 2; }
-  [ "$auth_tracked_pgid" != "$WRAPPER_PGID" ] || { terminate_active_group; return 2; }
-  [ "$auth_tracked_pgid" = "$ACTIVE_PID" ] || { terminate_active_group; return 2; }
+  case "$auth_tracked_pgid" in ''|*[!0-9]*) abort_tracked_registration; return $? ;; esac
+  [ "$auth_tracked_pgid" -gt 1 ] || { abort_tracked_registration; return $?; }
+  [ "$auth_tracked_pgid" != "$WRAPPER_PGID" ] || { abort_tracked_registration; return $?; }
+  [ "$auth_tracked_pgid" = "$ACTIVE_PID" ] || { abort_tracked_registration; return $?; }
   ACTIVE_PGID=$auth_tracked_pgid
+  finish_shutdown_deferral
   if wait "$ACTIVE_PID"; then auth_tracked_rc=0; else auth_tracked_rc=$?; fi
+  ACTIVE_LEADER_REAPED=1
   if kill -0 -- "-$ACTIVE_PGID" 2>/dev/null; then
     printf '%s\n' 'hunt.sh: authenticated-memfd leader exited with a surviving same-group descendant; draining and rejecting command' >&2
     if terminate_active_group; then
@@ -1288,6 +1413,7 @@ run_tracked_auth_memfd() {
   ACTIVE_PID=
   ACTIVE_PGID=
   ACTIVE_READY=
+  ACTIVE_LEADER_REAPED=0
   unlink "$auth_tracked_ready" || return 2
   return "$auth_tracked_rc"
 }
@@ -2613,7 +2739,6 @@ if [ "$QUALIFY_ONLY" -eq 1 ] && [ "$P4_TEST_ONLY_SEAM" = disabled ]; then
     "${P3_VISIBILITY_ARGS[@]}" || p3_runner_rc=$?
   if [ "$p3_runner_rc" -ne 0 ]; then
     capture_receipt_auth_output || true
-    RECEIPT_AUTH_LINE=
     die "HARD_NACK_P3: descriptor runner did not qualify the exact P3 population"
   fi
   capture_receipt_auth_output || die "HARD_NACK_P3: descriptor runner authenticated output pipe was empty or malformed"
