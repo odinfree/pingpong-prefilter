@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Collect a sealed exact-522 CPU/trusted-evaluator parity fixture twice."""
+"""Collect a sealed exact-Q1263 CPU/trusted-evaluator parity fixture twice."""
 
 import argparse
 import fcntl
@@ -21,31 +21,29 @@ from typing import Iterable
 # ---------------------------------------------------------------------------
 
 ROOT = Path(__file__).resolve().parents[1]
-# This collector is deliberately frozen to the historical Q1266 evidence
-# authority below.  Its hash-pinned CPU binary predates the current mandatory
-# --install-marker interface; it is not current-repair/Q1263 production
-# authority.  Rebinding it requires a separate full recollection of both runs.
-AUTHORITY_CLASSIFICATION = "historical-q1266-evidence-reproduction-only"
-CURRENT_REPAIR_AUTHORITY = False
-SOURCE_COMMIT = "522d00296ab014b0f4d128915b53851516f17f4d"
-SOURCE_TREE = "eab2326ce33549eceeb5c10aa64eae33f148b0ac"
-PREDECLARATION_COMMIT = "a635dace26df54bbea77de5d5bd95e41c311fac1"
+# This is local parity evidence for exactly one source/tree/artifact/checkpoint
+# tuple. It is not a validator, promotion receipt, or submission authority.
+AUTHORITY_CLASSIFICATION = "q1263-local-parity-evidence-only"
+CURRENT_REPAIR_AUTHORITY = True
+SOURCE_COMMIT = "5a610ec0fc1025d06faa3117333d2dc8248a6a5d"
+SOURCE_TREE = "40f31e2c31f04e480042dcf1ed3f705d3fe262a3"
+PREDECLARATION_COMMIT = "4a6dcd1b82a3677006cb33d48e70aab0ceb869ac"
 ROUNDS_DIV = 694
 ROUNDS_MUL = 693
-N_OPS = 12_553_305
-OPS_SIZE = 45_725_252
-OPS_SHA256 = "a4995dc4be4b7b314853d379941141b3b5753110412c07e8a2bc5d097d218ed1"
+N_OPS = 12_550_038
+OPS_SIZE = 45_761_657
+OPS_SHA256 = "961049d362033b9d7168ce9d87de96f07e0aa675b68780aaf5a0fddd4421502d"
 CHECKPOINT_SIZE = 8_086
-CHECKPOINT_SHA256 = "d8a7179adefae378ce27cfdd1355078378b5457e720c481764309934ac07d22e"
-BINDING_SHA256 = "82c6e68ef58a3420cda948da9c4125bfb2fadd757221d4d4299ad087cc2e3c12"
+CHECKPOINT_SHA256 = "7fb030d5a1b3eeea02a31cf8dcee63ed31f8cffeebc3aa31f987c5dd0fafd056"
+BINDING_SHA256 = "a2b78ba0f097c97ec6604efbce433df3a1fff14e22581f021927b8c8fe0e82f1"
 NONCE_SHA256 = "cbc0eaa39a4369482483d03b1bf1a8db0f2b6453aa2eeccc2c839ba428253eee"
 EXPECTED_EXECUTABLE_SHA256 = {
-    "build_circuit": "12e639e2a333cbbb33e5797b69cbcc058776f95357074f4e9380c6e1b4727394",
-    "eval_circuit": "4983d6473fe230c4c2e2b14301bcba3c571c4122d27b360795356e043139d896",
-    "pingpong_filter": "4953cd738a1978014e282e195d84b106d86804c5022125cae47ddfc09cca94e1",
+    "build_circuit": "414d4ded6bff65670c24a3131d3179c580d13566a5768c0f7000642dd2bab6cb",
+    "eval_circuit": "48bd3439d76e25470e7696c9511781bbcab1a7bc42f14264f0a5db5050ea3da5",
+    "pingpong_filter": "ecda2a0470c950ea55ee8a909c39c6855771109ba5343770a692a3757b4d9c9f",
 }
 PUBLICATION_INJECTION_ENV = "PINGPONG_PARITY_INJECT_PUBLICATION_FAILURE"
-PUBLICATION_MARKER_BYTES = b"Task5 parity pair publication incomplete\n"
+PUBLICATION_MARKER_BYTES = b"Q1263 parity pair publication incomplete\n"
 PUBLICATION_FAILURE_POINTS = (
     "after_marker",
     "after_tsv_stage",
@@ -54,13 +52,8 @@ PUBLICATION_FAILURE_POINTS = (
     "after_manifest_publish",
 )
 
-EXACT_CHALLENGE = Path(
-    "/Users/odin/Documents/coding with codin/ecdsafail-522-profile-codex"
-)
-EXACT_NONCES = ROOT / "tests/fixtures/522d002-694-693-nonces.txt"
-EXACT_OUTPUT = ROOT / "tests/fixtures/522d002-694-693-parity.tsv"
-EXACT_OPS = Path("/tmp/pingpong-task3-ops.qofsxc/ops.bin")
-EXACT_CHECKPOINT = Path("/tmp/pingpong-task3-ops.qofsxc/exact-v2.ckp")
+EXACT_NONCES = ROOT / "tests/fixtures/5a610ec-694-693-nonces.txt"
+EXACT_OUTPUT = ROOT / "tests/fixtures/5a610ec-694-693-parity.tsv"
 
 NEGATIVE_CONTROL_NONCE = 82505456522172
 EXPECTED_NONCES = (
@@ -87,7 +80,7 @@ TSV_COLUMNS = (
 OWNED_PATH_HASHES = {
     "Cargo.toml": "2d58635bb729a3bb7e04cf1cf4ce1fda28096b98dcc23754520c645d32290b8a",
     "Cargo.lock": "a898022e584c7bba293bc5c459c7a02bcd88c498e9b2013c1498ee66df5ab7e2",
-    "src/bin/pingpong_filter.rs": "19be3f82b95c07978ec529d03562c483aa22b117691cf514624fbbfe9f3d46f8",
+    "src/bin/pingpong_filter.rs": "fedb7a7353a9dc3d8fd70ed4cf33f265b0ab82328bbe748cc66fd56cc103148f",
     "src/bin/pingpong_binding.rs": BINDING_SHA256,
 }
 
@@ -110,10 +103,13 @@ def sha256_file(file_path: Path) -> str:
 
 def exact_env(*, nonce: int | None = None) -> dict[str, str]:
     environment = {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "HOME": os.environ.get("HOME", "/tmp"),
+        "PATH": "/usr/bin:/bin",
+        "HOME": "/var/empty",
         "SUB4_PP_ROUNDS": str(ROUNDS_DIV),
         "SUB4_PP_ROUNDS_MUL": str(ROUNDS_MUL),
+        "SUB4_PP_LAZY_ODD_RESTORE": "1",
+        "SUB4_PP_ELIDE_ROUND0_A0": "1",
+        "SUB4_PP_ELIDE_GENERIC_S2": "1",
     }
     if nonce is not None:
         environment["SUB4_PINGPONG_TAIL_NONCE"] = str(nonce)
@@ -121,8 +117,32 @@ def exact_env(*, nonce: int | None = None) -> dict[str, str]:
 
 
 def git_bytes(repository: Path, *arguments: str) -> bytes:
+    environment = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": "/var/empty",
+        "LANG": "C",
+        "LC_ALL": "C",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+        "GIT_NO_REPLACE_OBJECTS": "1",
+        "GIT_OPTIONAL_LOCKS": "0",
+    }
     run = subprocess.run(
-        ["git", "-C", str(repository), *arguments],
+        [
+            "/usr/bin/git",
+            "--no-replace-objects",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.attributesFile=/dev/null",
+            "-C",
+            str(repository),
+            *arguments,
+        ],
+        env=environment,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         check=False,
@@ -166,25 +186,56 @@ def validate_predeclaration(nonce_file: Path) -> None:
     if git_text(ROOT, "rev-parse", f"{PREDECLARATION_COMMIT}^{{commit}}") != PREDECLARATION_COMMIT:
         raise RuntimeError("predeclaration commit is unavailable")
     ancestry = subprocess.run(
-        ["git", "-C", str(ROOT), "merge-base", "--is-ancestor", PREDECLARATION_COMMIT, "HEAD"],
+        [
+            "/usr/bin/git",
+            "--no-replace-objects",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.attributesFile=/dev/null",
+            "-C",
+            str(ROOT),
+            "merge-base",
+            "--is-ancestor",
+            PREDECLARATION_COMMIT,
+            "HEAD",
+        ],
+        env={
+            "PATH": "/usr/bin:/bin",
+            "HOME": "/var/empty",
+            "LANG": "C",
+            "LC_ALL": "C",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_SYSTEM": "/dev/null",
+            "GIT_NO_REPLACE_OBJECTS": "1",
+            "GIT_OPTIONAL_LOCKS": "0",
+        },
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         check=False,
     )
     if ancestry.returncode != 0:
-        raise RuntimeError("predeclaration commit is not an ancestor of Task5 HEAD")
+        raise RuntimeError("predeclaration commit is not an ancestor of Q1263 parity HEAD")
     relative = nonce_file.resolve().relative_to(ROOT).as_posix()
     committed = git_bytes(ROOT, "show", f"{PREDECLARATION_COMMIT}:{relative}")
     if committed != EXPECTED_NONCE_BYTES or nonce_file.read_bytes() != committed:
         raise RuntimeError("working nonce fixture differs from the committed predeclaration")
-    parent_has_fixture = subprocess.run(
-        ["git", "-C", str(ROOT), "cat-file", "-e", f"{PREDECLARATION_COMMIT}^:{relative}"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
+    parent_fixture = git_bytes(
+        ROOT,
+        "ls-tree",
+        "-z",
+        "--name-only",
+        f"{PREDECLARATION_COMMIT}^",
+        "--",
+        relative,
     )
-    if parent_has_fixture.returncode == 0:
+    if parent_fixture == os.fsencode(relative) + b"\0":
         raise RuntimeError("nonce fixture predates the declared predeclaration commit")
+    if parent_fixture:
+        raise RuntimeError("predeclaration parent fixture lookup is noncanonical")
 
 
 class LedgerSnapshot:
@@ -419,9 +470,9 @@ def parse_evaluator_row(
             raise RuntimeError(f"noncanonical evaluator {label} field: {value!r}")
     if int(n_ops) != N_OPS:
         raise RuntimeError(f"evaluator row operation count {n_ops} != {N_OPS}")
-    expected_note = f"task5-parity-{expected_nonce}"
+    expected_note = f"q1263-parity-{expected_nonce}"
     note_prefix, separator, note_suffix = note.partition(" | ")
-    if note.count("task5-parity-") != 1 or note_prefix != expected_note:
+    if note.count("q1263-parity-") != 1 or note_prefix != expected_note:
         raise RuntimeError(
             f"evaluator results row is not bound to requested nonce {expected_nonce}"
         )
@@ -492,7 +543,7 @@ def trusted_evaluator_row(
     restore_error: BaseException | None = None
     try:
         run = subprocess.run(
-            [str(evaluator), f"--note=task5-parity-{nonce}"],
+            [str(evaluator), f"--note=q1263-parity-{nonce}"],
             cwd=working_directory,
             env=exact_env(nonce=nonce),
             stdout=subprocess.PIPE,
@@ -578,8 +629,17 @@ def validate_executable(role: str, executable: Path) -> dict[str, str | int]:
 
 
 def validate_challenge(challenge: Path) -> dict[str, str]:
-    if challenge.resolve() != EXACT_CHALLENGE.resolve():
-        raise RuntimeError(f"challenge must be the exact diagnostic checkout {EXACT_CHALLENGE}")
+    challenge = challenge.resolve(strict=True)
+    if challenge.resolve() != challenge:
+        raise RuntimeError("challenge path is not canonical")
+    git_directory = challenge / ".git"
+    git_metadata = git_directory.stat(follow_symlinks=False)
+    if not stat.S_ISDIR(git_metadata.st_mode) or git_directory.is_symlink():
+        raise RuntimeError("challenge must be a standalone clone with a real .git directory")
+    if Path(git_text(challenge, "rev-parse", "--show-toplevel")) != challenge:
+        raise RuntimeError("challenge Git top-level differs from the canonical checkout")
+    if Path(git_text(challenge, "rev-parse", "--absolute-git-dir")) != git_directory:
+        raise RuntimeError("challenge Git directory differs from the contained .git authority")
     if git_text(challenge, "rev-parse", "HEAD^{commit}") != SOURCE_COMMIT:
         raise RuntimeError("challenge source commit drifted")
     if git_text(challenge, "rev-parse", "HEAD^{tree}") != SOURCE_TREE:
@@ -613,10 +673,17 @@ def validate_challenge(challenge: Path) -> dict[str, str]:
     return actual_hashes
 
 
-def inspect_checkpoint(filter_binary: Path, ops_bin: Path, checkpoint: Path) -> None:
+def inspect_checkpoint(
+    challenge: Path,
+    filter_binary: Path,
+    ops_bin: Path,
+    checkpoint: Path,
+) -> None:
     run = subprocess.run(
         [
             str(filter_binary),
+            "--install-marker",
+            str(challenge / ".pingpong-filter-installing"),
             "--ops-bin",
             str(ops_bin),
             "--inspect-checkpoint",
@@ -681,7 +748,7 @@ def authority_snapshot(
         expected_size=CHECKPOINT_SIZE,
         expected_sha256=CHECKPOINT_SHA256,
     )
-    inspect_checkpoint(filter_binary, ops_bin, checkpoint)
+    inspect_checkpoint(challenge, filter_binary, ops_bin, checkpoint)
     return {
         "owned_paths": owned_paths,
         "executables": executables,
@@ -700,6 +767,7 @@ def authority_snapshot(
 # ---------------------------------------------------------------------------
 
 def run_cpu_filter(
+    challenge: Path,
     filter_binary: Path,
     ops_bin: Path,
     nonce_file: Path,
@@ -709,6 +777,8 @@ def run_cpu_filter(
     run = subprocess.run(
         [
             str(filter_binary),
+            "--install-marker",
+            str(challenge / ".pingpong-filter-installing"),
             "--ops-bin",
             str(ops_bin),
             "--nonces",
@@ -782,7 +852,7 @@ def collect_pass(
     ledger_snapshot: LedgerSnapshot,
     jobs: int,
 ) -> list[dict[str, str]]:
-    cpu_rows = run_cpu_filter(filter_binary, ops_bin, nonce_file, nonces, jobs)
+    cpu_rows = run_cpu_filter(challenge, filter_binary, ops_bin, nonce_file, nonces, jobs)
     rows: list[dict[str, str]] = []
     started = time.monotonic()
     for index, nonce in enumerate(nonces):
@@ -827,7 +897,7 @@ def collect_pass(
         inherited["eval_ancilla"],
         inherited["avg_t"],
     )
-    if inherited_evidence != ("17", "12", "0", "908692.614"):
+    if inherited_evidence != ("28", "12", "0", "908686.110"):
         raise RuntimeError(f"inherited negative control drifted: {inherited_evidence}")
     return rows
 
@@ -862,6 +932,7 @@ def canonical_manifest(
     inherited = rows[NEGATIVE_CONTROL_INDEX]
     manifest = {
         "schema": "pingpong-parity-v1",
+        "authority_classification": AUTHORITY_CLASSIFICATION,
         "predeclaration_commit": PREDECLARATION_COMMIT,
         "source_commit": SOURCE_COMMIT,
         "source_tree": SOURCE_TREE,
@@ -1281,8 +1352,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--filter", dest="filter_binary", type=Path, required=True)
     parser.add_argument("--builder", type=Path)
     parser.add_argument("--evaluator", type=Path)
-    parser.add_argument("--ops-bin", type=Path, default=EXACT_OPS)
-    parser.add_argument("--checkpoint", type=Path, default=EXACT_CHECKPOINT)
+    parser.add_argument("--ops-bin", type=Path, required=True)
+    parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--nonces", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--jobs", type=int, default=12)
@@ -1304,9 +1375,7 @@ def main() -> None:
     if nonce_file != EXACT_NONCES.resolve():
         raise RuntimeError(f"nonce file must be the predeclared fixture {EXACT_NONCES}")
     if output != EXACT_OUTPUT.resolve():
-        raise RuntimeError(f"output must be the exact Task5 fixture {EXACT_OUTPUT}")
-    if ops_bin != EXACT_OPS.resolve() or checkpoint != EXACT_CHECKPOINT.resolve():
-        raise RuntimeError("ops/checkpoint paths differ from the exact Task3 authorities")
+        raise RuntimeError(f"output must be the exact Q1263 fixture {EXACT_OUTPUT}")
     if not 1 <= arguments.jobs <= 64:
         raise RuntimeError("--jobs must be in 1..64")
     verify_publication_state(output, manifest_output, allow_absent=True)

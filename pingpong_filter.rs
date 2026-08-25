@@ -1325,6 +1325,21 @@ fn coord_fold_f_complemented(value: &mut U4) {
     value[0] = (value[0] & !COORD_FOLD_MASK) | (folded & COORD_FOLD_MASK);
 }
 
+/// `trailmix_ludicrous::arith::mod_add`, value channel only.
+///
+/// The register addition is 256-bit wrapping. On overflow the source adds F
+/// only inside bits 0..52, so the carry out of bit 52 is deliberately lost.
+#[inline(always)]
+fn coord_add_circuit(reg: &U4, coord: &U4) -> U4 {
+    let (mut out, carry) = u4_addc(reg, coord);
+    if carry == 1 {
+        let low = out[0] & COORD_FOLD_MASK;
+        out[0] = (out[0] & !COORD_FOLD_MASK)
+            | (low.wrapping_add(FC) & COORD_FOLD_MASK);
+    }
+    out
+}
+
 /// `trailmix_ludicrous::arith::mod_sub_vented`, value channel only.
 ///
 /// The circuit forms `~reg + coord`, uncomplements its low 256 bits, and, on
@@ -1495,7 +1510,7 @@ fn point_add_classical_traced(
     let (dxr, lam) = pingpong_divide(&dx, &dy, m, s, &mut nph);
     out.push(("pp_div_restore", dxr, lam));
     let ox3 = fe_add(&fe_add(ox, ox), ox);
-    let mut x = fe_add(&fe_norm(&dxr), &ox3);
+    let mut x = coord_add_circuit(&dxr, &ox3);
     out.push(("tlm_coord_add3x", x, lam));
     let lamn = fe_norm(&lam);
     x = fe_sub(&x, &fe_sqr(&lamn));
@@ -1511,14 +1526,14 @@ fn point_add_classical_traced(
 
 /// The whole ping-pong affine point-add, classically.
 /// The observed coordinate subtraction and fused reverse-subtraction paths use
-/// their circuit-exact low-53 folds. Coord-add3x and the Solinas square retain
-/// the upstream exact-field model and its existing source-binding requirements.
+/// their circuit-exact low-53 folds. The Solinas square retains the upstream
+/// exact-field model and its existing source-binding requirements.
 fn point_add_classical(tx: &U4, ty: &U4, ox: &U4, oy: &U4, m: &Model, s: &mut Scratch, nphase: &mut u64) -> (U4, U4) {
     let dx = coord_sub_circuit(tx, ox);
     let dy = coord_sub_circuit(ty, oy);
     let (dxr, lam) = pingpong_divide(&dx, &dy, m, s, nphase);
     let ox3 = fe_add(&fe_add(ox, ox), ox);
-    let mut x = fe_add(&fe_norm(&dxr), &ox3);
+    let mut x = coord_add_circuit(&dxr, &ox3);
     let lamn = fe_norm(&lam);
     x = fe_sub(&x, &fe_sqr(&lamn));
     let (x2, y2) = pingpong_multiply(&x, &lam, m, s, nphase);
@@ -3115,6 +3130,17 @@ mod model_tests {
 
     fn model() -> Model {
         Model::from_binding()
+    }
+
+    #[test]
+    fn coord_add_truncates_the_carry_fold_at_the_source_53_bit_boundary() {
+        let reg = [u64::MAX; 4];
+        let coord = [1u64 << COORD_FOLD_BITS, 0, 0, 0];
+
+        // Raw addition wraps to 2^53-1 with a 256-bit carry.  Source `mod_add`
+        // then adds F only in bits 0..52, deliberately dropping the carry out
+        // of that slice.
+        assert_eq!(coord_add_circuit(&reg, &coord), [FC - 1, 0, 0, 0]);
     }
 
     fn ref_halve(t: &U4, width: usize) -> U4 {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Contract tests for the exact-522 CPU/trusted-evaluator parity fixture."""
+"""Contract tests for the exact Q1263 CPU/trusted-evaluator parity fixture."""
 
 import hashlib
 import importlib.util
@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import tempfile
 import textwrap
 from types import SimpleNamespace
@@ -17,21 +18,21 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests" / "fixtures"
-NONCES = FIXTURES / "522d002-694-693-nonces.txt"
-PARITY = FIXTURES / "522d002-694-693-parity.tsv"
-MANIFEST = FIXTURES / "522d002-694-693-parity.manifest.json"
+NONCES = FIXTURES / "5a610ec-694-693-nonces.txt"
+PARITY = FIXTURES / "5a610ec-694-693-parity.tsv"
+MANIFEST = FIXTURES / "5a610ec-694-693-parity.manifest.json"
 COLLECTOR = ROOT / "tools" / "collect_parity_fixtures.py"
-PREDECLARATION_COMMIT = "a635dace26df54bbea77de5d5bd95e41c311fac1"
-SOURCE_COMMIT = "522d00296ab014b0f4d128915b53851516f17f4d"
-SOURCE_TREE = "eab2326ce33549eceeb5c10aa64eae33f148b0ac"
-OPS_SHA256 = "a4995dc4be4b7b314853d379941141b3b5753110412c07e8a2bc5d097d218ed1"
-CHECKPOINT_SHA256 = "d8a7179adefae378ce27cfdd1355078378b5457e720c481764309934ac07d22e"
-PARITY_SHA256 = "30b28bccbb50a31f1e71e1db2b285d7659caa11d27ab16682bcb9ec36c516df4"
-MANIFEST_SHA256 = "4a23c7a5d63104e6ec68cc8fdef3bc56394e292ad6f019f454c371d162d15415"
+PREDECLARATION_COMMIT = "4a6dcd1b82a3677006cb33d48e70aab0ceb869ac"
+SOURCE_COMMIT = "5a610ec0fc1025d06faa3117333d2dc8248a6a5d"
+SOURCE_TREE = "40f31e2c31f04e480042dcf1ed3f705d3fe262a3"
+OPS_SHA256 = "961049d362033b9d7168ce9d87de96f07e0aa675b68780aaf5a0fddd4421502d"
+CHECKPOINT_SHA256 = "7fb030d5a1b3eeea02a31cf8dcee63ed31f8cffeebc3aa31f987c5dd0fafd056"
+PARITY_SHA256 = "80e55b3663529af8fb056eacb641c14a4df5bc249a029935e18bf5b17a41b80e"
+MANIFEST_SHA256 = "7790e782457c413f45bed770db2cde36c8f9c4095a2f5777cf39833fecfde423"
 EXECUTABLE_SHA256 = {
-    "build_circuit": "12e639e2a333cbbb33e5797b69cbcc058776f95357074f4e9380c6e1b4727394",
-    "eval_circuit": "4983d6473fe230c4c2e2b14301bcba3c571c4122d27b360795356e043139d896",
-    "pingpong_filter": "4953cd738a1978014e282e195d84b106d86804c5022125cae47ddfc09cca94e1",
+    "build_circuit": "414d4ded6bff65670c24a3131d3179c580d13566a5768c0f7000642dd2bab6cb",
+    "eval_circuit": "48bd3439d76e25470e7696c9511781bbcab1a7bc42f14264f0a5db5050ea3da5",
+    "pingpong_filter": "ecda2a0470c950ea55ee8a909c39c6855771109ba5343770a692a3757b4d9c9f",
 }
 TSV_COLUMNS = (
     "set",
@@ -107,20 +108,120 @@ class CollectorUnitTests(unittest.TestCase):
             EXPECTED_NONCES.index(collector.NEGATIVE_CONTROL_NONCE),
         )
 
-    def test_collector_is_explicitly_frozen_to_historical_q1266_authority(self) -> None:
+    def test_predeclaration_parent_check_rejects_inherited_git_dir_fail_open(self) -> None:
+        collector = load_collector(self)
+        with tempfile.TemporaryDirectory(prefix="q1263-predeclaration-git-env-") as temporary:
+            repository = Path(temporary) / "repository"
+            git_environment = {
+                "PATH": "/usr/bin:/bin",
+                "HOME": "/var/empty",
+                "LANG": "C",
+                "LC_ALL": "C",
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+                "GIT_CONFIG_SYSTEM": "/dev/null",
+                "GIT_NO_REPLACE_OBJECTS": "1",
+                "GIT_OPTIONAL_LOCKS": "0",
+            }
+
+            def git(*arguments: str) -> str:
+                result = subprocess.run(
+                    [
+                        "/usr/bin/git",
+                        "--no-replace-objects",
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                        "-c",
+                        "commit.gpgsign=false",
+                        "-C",
+                        str(repository),
+                        *arguments,
+                    ],
+                    env=git_environment,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return result.stdout.strip()
+
+            subprocess.run(
+                ["/usr/bin/git", "init", "--quiet", str(repository)],
+                env=git_environment,
+                check=True,
+            )
+            nonce_file = repository / "tests/fixtures/5a610ec-694-693-nonces.txt"
+            nonce_file.parent.mkdir(parents=True)
+            nonce_file.write_bytes(EXPECTED_NONCE_BYTES)
+            git("add", "--", "tests/fixtures/5a610ec-694-693-nonces.txt")
+            git(
+                "-c",
+                "user.name=Q1263 Test",
+                "-c",
+                "user.email=q1263@example.invalid",
+                "commit",
+                "--quiet",
+                "-m",
+                "fixture already present",
+            )
+            git(
+                "-c",
+                "user.name=Q1263 Test",
+                "-c",
+                "user.email=q1263@example.invalid",
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "-m",
+                "false predeclaration",
+            )
+            false_predeclaration = git("rev-parse", "HEAD")
+            canonical_repository = repository.resolve()
+
+            with (
+                mock.patch.object(collector, "ROOT", canonical_repository),
+                mock.patch.object(
+                    collector, "PREDECLARATION_COMMIT", false_predeclaration
+                ),
+                mock.patch.dict(
+                    os.environ,
+                    {"GIT_DIR": str(canonical_repository / "does-not-exist.git")},
+                    clear=False,
+                ),
+            ):
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    "nonce fixture predates the declared predeclaration commit",
+                ):
+                    collector.validate_predeclaration(nonce_file)
+
+    def test_collector_is_bound_to_current_q1263_local_parity_authority(self) -> None:
         collector = load_collector(self)
         self.assertEqual(
             collector.AUTHORITY_CLASSIFICATION,
-            "historical-q1266-evidence-reproduction-only",
+            "q1263-local-parity-evidence-only",
         )
-        self.assertIs(collector.CURRENT_REPAIR_AUTHORITY, False)
+        self.assertIs(collector.CURRENT_REPAIR_AUTHORITY, True)
         self.assertEqual(
             collector.OWNED_PATH_HASHES["src/bin/pingpong_filter.rs"],
-            "19be3f82b95c07978ec529d03562c483aa22b117691cf514624fbbfe9f3d46f8",
+            "fedb7a7353a9dc3d8fd70ed4cf33f265b0ab82328bbe748cc66fd56cc103148f",
         )
         self.assertEqual(
             collector.EXPECTED_EXECUTABLE_SHA256["pingpong_filter"],
-            "4953cd738a1978014e282e195d84b106d86804c5022125cae47ddfc09cca94e1",
+            "ecda2a0470c950ea55ee8a909c39c6855771109ba5343770a692a3757b4d9c9f",
+        )
+        self.assertEqual(
+            collector.exact_env(),
+            {
+                "PATH": "/usr/bin:/bin",
+                "HOME": "/var/empty",
+                "SUB4_PP_ROUNDS": "694",
+                "SUB4_PP_ROUNDS_MUL": "693",
+                "SUB4_PP_LAZY_ODD_RESTORE": "1",
+                "SUB4_PP_ELIDE_ROUND0_A0": "1",
+                "SUB4_PP_ELIDE_GENERIC_S2": "1",
+            },
         )
         source = COLLECTOR.read_text()
         inspect_block = source.split("def inspect_checkpoint(", 1)[1].split(
@@ -129,8 +230,8 @@ class CollectorUnitTests(unittest.TestCase):
         cpu_block = source.split("def run_cpu_filter(", 1)[1].split(
             "def run_builder(", 1
         )[0]
-        self.assertNotIn('"--install-marker"', inspect_block)
-        self.assertNotIn('"--install-marker"', cpu_block)
+        self.assertIn('"--install-marker"', inspect_block)
+        self.assertIn('"--install-marker"', cpu_block)
 
     def test_executable_hashes_are_pinned_and_mutations_fail(self) -> None:
         collector = load_collector(self)
@@ -185,12 +286,12 @@ class CollectorUnitTests(unittest.TestCase):
         )
         before = b"timestamp\tcommit\ttoffoli\tclifford\tqubits\tops\tcorrect\tnotes\n"
         appended = (
-            b"1787609000\tnogit\t908692.614\t1.000\t1266\t12553305\tFAIL\t"
-            b"task5-parity-82505456522172 | classical mismatch\n"
+            b"1787609000\tnogit\t908686.110\t1.000\t1263\t12550038\tFAIL\t"
+            b"q1263-parity-82505456522172 | classical mismatch\n"
         )
         output = textwrap.dedent(
             """
-              classical mismatches    : 17
+              classical mismatches    : 28
               phase-garbage batches   : 12
               ancilla-garbage batches : 0
             !! correctness FAILED: classical mismatch
@@ -206,10 +307,10 @@ class CollectorUnitTests(unittest.TestCase):
         self.assertEqual(
             row,
             {
-                "eval_classical": "17",
+                "eval_classical": "28",
                 "eval_phase": "12",
                 "eval_ancilla": "0",
-                "avg_t": "908692.614",
+                "avg_t": "908686.110",
                 "status": "FAIL",
             },
         )
@@ -247,7 +348,7 @@ class CollectorUnitTests(unittest.TestCase):
                 "from pathlib import Path\n"
                 f"ledger = Path({str(ledger)!r})\n"
                 "with ledger.open('ab') as output:\n"
-                "    output.write(b'1787609000\\tnogit\\t1.000\\t2.000\\t1266\\t12553305\\tFAIL\\ttask5-parity-0 | bad\\n')\n"
+                "    output.write(b'1787609000\\tnogit\\t1.000\\t2.000\\t1263\\t12550038\\tFAIL\\tq1263-parity-0 | bad\\n')\n"
                 "print('  classical mismatches    : 1')\n"
                 "print('  classical mismatches    : 1')\n"
                 "print('  phase-garbage batches   : 2')\n"
@@ -591,7 +692,7 @@ class ParityFixtureContractTests(unittest.TestCase):
                 inherited["eval_ancilla"],
                 inherited["avg_t"],
             ),
-            ("17", "12", "0", "908692.614"),
+            ("28", "12", "0", "908686.110"),
         )
 
     def test_manifest_seals_authorities_and_double_collection(self) -> None:

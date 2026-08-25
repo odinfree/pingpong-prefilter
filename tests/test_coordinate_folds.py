@@ -44,6 +44,14 @@ def fold_reference(value: int) -> int:
     return (value & ~FOLD_MASK) | (folded ^ FOLD_MASK)
 
 
+def coord_add_reference(reg: int, coord: int) -> int:
+    out, carry = ripple_add(reg, coord, WIDTH)
+    if carry:
+        folded, _dropped_carry = ripple_add(out & FOLD_MASK, FC, COORD_FOLD_BITS)
+        out = (out & ~FOLD_MASK) | folded
+    return out
+
+
 def coord_sub_reference(reg: int, coord: int) -> int:
     summed, carry = ripple_add(reg ^ MASK256, coord, WIDTH)
     out = summed ^ MASK256
@@ -69,6 +77,19 @@ FOLD_CASES = (
     1 << COORD_FOLD_BITS,
     (1 << 64) - 1,
     (1 << 255) | FC,
+)
+
+ADD_CASES = (
+    (0, 0),
+    (1, 0),
+    (0, 1),
+    (FC, FC),
+    (FOLD_MASK, 1),
+    (MASK256 - FC, 1),
+    (MASK256, 1),
+    (MASK256, 1 << COORD_FOLD_BITS),
+    (MASK256 - FC, FC + 1),
+    (MASK256 - FC, (1 << COORD_FOLD_BITS) + FC),
 )
 
 SUB_CASES = (
@@ -115,12 +136,14 @@ def check_source_structure(rust_source: str, cuda_source: str) -> None:
     rust_point_add = rust_source.split("fn point_add_classical_traced", 1)[1].split(
         "// Fiat-Shamir: prefix checkpoint", 1
     )[0]
+    assert rust_point_add.count("coord_add_circuit(") == 2
     assert rust_point_add.count("coord_sub_circuit(") == 6
     assert rust_point_add.count("coord_rsub_circuit(") == 2
 
     cuda_point_add = cuda_source.split("__device__ void point_add_classical", 1)[1].split(
         "__device__ int shot_verdict", 1
     )[0]
+    assert cuda_point_add.count("coord_add_circuit(") == 1
     assert cuda_point_add.count("coord_sub_circuit(") == 3
     assert cuda_point_add.count("coord_rsub_circuit(") == 1
 
@@ -144,6 +167,13 @@ def check_source_structure(rust_source: str, cuda_source: str) -> None:
 
 def check_pre_fix_mutations_are_rejected(rust_source: str, cuda_source: str) -> None:
     field_modulus = (1 << WIDTH) - FC
+    assert coord_add_reference(MASK256 - FC, 1) == field_modulus
+    assert (MASK256 - FC + 1) % field_modulus == 0
+    assert any(
+        coord_add_reference(reg, coord) != (reg + coord) % field_modulus
+        for reg, coord in ADD_CASES
+        if reg < field_modulus and coord < field_modulus
+    ), "test vectors do not distinguish coord_add from the pre-fix field addition"
     assert any(
         coord_sub_reference(reg, coord) != (reg - coord) % field_modulus
         for reg, coord in SUB_CASES
@@ -166,6 +196,19 @@ def check_pre_fix_mutations_are_rejected(rust_source: str, cuda_source: str) -> 
     else:
         raise AssertionError("Rust pre-fix call-site mutation was not rejected")
 
+    rust_add_mutant = rust_source.replace(
+        "let mut x = coord_add_circuit(&dxr, &ox3);",
+        "let mut x = fe_add(&fe_norm(&dxr), &ox3);",
+        1,
+    )
+    assert rust_add_mutant != rust_source
+    try:
+        check_source_structure(rust_add_mutant, cuda_source)
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("Rust pre-fix coord_add call-site mutation was not rejected")
+
     cuda_mutant = cuda_source.replace(
         "coord_sub_circuit(dx, tx, ox);", "fe_sub(dx, tx, ox);", 1
     )
@@ -176,6 +219,17 @@ def check_pre_fix_mutations_are_rejected(rust_source: str, cuda_source: str) -> 
         pass
     else:
         raise AssertionError("CUDA pre-fix call-site mutation was not rejected")
+
+    cuda_add_mutant = cuda_source.replace(
+        "coord_add_circuit(x, dxr, ox3);", "fe_add(x, dxr, ox3);", 1
+    )
+    assert cuda_add_mutant != cuda_source
+    try:
+        check_source_structure(rust_source, cuda_add_mutant)
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("CUDA pre-fix coord_add call-site mutation was not rejected")
 
 
 def run_rust_helper_tests(rust_source: str) -> None:
@@ -188,6 +242,11 @@ def run_rust_helper_tests(rust_source: str) -> None:
         assertions.append(
             "{ let mut got = %s; coord_fold_f_complemented(&mut got); "
             "assert_eq!(got, %s); }" % (rust_u4(value), rust_u4(fold_reference(value)))
+        )
+    for reg, coord in ADD_CASES:
+        assertions.append(
+            "assert_eq!(coord_add_circuit(&%s, &%s), %s);"
+            % (rust_u4(reg), rust_u4(coord), rust_u4(coord_add_reference(reg, coord)))
         )
     for reg, coord in SUB_CASES:
         assertions.append(
@@ -244,6 +303,13 @@ def run_cuda_helper_tests(cuda_source: str) -> None:
             "{ u64 got[] = %s; const u64 expected[] = %s; "
             "coord_fold_f_complemented(got); assert(eq4(got, expected)); }"
             % (cpp_u4(value), cpp_u4(fold_reference(value)))
+        )
+    for reg, coord in ADD_CASES:
+        add_expected = coord_add_reference(reg, coord)
+        assertions.append(
+            "{ const u64 reg[] = %s, coord[] = %s, expected[] = %s; u64 got[4]; "
+            "coord_add_circuit(got, reg, coord); assert(eq4(got, expected)); }"
+            % (cpp_u4(reg), cpp_u4(coord), cpp_u4(add_expected))
         )
     for reg, coord in SUB_CASES:
         sub_expected = coord_sub_reference(reg, coord)
@@ -309,7 +375,8 @@ def main() -> None:
     run_cuda_helper_tests(cuda_source)
     print(
         f"PASS: source structure, pre-fix mutations, {len(FOLD_CASES)} fold cases, "
-        f"and {len(SUB_CASES)} subtraction pairs (Rust + CUDA host extraction)"
+        f"{len(ADD_CASES)} addition pairs, and {len(SUB_CASES)} subtraction pairs "
+        "(Rust + CUDA host extraction)"
     )
 
 

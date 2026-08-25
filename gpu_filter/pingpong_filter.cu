@@ -1059,6 +1059,17 @@ __host__ __device__ __forceinline__ void coord_fold_f_complemented(u64 value[4])
     value[0] = (value[0] & ~COORD_FOLD_MASK) | (folded & COORD_FOLD_MASK);
 }
 
+// trailmix_ludicrous::arith::mod_add, value channel only. The 256-bit
+// overflow branch adds F inside bits 0..52 and drops the carry out of bit 52.
+__host__ __device__ __forceinline__ void coord_add_circuit(
+    u64 out[4], const u64 reg[4], const u64 coord[4]) {
+    u64 carry = u4_addc(out, reg, coord);
+    if (carry == 1) {
+        u64 low = out[0] & COORD_FOLD_MASK;
+        out[0] = (out[0] & ~COORD_FOLD_MASK) | ((low + FCV) & COORD_FOLD_MASK);
+    }
+}
+
 // trailmix_ludicrous::arith::mod_sub_vented, value channel only.
 __host__ __device__ __forceinline__ void coord_sub_circuit(
     u64 out[4], const u64 reg[4], const u64 coord[4]) {
@@ -1189,9 +1200,8 @@ __device__ void point_add_classical(u64 gx[4], u64 gy[4], const u64 tx[4], const
     pingpong_divide(dxr, lam, dx, dy, tape);
     u64 ox3[4], t[4];
     fe_add(t, ox, ox); fe_add(ox3, t, ox);
-    u64 x[4], dn[4], lamn[4], ls[4];
-    fe_norm(dn, dxr);
-    fe_add(x, dn, ox3);
+    u64 x[4], lamn[4], ls[4];
+    coord_add_circuit(x, dxr, ox3);
     fe_norm(lamn, lam);
     fe_sqr(ls, lamn);
     fe_sub(x, x, ls);

@@ -1,9 +1,9 @@
 # `pingpong_filter`: exact Q1263 classical prefilter
 
 This branch is a source-, artifact-, and checkpoint-bound classical prefilter for
-one ECDSA.fail diagnostic only. Source binding and the CPU/host-parser
-checkpoint gate are closed. Fresh Q1263 evaluator parity, GPU device parity, a
-paid screen, candidate validation, promotion, and submission are not closed.
+one ECDSA.fail diagnostic only. Source binding, the CPU/host-parser checkpoint
+gate, and fresh Q1263 CPU/trusted-evaluator parity are closed. GPU device parity,
+a paid screen, candidate validation, promotion, and submission are not closed.
 
 `submit=CLOSED`. A screen is never a validator.
 
@@ -62,18 +62,26 @@ CPU/host checkpoint closure:
 - two host-only CUDA parsers cross-inspected both copies;
 - GPU device compilation/parity remains open.
 
-Fresh Q1263 parity is deliberately not claimed here. The exclusive populations
-were predeclared before collection:
+Fresh Q1263 CPU/trusted-evaluator parity closure:
 
-- 32-row fixture SHA-256:
+- the exclusive populations were predeclared before collection: 32-row fixture
   `cbc0eaa39a4369482483d03b1bf1a8db0f2b6453aa2eeccc2c839ba428253eee`;
-- 256-row P3 fixture SHA-256:
-  `558218012f4b52afd8a64be7f0c09aef6c85a64ee11ef1463685ce25558667df`.
+- the fixed 256-row P3 fixture is
+  `558218012f4b52afd8a64be7f0c09aef6c85a64ee11ef1463685ce25558667df`;
+- two fresh 32-row collections were byte-identical, with all 32 CPU classical
+  counts equal to the trusted evaluator; the inherited negative control remained
+  exactly `28/12/0` at average T-count `908686.110`;
+- the sealed TSV SHA-256 is
+  `80e55b3663529af8fb056eacb641c14a4df5bc249a029935e18bf5b17a41b80e`;
+- the authority manifest SHA-256 is
+  `7790e782457c413f45bed770db2cde36c8f9c4095a2f5777cf39833fecfde423`.
 
 The `522d002-694-693-*` fixture, TSV, and manifest files are historical Q1266
-evidence only. Production Q1263 code must not select them. The collector remains
-historical until the separate two-pass Q1263 recollection commit replaces its
-production references.
+evidence only. The active collector and fixture contracts select only the
+exclusive `5a610ec-694-693-*` files. Old fixture references remain solely in the
+disabled historical provider wrapper and its tests; the preserved
+`HARD_NACK_PROVIDER` gate prevents that wrapper from becoming production
+authority.
 
 ## Install and build the CPU diagnostic
 
