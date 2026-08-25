@@ -25,22 +25,27 @@ ROOT = Path(__file__).resolve().parents[1]
 # tuple. It is not a validator, promotion receipt, or submission authority.
 AUTHORITY_CLASSIFICATION = "q1263-local-parity-evidence-only"
 CURRENT_REPAIR_AUTHORITY = True
-SOURCE_COMMIT = "5a610ec0fc1025d06faa3117333d2dc8248a6a5d"
-SOURCE_TREE = "40f31e2c31f04e480042dcf1ed3f705d3fe262a3"
+PARITY_SCHEMA = "pingpong-parity-v2"
+SOURCE_COMMIT = "01c019d5eac64739baf121bb25c5b732552b1106"
+SOURCE_TREE = "2b3b07e278cc1d9a888520b43a6026acc9a08faf"
+SOURCE_PARENT_COMMIT = "037b888f9e43a78b7ad3d31d9f4719b8ca161ae7"
+SOURCE_PARENT_TREE = "a9d641f0ff19110a04aa2125434d0c778bdfbbde"
 PREDECLARATION_COMMIT = "4a6dcd1b82a3677006cb33d48e70aab0ceb869ac"
 ROUNDS_DIV = 694
 ROUNDS_MUL = 693
 N_OPS = 12_550_038
-OPS_SIZE = 45_761_657
-OPS_SHA256 = "961049d362033b9d7168ce9d87de96f07e0aa675b68780aaf5a0fddd4421502d"
+OPS_SIZE = 45_761_654
+OPS_SHA256 = "3d4e466365dc4345e81bc45200ab862da9eaa308780d17e940532b381b1516a5"
+OPS_NAME = "candidate-tree-2b3b07e-nonce-900613964630.ops.bin"
 CHECKPOINT_SIZE = 8_086
-CHECKPOINT_SHA256 = "7fb030d5a1b3eeea02a31cf8dcee63ed31f8cffeebc3aa31f987c5dd0fafd056"
-BINDING_SHA256 = "a2b78ba0f097c97ec6604efbce433df3a1fff14e22581f021927b8c8fe0e82f1"
+CHECKPOINT_SHA256 = "9f297217bc96d89450230b6e09113280a3ae5b79ffa337c2036aff409fe615e7"
+CHECKPOINT_NAME = "exact-01c019d-2b3b07e-nonce-900613964630.ppfsckp2"
+BINDING_SHA256 = "fe347482467f03b6fc4cfea041926b4c71ee23ab0aa434c4cfb3bcbfb05c428e"
 NONCE_SHA256 = "cbc0eaa39a4369482483d03b1bf1a8db0f2b6453aa2eeccc2c839ba428253eee"
 EXPECTED_EXECUTABLE_SHA256 = {
-    "build_circuit": "414d4ded6bff65670c24a3131d3179c580d13566a5768c0f7000642dd2bab6cb",
-    "eval_circuit": "48bd3439d76e25470e7696c9511781bbcab1a7bc42f14264f0a5db5050ea3da5",
-    "pingpong_filter": "ecda2a0470c950ea55ee8a909c39c6855771109ba5343770a692a3757b4d9c9f",
+    "build_circuit": "0becf236c1a970fc26f85dff2cf2b8c7f0b32e75866b9d71da9646dbd32f4a00",
+    "eval_circuit": "4f76f53aeff1f0a9800d04455b898c161cbe4e4b435e6b0d22e4c1e9157b12b4",
+    "pingpong_filter": "e5418757d56e2e170609cbf1131574befc2eb156a17e2dc869cc8febe9df8698",
 }
 PUBLICATION_INJECTION_ENV = "PINGPONG_PARITY_INJECT_PUBLICATION_FAILURE"
 PUBLICATION_MARKER_BYTES = b"Q1263 parity pair publication incomplete\n"
@@ -52,17 +57,30 @@ PUBLICATION_FAILURE_POINTS = (
     "after_manifest_publish",
 )
 
-EXACT_NONCES = ROOT / "tests/fixtures/5a610ec-694-693-nonces.txt"
-EXACT_OUTPUT = ROOT / "tests/fixtures/5a610ec-694-693-parity.tsv"
+PREDECLARED_NONCES = ROOT / "tests/fixtures/5a610ec-694-693-nonces.txt"
+EXACT_NONCES = ROOT / "tests/fixtures/01c019d-694-693-nonces.txt"
+EXACT_OUTPUT = ROOT / "tests/fixtures/01c019d-694-693-parity.tsv"
 
-NEGATIVE_CONTROL_NONCE = 82505456522172
+PREDECLARED_CONTROL_NONCE = 82505456522172
+LIVE_NEGATIVE_CONTROL_NONCE = 900613964630
+LIVE_NEGATIVE_CONTROL_EVIDENCE = ("22", "12", "0", "908692.676")
+LIVE_NEGATIVE_CONTROL_LOG_NAME = "official-negative-control-9024.log"
+LIVE_NEGATIVE_CONTROL_LOG_SIZE = 3_261
+LIVE_NEGATIVE_CONTROL_LOG_SHA256 = (
+    "aa864521d64fd8ccb825fb55f24d95d9bc740269e1dee650ad5c602e31fea16d"
+)
+ORIGINAL_CUSTODY_MANIFEST_NAME = "MANIFEST.source-rebase-baf956e5.md"
+ORIGINAL_CUSTODY_MANIFEST_SIZE = 6_792
+ORIGINAL_CUSTODY_MANIFEST_SHA256 = (
+    "baf956e50e445c39a206675d295ef3866dd828dd399d05854f8236a247b874b8"
+)
 EXPECTED_NONCES = (
     *range(15),
-    NEGATIVE_CONTROL_NONCE,
+    PREDECLARED_CONTROL_NONCE,
     *range(1_000_000_000, 1_000_000_016),
 )
-NEGATIVE_CONTROL_INDEX = EXPECTED_NONCES.index(NEGATIVE_CONTROL_NONCE)
-DEVELOPMENT_COUNT = NEGATIVE_CONTROL_INDEX + 1
+PREDECLARED_CONTROL_INDEX = EXPECTED_NONCES.index(PREDECLARED_CONTROL_NONCE)
+DEVELOPMENT_COUNT = PREDECLARED_CONTROL_INDEX + 1
 HELDOUT_COUNT = len(EXPECTED_NONCES) - DEVELOPMENT_COUNT
 EXPECTED_NONCE_BYTES = (
     "\n".join(str(nonce) for nonce in EXPECTED_NONCES) + "\n"
@@ -80,7 +98,7 @@ TSV_COLUMNS = (
 OWNED_PATH_HASHES = {
     "Cargo.toml": "2d58635bb729a3bb7e04cf1cf4ce1fda28096b98dcc23754520c645d32290b8a",
     "Cargo.lock": "a898022e584c7bba293bc5c459c7a02bcd88c498e9b2013c1498ee66df5ab7e2",
-    "src/bin/pingpong_filter.rs": "fedb7a7353a9dc3d8fd70ed4cf33f265b0ab82328bbe748cc66fd56cc103148f",
+    "src/bin/pingpong_filter.rs": "21ba315bb1ed39541a10008ecdd1b7d8878110342159e8b4186f46ed30d56bae",
     "src/bin/pingpong_binding.rs": BINDING_SHA256,
 }
 
@@ -219,10 +237,14 @@ def validate_predeclaration(nonce_file: Path) -> None:
     )
     if ancestry.returncode != 0:
         raise RuntimeError("predeclaration commit is not an ancestor of Q1263 parity HEAD")
-    relative = nonce_file.resolve().relative_to(ROOT).as_posix()
+    if nonce_file.resolve() != EXACT_NONCES.resolve():
+        raise RuntimeError("active nonce fixture path is not the exact 01c019d mirror")
+    relative = PREDECLARED_NONCES.resolve().relative_to(ROOT).as_posix()
     committed = git_bytes(ROOT, "show", f"{PREDECLARATION_COMMIT}:{relative}")
     if committed != EXPECTED_NONCE_BYTES or nonce_file.read_bytes() != committed:
-        raise RuntimeError("working nonce fixture differs from the committed predeclaration")
+        raise RuntimeError(
+            "active nonce mirror differs from the committed historical predeclaration"
+        )
     parent_fixture = git_bytes(
         ROOT,
         "ls-tree",
@@ -644,6 +666,10 @@ def validate_challenge(challenge: Path) -> dict[str, str]:
         raise RuntimeError("challenge source commit drifted")
     if git_text(challenge, "rev-parse", "HEAD^{tree}") != SOURCE_TREE:
         raise RuntimeError("challenge source tree drifted")
+    if git_text(challenge, "rev-parse", "HEAD^") != SOURCE_PARENT_COMMIT:
+        raise RuntimeError("challenge source parent drifted")
+    if git_text(challenge, "rev-parse", "HEAD^^{tree}") != SOURCE_PARENT_TREE:
+        raise RuntimeError("challenge source parent tree drifted")
     if path_entry_exists(challenge / ".pingpong-filter-installing"):
         raise RuntimeError("incomplete pingpong-filter installation marker exists")
 
@@ -727,6 +753,8 @@ def authority_snapshot(
     ops_bin: Path,
     checkpoint: Path,
     nonce_file: Path,
+    negative_control_log: Path,
+    original_custody_manifest: Path,
 ) -> dict[str, object]:
     owned_paths = validate_challenge(challenge)
     load_nonce_population(nonce_file)
@@ -738,22 +766,42 @@ def authority_snapshot(
     release_directories = {Path(item["path"]).parent for item in executables.values()}
     if len(release_directories) != 1:
         raise RuntimeError("builder, evaluator, and CPU filter are not from one release build")
+    if ops_bin.name != OPS_NAME:
+        raise RuntimeError(f"ops artifact name {ops_bin.name!r} != {OPS_NAME!r}")
     ops_identity = validate_regular_file(
         ops_bin,
         expected_size=OPS_SIZE,
         expected_sha256=OPS_SHA256,
     )
+    if checkpoint.name != CHECKPOINT_NAME:
+        raise RuntimeError(
+            f"checkpoint name {checkpoint.name!r} != {CHECKPOINT_NAME!r}"
+        )
     checkpoint_identity = validate_regular_file(
         checkpoint,
         expected_size=CHECKPOINT_SIZE,
         expected_sha256=CHECKPOINT_SHA256,
     )
+    if negative_control_log.name != LIVE_NEGATIVE_CONTROL_LOG_NAME:
+        raise RuntimeError("live negative-control log name drifted")
+    if original_custody_manifest.name != ORIGINAL_CUSTODY_MANIFEST_NAME:
+        raise RuntimeError("original custody-manifest name drifted")
     inspect_checkpoint(challenge, filter_binary, ops_bin, checkpoint)
     return {
         "owned_paths": owned_paths,
         "executables": executables,
         "ops_bin": ops_identity,
         "checkpoint": checkpoint_identity,
+        "live_negative_control_log": validate_regular_file(
+            negative_control_log,
+            expected_size=LIVE_NEGATIVE_CONTROL_LOG_SIZE,
+            expected_sha256=LIVE_NEGATIVE_CONTROL_LOG_SHA256,
+        ),
+        "original_custody_manifest": validate_regular_file(
+            original_custody_manifest,
+            expected_size=ORIGINAL_CUSTODY_MANIFEST_SIZE,
+            expected_sha256=ORIGINAL_CUSTODY_MANIFEST_SHA256,
+        ),
         "nonce_fixture": validate_regular_file(
             nonce_file,
             expected_size=len(EXPECTED_NONCE_BYTES),
@@ -831,7 +879,7 @@ def run_builder(builder: Path, nonce: int, working_directory: Path) -> Path:
     count = int.from_bytes(header[8:], "little")
     if count != N_OPS:
         raise RuntimeError(f"builder emitted {count} ops for nonce {nonce}, expected {N_OPS}")
-    if nonce == NEGATIVE_CONTROL_NONCE:
+    if nonce == LIVE_NEGATIVE_CONTROL_NONCE:
         validate_regular_file(
             built_ops,
             expected_size=OPS_SIZE,
@@ -890,16 +938,70 @@ def collect_pass(
                 flush=True,
             )
     ledger_snapshot.assert_matches()
-    inherited = rows[NEGATIVE_CONTROL_INDEX]
-    inherited_evidence = (
-        inherited["eval_classical"],
-        inherited["eval_phase"],
-        inherited["eval_ancilla"],
-        inherited["avg_t"],
+    predeclared_control = rows[PREDECLARED_CONTROL_INDEX]
+    predeclared_evidence = (
+        predeclared_control["eval_classical"],
+        predeclared_control["eval_phase"],
+        predeclared_control["eval_ancilla"],
+        predeclared_control["avg_t"],
     )
-    if inherited_evidence != ("28", "12", "0", "908686.110"):
-        raise RuntimeError(f"inherited negative control drifted: {inherited_evidence}")
+    if predeclared_evidence != ("28", "12", "0", "908686.110"):
+        raise RuntimeError(f"predeclared parity control drifted: {predeclared_evidence}")
     return rows
+
+
+def collect_live_negative_control(
+    pass_number: int,
+    challenge: Path,
+    filter_binary: Path,
+    builder: Path,
+    evaluator: Path,
+    ops_bin: Path,
+    ledger_snapshot: LedgerSnapshot,
+) -> dict[str, str]:
+    with tempfile.TemporaryDirectory(prefix="pf-live-control-") as temporary:
+        working_directory = Path(temporary)
+        nonce_file = working_directory / "live-negative-control-nonce.txt"
+        nonce_file.write_text(f"{LIVE_NEGATIVE_CONTROL_NONCE}\n", encoding="ascii")
+        cpu_rows = run_cpu_filter(
+            challenge,
+            filter_binary,
+            ops_bin,
+            nonce_file,
+            (LIVE_NEGATIVE_CONTROL_NONCE,),
+            1,
+        )
+        nonce_file.unlink()
+        run_builder(builder, LIVE_NEGATIVE_CONTROL_NONCE, working_directory)
+        trusted = trusted_evaluator_row(
+            challenge,
+            LIVE_NEGATIVE_CONTROL_NONCE,
+            evaluator,
+            ledger_snapshot,
+            working_directory,
+        )
+        if {entry.name for entry in working_directory.iterdir()} != {"ops.bin"}:
+            raise RuntimeError("live negative-control evaluation left unexpected state")
+    cpu_classical = cpu_rows[LIVE_NEGATIVE_CONTROL_NONCE]
+    if cpu_classical != int(trusted["eval_classical"]):
+        raise RuntimeError("live negative-control CPU/evaluator classical mismatch")
+    evidence = (
+        trusted["eval_classical"],
+        trusted["eval_phase"],
+        trusted["eval_ancilla"],
+        trusted["avg_t"],
+    )
+    if evidence != LIVE_NEGATIVE_CONTROL_EVIDENCE or cpu_classical != 22:
+        raise RuntimeError(
+            f"official live inherited negative control drifted: cpu={cpu_classical} eval={evidence}"
+        )
+    print(f"pass={pass_number} live_negative_control=ok", flush=True)
+    return {
+        "classification": "official_live_inherited_negative_control",
+        "nonce": str(LIVE_NEGATIVE_CONTROL_NONCE),
+        "cpu_classical": str(cpu_classical),
+        **trusted,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -923,19 +1025,22 @@ def canonical_manifest(
     tsv: bytes,
     authority: dict[str, object],
     ledger: LedgerSnapshot,
+    live_negative_control: dict[str, str],
 ) -> bytes:
     triples = Counter(
         f"{row['eval_classical']}/{row['eval_phase']}/{row['eval_ancilla']}"
         for row in rows
     )
     statuses = Counter(row["status"] for row in rows)
-    inherited = rows[NEGATIVE_CONTROL_INDEX]
+    predeclared_control = rows[PREDECLARED_CONTROL_INDEX]
     manifest = {
-        "schema": "pingpong-parity-v1",
+        "schema": PARITY_SCHEMA,
         "authority_classification": AUTHORITY_CLASSIFICATION,
         "predeclaration_commit": PREDECLARATION_COMMIT,
         "source_commit": SOURCE_COMMIT,
         "source_tree": SOURCE_TREE,
+        "source_parent_commit": SOURCE_PARENT_COMMIT,
+        "source_parent_tree": SOURCE_PARENT_TREE,
         "geometry": {"rounds_div": ROUNDS_DIV, "rounds_mul": ROUNDS_MUL},
         "collections": 2,
         "row_count": len(rows),
@@ -946,16 +1051,20 @@ def canonical_manifest(
         ),
         "evaluator_triples": dict(sorted(triples.items())),
         "statuses": dict(sorted(statuses.items())),
-        "negative_control": {
-            "nonce": inherited["nonce"],
-            "classical": inherited["eval_classical"],
-            "phase": inherited["eval_phase"],
-            "ancilla": inherited["eval_ancilla"],
-            "avg_t": inherited["avg_t"],
-            "status": inherited["status"],
+        "predeclared_parity_control": {
+            "classification": "historical_explicit_nonce_parity_control",
+            "nonce": predeclared_control["nonce"],
+            "classical": predeclared_control["eval_classical"],
+            "phase": predeclared_control["eval_phase"],
+            "ancilla": predeclared_control["eval_ancilla"],
+            "avg_t": predeclared_control["avg_t"],
+            "status": predeclared_control["status"],
         },
+        "live_negative_control": live_negative_control,
         "ops_bin": authority["ops_bin"],
         "checkpoint": authority["checkpoint"],
+        "live_negative_control_log": authority["live_negative_control_log"],
+        "original_custody_manifest": authority["original_custody_manifest"],
         "nonce_fixture": authority["nonce_fixture"],
         "owned_paths": authority["owned_paths"],
         "executables": authority["executables"],
@@ -1095,13 +1204,162 @@ class PublicationFileSnapshot:
         fsync_directory(self.destination.parent)
 
 
+def _require_identity_file(
+    manifest: dict[str, object],
+    key: str,
+    *,
+    name: str,
+    size: int,
+    sha256: str,
+) -> None:
+    identity = manifest.get(key)
+    if not isinstance(identity, dict) or set(identity) != {"path", "size", "sha256"}:
+        raise RuntimeError(f"invalid active {key} identity")
+    path = identity.get("path")
+    if (
+        not isinstance(path, str)
+        or not Path(path).is_absolute()
+        or Path(path).name != name
+        or identity.get("size") != size
+        or identity.get("sha256") != sha256
+    ):
+        raise RuntimeError(f"active {key} identity differs from the 01c019d authority")
+
+
+def verify_active_tsv_bytes(tsv: bytes) -> None:
+    try:
+        lines = tsv.decode("ascii").splitlines()
+    except UnicodeDecodeError as error:
+        raise RuntimeError("active parity TSV is not ASCII") from error
+    if not lines or tuple(lines[0].split("\t")) != TSV_COLUMNS:
+        raise RuntimeError("active parity TSV header is noncanonical")
+    try:
+        rows = [
+            dict(zip(TSV_COLUMNS, line.split("\t"), strict=True))
+            for line in lines[1:]
+        ]
+    except ValueError as error:
+        raise RuntimeError("active parity TSV row width is noncanonical") from error
+    if len(rows) != len(EXPECTED_NONCES):
+        raise RuntimeError("active parity TSV row count is noncanonical")
+    if tuple(int(row["nonce"]) for row in rows) != EXPECTED_NONCES:
+        raise RuntimeError("active parity TSV nonce order differs from the predeclaration")
+    if any(row["cpu_classical"] != row["eval_classical"] for row in rows):
+        raise RuntimeError("active parity TSV contains a CPU/evaluator mismatch")
+    control = rows[PREDECLARED_CONTROL_INDEX]
+    if (
+        control["eval_classical"],
+        control["eval_phase"],
+        control["eval_ancilla"],
+        control["avg_t"],
+        control["status"],
+    ) != ("28", "12", "0", "908686.110", "FAIL"):
+        raise RuntimeError("active historical explicit-nonce parity control drifted")
+
+
+def verify_active_manifest_identity(manifest: dict[str, object]) -> None:
+    exact_scalars = {
+        "schema": PARITY_SCHEMA,
+        "authority_classification": AUTHORITY_CLASSIFICATION,
+        "predeclaration_commit": PREDECLARATION_COMMIT,
+        "source_commit": SOURCE_COMMIT,
+        "source_tree": SOURCE_TREE,
+        "source_parent_commit": SOURCE_PARENT_COMMIT,
+        "source_parent_tree": SOURCE_PARENT_TREE,
+        "collections": 2,
+        "row_count": len(EXPECTED_NONCES),
+        "development_rows": DEVELOPMENT_COUNT,
+        "heldout_rows": HELDOUT_COUNT,
+        "cpu_evaluator_equalities": len(EXPECTED_NONCES),
+        "ledger_restored": True,
+    }
+    for key, value in exact_scalars.items():
+        if manifest.get(key) != value:
+            raise RuntimeError(f"active parity manifest {key} is not exact")
+    if manifest.get("geometry") != {"rounds_div": ROUNDS_DIV, "rounds_mul": ROUNDS_MUL}:
+        raise RuntimeError("active parity geometry is not exact")
+    if manifest.get("tsv_columns") != list(TSV_COLUMNS):
+        raise RuntimeError("active parity TSV columns are not exact")
+
+    _require_identity_file(
+        manifest,
+        "ops_bin",
+        name=OPS_NAME,
+        size=OPS_SIZE,
+        sha256=OPS_SHA256,
+    )
+    _require_identity_file(
+        manifest,
+        "checkpoint",
+        name=CHECKPOINT_NAME,
+        size=CHECKPOINT_SIZE,
+        sha256=CHECKPOINT_SHA256,
+    )
+    _require_identity_file(
+        manifest,
+        "nonce_fixture",
+        name=EXACT_NONCES.name,
+        size=len(EXPECTED_NONCE_BYTES),
+        sha256=NONCE_SHA256,
+    )
+    _require_identity_file(
+        manifest,
+        "live_negative_control_log",
+        name=LIVE_NEGATIVE_CONTROL_LOG_NAME,
+        size=LIVE_NEGATIVE_CONTROL_LOG_SIZE,
+        sha256=LIVE_NEGATIVE_CONTROL_LOG_SHA256,
+    )
+    _require_identity_file(
+        manifest,
+        "original_custody_manifest",
+        name=ORIGINAL_CUSTODY_MANIFEST_NAME,
+        size=ORIGINAL_CUSTODY_MANIFEST_SIZE,
+        sha256=ORIGINAL_CUSTODY_MANIFEST_SHA256,
+    )
+
+    if manifest.get("predeclared_parity_control") != {
+        "classification": "historical_explicit_nonce_parity_control",
+        "nonce": str(PREDECLARED_CONTROL_NONCE),
+        "classical": "28",
+        "phase": "12",
+        "ancilla": "0",
+        "avg_t": "908686.110",
+        "status": "FAIL",
+    }:
+        raise RuntimeError("historical parity control was relabeled or changed")
+    if manifest.get("live_negative_control") != {
+        "classification": "official_live_inherited_negative_control",
+        "nonce": str(LIVE_NEGATIVE_CONTROL_NONCE),
+        "cpu_classical": "22",
+        "eval_classical": "22",
+        "eval_phase": "12",
+        "eval_ancilla": "0",
+        "avg_t": "908692.676",
+        "status": "FAIL",
+    }:
+        raise RuntimeError("official live negative control was relabeled or changed")
+
+    owned_paths = manifest.get("owned_paths")
+    if owned_paths != OWNED_PATH_HASHES:
+        raise RuntimeError("active installed source identities are not exact")
+    executables = manifest.get("executables")
+    if not isinstance(executables, dict) or set(executables) != set(EXPECTED_EXECUTABLE_SHA256):
+        raise RuntimeError("active executable identities are incomplete")
+    for role, digest in EXPECTED_EXECUTABLE_SHA256.items():
+        identity = executables.get(role)
+        if not isinstance(identity, dict) or identity.get("sha256") != digest:
+            raise RuntimeError(f"active {role} executable identity is not exact")
+
+
 def verify_pair_bytes(tsv: bytes, manifest_bytes: bytes) -> dict[str, object]:
     try:
         manifest = json.loads(manifest_bytes.decode("ascii"))
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise RuntimeError(f"invalid parity manifest: {error}") from error
-    if not isinstance(manifest, dict) or manifest.get("schema") != "pingpong-parity-v1":
+    if not isinstance(manifest, dict) or manifest.get("schema") != PARITY_SCHEMA:
         raise RuntimeError("invalid parity manifest schema")
+    verify_active_manifest_identity(manifest)
+    verify_active_tsv_bytes(tsv)
     expected_tsv_sha256 = manifest.get("tsv_sha256")
     if not isinstance(expected_tsv_sha256, str) or re.fullmatch(
         r"[0-9a-f]{64}", expected_tsv_sha256
@@ -1354,6 +1612,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--evaluator", type=Path)
     parser.add_argument("--ops-bin", type=Path, required=True)
     parser.add_argument("--checkpoint", type=Path, required=True)
+    parser.add_argument("--negative-control-log", type=Path, required=True)
+    parser.add_argument("--original-custody-manifest", type=Path, required=True)
     parser.add_argument("--nonces", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--jobs", type=int, default=12)
@@ -1368,6 +1628,8 @@ def main() -> None:
     evaluator = (arguments.evaluator or filter_binary.with_name("eval_circuit")).resolve()
     ops_bin = arguments.ops_bin.resolve()
     checkpoint = arguments.checkpoint.resolve()
+    negative_control_log = arguments.negative_control_log.resolve()
+    original_custody_manifest = arguments.original_custody_manifest.resolve()
     nonce_file = arguments.nonces.resolve()
     output = arguments.output.resolve()
     manifest_output = output.with_suffix(".manifest.json")
@@ -1397,7 +1659,18 @@ def main() -> None:
                 ops_bin,
                 checkpoint,
                 nonce_file,
+                negative_control_log,
+                original_custody_manifest,
             ),
+        )
+        first_live_negative_control = collect_live_negative_control(
+            1,
+            challenge,
+            filter_binary,
+            builder,
+            evaluator,
+            ops_bin,
+            ledger,
         )
         first_rows = collect_pass(
             1,
@@ -1412,7 +1685,22 @@ def main() -> None:
             arguments.jobs,
         )
         first_tsv = canonical_tsv(first_rows)
-        first_manifest = canonical_manifest(first_rows, first_tsv, initial_authority, ledger)
+        first_manifest = canonical_manifest(
+            first_rows,
+            first_tsv,
+            initial_authority,
+            ledger,
+            first_live_negative_control,
+        )
+        second_live_negative_control = collect_live_negative_control(
+            2,
+            challenge,
+            filter_binary,
+            builder,
+            evaluator,
+            ops_bin,
+            ledger,
+        )
         second_rows = collect_pass(
             2,
             challenge,
@@ -1426,7 +1714,15 @@ def main() -> None:
             arguments.jobs,
         )
         second_tsv = canonical_tsv(second_rows)
-        second_manifest = canonical_manifest(second_rows, second_tsv, initial_authority, ledger)
+        second_manifest = canonical_manifest(
+            second_rows,
+            second_tsv,
+            initial_authority,
+            ledger,
+            second_live_negative_control,
+        )
+        if first_live_negative_control != second_live_negative_control:
+            raise RuntimeError("second live negative control produced different evidence")
         if first_tsv != second_tsv:
             raise RuntimeError("second trusted collection produced different TSV bytes")
         if first_manifest != second_manifest:
@@ -1441,6 +1737,8 @@ def main() -> None:
                 ops_bin,
                 checkpoint,
                 nonce_file,
+                negative_control_log,
+                original_custody_manifest,
             ),
         )
         if final_authority != initial_authority:
@@ -1461,6 +1759,7 @@ def main() -> None:
     print(f"rows={len(first_rows)}")
     print(f"cpu_evaluator_equalities={len(EXPECTED_NONCES)}")
     print("double_collection=byte-identical")
+    print("live_negative_control_double_collection=byte-identical")
     print("ledger_restored=exact")
     print(f"tsv_sha256={sha256_bytes(first_tsv)}")
     print(f"manifest_sha256={sha256_bytes(first_manifest)}")

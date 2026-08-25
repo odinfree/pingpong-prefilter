@@ -11,19 +11,22 @@ a paid screen, candidate validation, promotion, and submission are not closed.
 
 | field | admitted value |
 |---|---|
-| challenge commit | `5a610ec0fc1025d06faa3117333d2dc8248a6a5d` |
-| challenge tree | `40f31e2c31f04e480042dcf1ed3f705d3fe262a3` |
+| challenge commit | `01c019d5eac64739baf121bb25c5b732552b1106` |
+| challenge tree | `2b3b07e278cc1d9a888520b43a6026acc9a08faf` |
+| parent commit | `037b888f9e43a78b7ad3d31d9f4719b8ca161ae7` |
+| parent tree | `a9d641f0ff19110a04aa2125434d0c778bdfbbde` |
+| candidate nonce | `900613964630` |
 | effective geometry | divide `694`, multiply `693` |
 | required elisions | lazy odd `1`, round-zero a0 `1`, generic s2 `1` |
 | peak qubits | `1263` |
-| generated binding SHA-256 | `a2b78ba0f097c97ec6604efbce433df3a1fff14e22581f021927b8c8fe0e82f1` |
+| generated binding SHA-256 | `fe347482467f03b6fc4cfea041926b4c71ee23ab0aa434c4cfb3bcbfb05c428e` |
 | operation count | `12,550,038` |
-| compressed `QECCOPSZ` size | `45,761,657` bytes |
-| compressed `QECCOPSZ` SHA-256 | `961049d362033b9d7168ce9d87de96f07e0aa675b68780aaf5a0fddd4421502d` |
+| compressed `QECCOPSZ` size | `45,761,654` bytes |
+| compressed `QECCOPSZ` SHA-256 | `3d4e466365dc4345e81bc45200ab862da9eaa308780d17e940532b381b1516a5` |
 | checkpoint schema | `PPFSCKP2` |
 | checkpoint size / payload | `8,086` / `8,070` bytes |
 | checkpoint residual length | `72` bytes |
-| checkpoint SHA-256 | `7fb030d5a1b3eeea02a31cf8dcee63ed31f8cffeebc3aa31f987c5dd0fafd056` |
+| checkpoint SHA-256 | `9f297217bc96d89450230b6e09113280a3ae5b79ffa337c2036aff409fe615e7` |
 
 The exact coefficient-replay fold widths are divide `54` and multiply `53`.
 Both value-walk round-zero reverse paths use fold `54`; multiply fold `53` is
@@ -49,7 +52,7 @@ Source/model/artifact closure:
 
 - `tools/extract_source_binding.py` binds the exact commit/tree, width data,
   source defaults, and the Q1263 generic-s2 selector/materialization blocks;
-- `generated/5a610ec-694-693-binding.rs` is 4,372 bytes at the pinned digest;
+- `generated/01c019d-694-693-binding.rs` is 4,585 bytes at the pinned digest;
 - the source selftests and schedule dump controls are forbidden in production;
 - the runtime requires all five exact Q1263 variables even though the source
   supplies defaults when used outside this diagnostic.
@@ -69,17 +72,23 @@ Fresh Q1263 CPU/trusted-evaluator parity closure:
 - the fixed 256-row P3 fixture is
   `558218012f4b52afd8a64be7f0c09aef6c85a64ee11ef1463685ce25558667df`;
 - two fresh 32-row collections were byte-identical, with all 32 CPU classical
-  counts equal to the trusted evaluator; the inherited negative control remained
-  exactly `28/12/0` at average T-count `908686.110`;
+  counts equal to the trusted evaluator;
+- `82505456522172` remains only the historical explicit-nonce parity control at
+  `28/12/0`, average T-count `908686.110`;
+- the separately recollected official live inherited control `900613964630`
+  matched CPU/evaluator classical `22/22`, phase `12`, ancilla `0`, average
+  T-count `908692.676`, in both passes;
 - the sealed TSV SHA-256 is
   `80e55b3663529af8fb056eacb641c14a4df5bc249a029935e18bf5b17a41b80e`;
 - the authority manifest SHA-256 is
-  `7790e782457c413f45bed770db2cde36c8f9c4095a2f5777cf39833fecfde423`.
+  `d402adab34e7b689b538d185478811b6d0f9367920bea3054ec2e5293f15061e`.
 
-The `522d002-694-693-*` fixture, TSV, and manifest files are historical Q1266
-evidence only. The active collector and fixture contracts select only the
-exclusive `5a610ec-694-693-*` files. Old fixture references remain solely in the
-disabled historical provider wrapper and its tests; the preserved
+The `522d002-694-693-*` files are historical Q1266 evidence. The
+`5a610ec-694-693-*` files are historical Q1263 parity/predeclaration evidence.
+The active collector and runner select only the `01c019d-694-693-*` names and
+require the v2 live-context manifest with the parity TSV. Historical fixture
+references remain solely in clearly historical tests and the disabled legacy
+provider wrapper; the preserved
 `HARD_NACK_PROVIDER` gate prevents that wrapper from becoming production
 authority.
 
@@ -106,7 +115,7 @@ not production authority.
 ```bash
 python3 tools/install_into_challenge.py \
   --challenge /absolute/path/to/q1263-challenge \
-  --binding generated/5a610ec-694-693-binding.rs
+  --binding generated/01c019d-694-693-binding.rs
 
 /usr/bin/env -i PATH=/usr/bin:/bin HOME=/absolute/build-home \
   SUB4_PP_ROUNDS=694 SUB4_PP_ROUNDS_MUL=693 \

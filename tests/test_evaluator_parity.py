@@ -18,21 +18,23 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests" / "fixtures"
-NONCES = FIXTURES / "5a610ec-694-693-nonces.txt"
-PARITY = FIXTURES / "5a610ec-694-693-parity.tsv"
-MANIFEST = FIXTURES / "5a610ec-694-693-parity.manifest.json"
+NONCES = FIXTURES / "01c019d-694-693-nonces.txt"
+PARITY = FIXTURES / "01c019d-694-693-parity.tsv"
+MANIFEST = FIXTURES / "01c019d-694-693-parity.manifest.json"
 COLLECTOR = ROOT / "tools" / "collect_parity_fixtures.py"
 PREDECLARATION_COMMIT = "4a6dcd1b82a3677006cb33d48e70aab0ceb869ac"
-SOURCE_COMMIT = "5a610ec0fc1025d06faa3117333d2dc8248a6a5d"
-SOURCE_TREE = "40f31e2c31f04e480042dcf1ed3f705d3fe262a3"
-OPS_SHA256 = "961049d362033b9d7168ce9d87de96f07e0aa675b68780aaf5a0fddd4421502d"
-CHECKPOINT_SHA256 = "7fb030d5a1b3eeea02a31cf8dcee63ed31f8cffeebc3aa31f987c5dd0fafd056"
+SOURCE_COMMIT = "01c019d5eac64739baf121bb25c5b732552b1106"
+SOURCE_TREE = "2b3b07e278cc1d9a888520b43a6026acc9a08faf"
+SOURCE_PARENT_COMMIT = "037b888f9e43a78b7ad3d31d9f4719b8ca161ae7"
+SOURCE_PARENT_TREE = "a9d641f0ff19110a04aa2125434d0c778bdfbbde"
+OPS_SHA256 = "3d4e466365dc4345e81bc45200ab862da9eaa308780d17e940532b381b1516a5"
+CHECKPOINT_SHA256 = "9f297217bc96d89450230b6e09113280a3ae5b79ffa337c2036aff409fe615e7"
 PARITY_SHA256 = "80e55b3663529af8fb056eacb641c14a4df5bc249a029935e18bf5b17a41b80e"
-MANIFEST_SHA256 = "7790e782457c413f45bed770db2cde36c8f9c4095a2f5777cf39833fecfde423"
+MANIFEST_SHA256 = "d402adab34e7b689b538d185478811b6d0f9367920bea3054ec2e5293f15061e"
 EXECUTABLE_SHA256 = {
-    "build_circuit": "414d4ded6bff65670c24a3131d3179c580d13566a5768c0f7000642dd2bab6cb",
-    "eval_circuit": "48bd3439d76e25470e7696c9511781bbcab1a7bc42f14264f0a5db5050ea3da5",
-    "pingpong_filter": "ecda2a0470c950ea55ee8a909c39c6855771109ba5343770a692a3757b4d9c9f",
+    "build_circuit": "0becf236c1a970fc26f85dff2cf2b8c7f0b32e75866b9d71da9646dbd32f4a00",
+    "eval_circuit": "4f76f53aeff1f0a9800d04455b898c161cbe4e4b435e6b0d22e4c1e9157b12b4",
+    "pingpong_filter": "e5418757d56e2e170609cbf1131574befc2eb156a17e2dc869cc8febe9df8698",
 }
 TSV_COLUMNS = (
     "set",
@@ -79,34 +81,39 @@ class NoncePredeclarationTests(unittest.TestCase):
 class CollectorUnitTests(unittest.TestCase):
     @staticmethod
     def pair_manifest(tsv: bytes) -> bytes:
+        manifest = json.loads(MANIFEST.read_text("ascii"))
+        manifest["tsv_sha256"] = hashlib.sha256(tsv).hexdigest()
         return (
-            json.dumps(
-                {
-                    "schema": "pingpong-parity-v1",
-                    "tsv_sha256": hashlib.sha256(tsv).hexdigest(),
-                },
-                sort_keys=True,
-                indent=2,
-            )
+            json.dumps(manifest, sort_keys=True, indent=2)
             + "\n"
         ).encode("ascii")
+
+    @staticmethod
+    def pair_variants() -> tuple[bytes, bytes]:
+        old = PARITY.read_bytes()
+        new = old.replace(b"908693.033", b"908693.034", 1)
+        if new == old:
+            raise AssertionError("active parity variant seam is absent")
+        return old, new
 
     def test_named_population_boundaries_are_derived_from_predeclaration(self) -> None:
         collector = load_collector(self)
         for name in (
             "DEVELOPMENT_COUNT",
             "HELDOUT_COUNT",
-            "NEGATIVE_CONTROL_NONCE",
-            "NEGATIVE_CONTROL_INDEX",
+            "PREDECLARED_CONTROL_NONCE",
+            "PREDECLARED_CONTROL_INDEX",
+            "LIVE_NEGATIVE_CONTROL_NONCE",
         ):
             self.assertTrue(hasattr(collector, name), f"RED: missing named constant {name}")
         self.assertEqual(collector.DEVELOPMENT_COUNT, 16)
         self.assertEqual(collector.HELDOUT_COUNT, 16)
-        self.assertEqual(collector.NEGATIVE_CONTROL_NONCE, 82505456522172)
+        self.assertEqual(collector.PREDECLARED_CONTROL_NONCE, 82505456522172)
         self.assertEqual(
-            collector.NEGATIVE_CONTROL_INDEX,
-            EXPECTED_NONCES.index(collector.NEGATIVE_CONTROL_NONCE),
+            collector.PREDECLARED_CONTROL_INDEX,
+            EXPECTED_NONCES.index(collector.PREDECLARED_CONTROL_NONCE),
         )
+        self.assertEqual(collector.LIVE_NEGATIVE_CONTROL_NONCE, 900613964630)
 
     def test_predeclaration_parent_check_rejects_inherited_git_dir_fail_open(self) -> None:
         collector = load_collector(self)
@@ -178,9 +185,13 @@ class CollectorUnitTests(unittest.TestCase):
             )
             false_predeclaration = git("rev-parse", "HEAD")
             canonical_repository = repository.resolve()
+            active_nonce_file = repository / "tests/fixtures/01c019d-694-693-nonces.txt"
+            active_nonce_file.write_bytes(EXPECTED_NONCE_BYTES)
 
             with (
                 mock.patch.object(collector, "ROOT", canonical_repository),
+                mock.patch.object(collector, "PREDECLARED_NONCES", nonce_file),
+                mock.patch.object(collector, "EXACT_NONCES", active_nonce_file),
                 mock.patch.object(
                     collector, "PREDECLARATION_COMMIT", false_predeclaration
                 ),
@@ -194,7 +205,7 @@ class CollectorUnitTests(unittest.TestCase):
                     RuntimeError,
                     "nonce fixture predates the declared predeclaration commit",
                 ):
-                    collector.validate_predeclaration(nonce_file)
+                    collector.validate_predeclaration(active_nonce_file)
 
     def test_collector_is_bound_to_current_q1263_local_parity_authority(self) -> None:
         collector = load_collector(self)
@@ -205,11 +216,11 @@ class CollectorUnitTests(unittest.TestCase):
         self.assertIs(collector.CURRENT_REPAIR_AUTHORITY, True)
         self.assertEqual(
             collector.OWNED_PATH_HASHES["src/bin/pingpong_filter.rs"],
-            "fedb7a7353a9dc3d8fd70ed4cf33f265b0ab82328bbe748cc66fd56cc103148f",
+            "21ba315bb1ed39541a10008ecdd1b7d8878110342159e8b4186f46ed30d56bae",
         )
         self.assertEqual(
             collector.EXPECTED_EXECUTABLE_SHA256["pingpong_filter"],
-            "ecda2a0470c950ea55ee8a909c39c6855771109ba5343770a692a3757b4d9c9f",
+            "e5418757d56e2e170609cbf1131574befc2eb156a17e2dc869cc8febe9df8698",
         )
         self.assertEqual(
             collector.exact_env(),
@@ -515,9 +526,8 @@ class CollectorUnitTests(unittest.TestCase):
             directory = Path(temporary)
             tsv_path = directory / "parity.tsv"
             manifest_path = directory / "parity.manifest.json"
-            old_tsv = b"old\n"
+            old_tsv, new_tsv = self.pair_variants()
             old_manifest = self.pair_manifest(old_tsv)
-            new_tsv = b"new\n"
             new_manifest = self.pair_manifest(new_tsv)
             collector.publish_pair_transactionally(
                 tsv_path,
@@ -572,9 +582,8 @@ class CollectorUnitTests(unittest.TestCase):
             directory = Path(temporary)
             tsv_path = directory / "parity.tsv"
             manifest_path = directory / "parity.manifest.json"
-            old_tsv = b"old\n"
+            old_tsv, new_tsv = self.pair_variants()
             old_manifest = self.pair_manifest(old_tsv)
-            new_tsv = b"new\n"
             new_manifest = self.pair_manifest(new_tsv)
             collector.publish_pair_transactionally(
                 tsv_path,
@@ -623,7 +632,7 @@ class CollectorUnitTests(unittest.TestCase):
             directory = Path(temporary)
             tsv_path = directory / "parity.tsv"
             manifest_path = directory / "parity.manifest.json"
-            tsv = b"sealed\n"
+            tsv, mutated_tsv = self.pair_variants()
             manifest = self.pair_manifest(tsv)
             collector.publish_pair_transactionally(tsv_path, tsv, manifest_path, manifest)
             collector.verify_published_pair(tsv_path, manifest_path)
@@ -660,7 +669,7 @@ class CollectorUnitTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "incomplete parity pair"):
                 collector.verify_published_pair(tsv_path, manifest_path)
             manifest_path.write_bytes(manifest)
-            tsv_path.write_bytes(b"mutated\n")
+            tsv_path.write_bytes(mutated_tsv)
             with self.assertRaisesRegex(RuntimeError, "TSV SHA-256"):
                 collector.verify_published_pair(tsv_path, manifest_path)
 
@@ -694,14 +703,17 @@ class ParityFixtureContractTests(unittest.TestCase):
             ),
             ("28", "12", "0", "908686.110"),
         )
+        self.assertNotEqual(inherited["nonce"], "900613964630")
 
     def test_manifest_seals_authorities_and_double_collection(self) -> None:
         self.assertTrue(MANIFEST.is_file(), "RED: parity manifest has not been collected")
         manifest = json.loads(MANIFEST.read_text("ascii"))
-        self.assertEqual(manifest["schema"], "pingpong-parity-v1")
+        self.assertEqual(manifest["schema"], "pingpong-parity-v2")
         self.assertEqual(manifest["predeclaration_commit"], PREDECLARATION_COMMIT)
         self.assertEqual(manifest["source_commit"], SOURCE_COMMIT)
         self.assertEqual(manifest["source_tree"], SOURCE_TREE)
+        self.assertEqual(manifest["source_parent_commit"], SOURCE_PARENT_COMMIT)
+        self.assertEqual(manifest["source_parent_tree"], SOURCE_PARENT_TREE)
         self.assertEqual(manifest["collections"], 2)
         self.assertEqual(manifest["row_count"], 32)
         self.assertEqual(manifest["development_rows"], 16)
@@ -709,6 +721,23 @@ class ParityFixtureContractTests(unittest.TestCase):
         self.assertEqual(manifest["cpu_evaluator_equalities"], 32)
         self.assertEqual(manifest["ops_bin"]["sha256"], OPS_SHA256)
         self.assertEqual(manifest["checkpoint"]["sha256"], CHECKPOINT_SHA256)
+        self.assertEqual(
+            manifest["predeclared_parity_control"]["classification"],
+            "historical_explicit_nonce_parity_control",
+        )
+        self.assertEqual(
+            manifest["live_negative_control"],
+            {
+                "classification": "official_live_inherited_negative_control",
+                "nonce": "900613964630",
+                "cpu_classical": "22",
+                "eval_classical": "22",
+                "eval_phase": "12",
+                "eval_ancilla": "0",
+                "avg_t": "908692.676",
+                "status": "FAIL",
+            },
+        )
         self.assertEqual(manifest["tsv_sha256"], hashlib.sha256(PARITY.read_bytes()).hexdigest())
         for name in ("build_circuit", "eval_circuit", "pingpong_filter"):
             executable = manifest["executables"][name]

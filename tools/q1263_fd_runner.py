@@ -28,29 +28,35 @@ from typing import Any, BinaryIO, Callable, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
 
-SOURCE_COMMIT = "5a610ec0fc1025d06faa3117333d2dc8248a6a5d"
-SOURCE_TREE = "40f31e2c31f04e480042dcf1ed3f705d3fe262a3"
-BINDING_SIZE = 4_372
-BINDING_SHA256 = "a2b78ba0f097c97ec6604efbce433df3a1fff14e22581f021927b8c8fe0e82f1"
+SOURCE_COMMIT = "01c019d5eac64739baf121bb25c5b732552b1106"
+SOURCE_TREE = "2b3b07e278cc1d9a888520b43a6026acc9a08faf"
+SOURCE_PARENT_COMMIT = "037b888f9e43a78b7ad3d31d9f4719b8ca161ae7"
+SOURCE_PARENT_TREE = "a9d641f0ff19110a04aa2125434d0c778bdfbbde"
+CANDIDATE_NONCE = 900_613_964_630
+BINDING_NAME = "generated/01c019d-694-693-binding.rs"
+BINDING_SIZE = 4_585
+BINDING_SHA256 = "fe347482467f03b6fc4cfea041926b4c71ee23ab0aa434c4cfb3bcbfb05c428e"
 OPS_COUNT = 12_550_038
-OPS_SIZE = 45_761_657
-OPS_SHA256 = "961049d362033b9d7168ce9d87de96f07e0aa675b68780aaf5a0fddd4421502d"
+OPS_NAME = "candidate-tree-2b3b07e-nonce-900613964630.ops.bin"
+OPS_SIZE = 45_761_654
+OPS_SHA256 = "3d4e466365dc4345e81bc45200ab862da9eaa308780d17e940532b381b1516a5"
 
 CHECKPOINT_SCHEMA = "PPFSCKP2"
 CHECKPOINT_SIZE = 8_086
 CHECKPOINT_PAYLOAD_SIZE = 8_070
 CHECKPOINT_RESIDUAL_BYTES = 72
 # Two independent Q1263 checkpoint builds and two host parsers agree exactly.
-CHECKPOINT_SHA256 = "7fb030d5a1b3eeea02a31cf8dcee63ed31f8cffeebc3aa31f987c5dd0fafd056"
+CHECKPOINT_NAME = "exact-01c019d-2b3b07e-nonce-900613964630.ppfsckp2"
+CHECKPOINT_SHA256 = "9f297217bc96d89450230b6e09113280a3ae5b79ffa337c2036aff409fe615e7"
 CHECKPOINT_INSPECTION_STDOUT = (
     "checkpoint=ok\n"
     "payload_bytes=8070\n"
     "n_ops=12550038\n"
     "residual_len=72\n"
-    "source_commit=5a610ec0fc1025d06faa3117333d2dc8248a6a5d\n"
-    "source_tree=40f31e2c31f04e480042dcf1ed3f705d3fe262a3\n"
-    "binding_sha256=a2b78ba0f097c97ec6604efbce433df3a1fff14e22581f021927b8c8fe0e82f1\n"
-    "ops_bin_sha256=961049d362033b9d7168ce9d87de96f07e0aa675b68780aaf5a0fddd4421502d\n"
+    "source_commit=01c019d5eac64739baf121bb25c5b732552b1106\n"
+    "source_tree=2b3b07e278cc1d9a888520b43a6026acc9a08faf\n"
+    "binding_sha256=fe347482467f03b6fc4cfea041926b4c71ee23ab0aa434c4cfb3bcbfb05c428e\n"
+    "ops_bin_sha256=3d4e466365dc4345e81bc45200ab862da9eaa308780d17e940532b381b1516a5\n"
     "rounds=694/693\n"
     "folds=54/53\n"
     "domains=54/53/58/66\n"
@@ -91,24 +97,61 @@ CPU_SELFTEST_STDERR = (
     + "\n"
 ).encode("ascii")
 
-NONCES_32_NAME = "tests/fixtures/5a610ec-694-693-nonces.txt"
+NONCES_32_NAME = "tests/fixtures/01c019d-694-693-nonces.txt"
 NONCES_32_SHA256 = "cbc0eaa39a4369482483d03b1bf1a8db0f2b6453aa2eeccc2c839ba428253eee"
 NONCES_32_SIZE = 226
 NONCES_32_COUNT = 32
 NONCES_32_NORMALIZED_SHA256 = (
     "4cb0c36def4bdb0a138391b2db07ea7c333fafd70ca7813852e844ab1213c621"
 )
-CONTROL_PARITY_NAME = "tests/fixtures/5a610ec-694-693-parity.tsv"
+CONTROL_PARITY_NAME = "tests/fixtures/01c019d-694-693-parity.tsv"
 CONTROL_PARITY_SHA256 = "80e55b3663529af8fb056eacb641c14a4df5bc249a029935e18bf5b17a41b80e"
 CONTROL_PARITY_SIZE = 1_483
 CONTROL_ROWS_SHA256 = "bcd6ce6b3c2bfb4a2f110a7e1671c1d3cc239991af867ab2801567cec2499c2a"
-P3_NONCES_NAME = "tests/fixtures/5a610ec-694-693-p3-nonces-256.txt"
+CONTROL_MANIFEST_NAME = "tests/fixtures/01c019d-694-693-parity.manifest.json"
+CONTROL_MANIFEST_SCHEMA = "pingpong-parity-v2"
+CONTROL_MANIFEST_SHA256 = "d402adab34e7b689b538d185478811b6d0f9367920bea3054ec2e5293f15061e"
+CONTROL_MANIFEST_SIZE = 4_981
+P3_NONCES_NAME = "tests/fixtures/01c019d-694-693-p3-nonces-256.txt"
 P3_NONCES_SHA256 = "558218012f4b52afd8a64be7f0c09aef6c85a64ee11ef1463685ce25558667df"
 P3_NONCES_SIZE = 3_721
 P3_PARITY_COUNT = 256
 P3_NORMALIZED_NONCES_SHA256 = (
     "9922d470ecccf9bc91f906b61b89ea256b17fd45dfe9c7788630a324a15119c9"
 )
+
+LIVE_NEGATIVE_CONTROL = {
+    "classification": "official_live_inherited_negative_control",
+    "nonce": str(CANDIDATE_NONCE),
+    "cpu_classical": "22",
+    "eval_classical": "22",
+    "eval_phase": "12",
+    "eval_ancilla": "0",
+    "avg_t": "908692.676",
+    "status": "FAIL",
+}
+PREDECLARED_PARITY_CONTROL = {
+    "classification": "historical_explicit_nonce_parity_control",
+    "nonce": "82505456522172",
+    "classical": "28",
+    "phase": "12",
+    "ancilla": "0",
+    "avg_t": "908686.110",
+    "status": "FAIL",
+}
+LIVE_NEGATIVE_CONTROL_LOG_NAME = "official-negative-control-9024.log"
+LIVE_NEGATIVE_CONTROL_LOG_SIZE = 3_261
+LIVE_NEGATIVE_CONTROL_LOG_SHA256 = (
+    "aa864521d64fd8ccb825fb55f24d95d9bc740269e1dee650ad5c602e31fea16d"
+)
+ORIGINAL_CUSTODY_MANIFEST_NAME = "MANIFEST.source-rebase-baf956e5.md"
+ORIGINAL_CUSTODY_MANIFEST_SIZE = 6_792
+ORIGINAL_CUSTODY_MANIFEST_SHA256 = (
+    "baf956e50e445c39a206675d295ef3866dd828dd399d05854f8236a247b874b8"
+)
+CUSTODY_MANIFEST_NAME = "MANIFEST.md"
+CUSTODY_MANIFEST_SIZE = 11_627
+CUSTODY_MANIFEST_SHA256 = "17b247f0f14a5291feda5e5003ecb06b2e329e4dafc68b80147b1bc0858fc2fd"
 
 P4_START = 75_477_988_409_344
 P4_STOP = 75_478_088_409_344
@@ -224,28 +267,29 @@ def _strict_json(data: bytes) -> dict[str, object]:
     return document
 
 
-def bound_authority_document() -> dict[str, object]:
-    """Return exact Q1263 authority, or fail before any data-plane action."""
-
-    missing: list[str] = []
-    if not _is_sha256(CHECKPOINT_SHA256):
-        missing.append("checkpoint.sha256")
-    for label, value in (
-        ("fixtures.nonces_32.name", NONCES_32_NAME),
-        ("fixtures.nonces_32.sha256", NONCES_32_SHA256),
-        ("fixtures.p3_nonces_256.name", P3_NONCES_NAME),
-        ("fixtures.p3_nonces_256.sha256", P3_NONCES_SHA256),
-    ):
-        if not value:
-            missing.append(label)
-    if missing:
-        raise AuthorityUnbound("unbound authority: " + ", ".join(missing))
+def _authority_document_unchecked() -> dict[str, object]:
     return {
-        "schema": "q1263-discovery-authority-v1",
-        "source": {"commit": SOURCE_COMMIT, "tree": SOURCE_TREE},
-        "binding": {"size": BINDING_SIZE, "sha256": BINDING_SHA256},
-        "artifact": {"count": OPS_COUNT, "size": OPS_SIZE, "sha256": OPS_SHA256},
+        "schema": "q1263-discovery-authority-v2",
+        "source": {
+            "commit": SOURCE_COMMIT,
+            "tree": SOURCE_TREE,
+            "parent_commit": SOURCE_PARENT_COMMIT,
+            "parent_tree": SOURCE_PARENT_TREE,
+            "candidate_nonce": str(CANDIDATE_NONCE),
+        },
+        "binding": {
+            "name": BINDING_NAME,
+            "size": BINDING_SIZE,
+            "sha256": BINDING_SHA256,
+        },
+        "artifact": {
+            "name": OPS_NAME,
+            "count": OPS_COUNT,
+            "size": OPS_SIZE,
+            "sha256": OPS_SHA256,
+        },
         "checkpoint": {
+            "name": CHECKPOINT_NAME,
             "schema": CHECKPOINT_SCHEMA,
             "size": CHECKPOINT_SIZE,
             "payload_size": CHECKPOINT_PAYLOAD_SIZE,
@@ -253,11 +297,50 @@ def bound_authority_document() -> dict[str, object]:
             "sha256": CHECKPOINT_SHA256,
         },
         "fixtures": {
-            "nonces_32": {"name": NONCES_32_NAME, "sha256": NONCES_32_SHA256},
+            "nonces_32": {
+                "name": NONCES_32_NAME,
+                "size": NONCES_32_SIZE,
+                "count": NONCES_32_COUNT,
+                "sha256": NONCES_32_SHA256,
+                "normalized_values_sha256": NONCES_32_NORMALIZED_SHA256,
+            },
+            "control_parity": {
+                "name": CONTROL_PARITY_NAME,
+                "size": CONTROL_PARITY_SIZE,
+                "sha256": CONTROL_PARITY_SHA256,
+                "normalized_rows_sha256": CONTROL_ROWS_SHA256,
+            },
+            "control_manifest": {
+                "name": CONTROL_MANIFEST_NAME,
+                "schema": CONTROL_MANIFEST_SCHEMA,
+                "size": CONTROL_MANIFEST_SIZE,
+                "sha256": CONTROL_MANIFEST_SHA256,
+            },
             "p3_nonces_256": {
                 "name": P3_NONCES_NAME,
+                "size": P3_NONCES_SIZE,
                 "sha256": P3_NONCES_SHA256,
                 "count": P3_PARITY_COUNT,
+                "normalized_values_sha256": P3_NORMALIZED_NONCES_SHA256,
+            },
+        },
+        "predeclared_parity_control": dict(PREDECLARED_PARITY_CONTROL),
+        "official_live_negative_control": dict(LIVE_NEGATIVE_CONTROL),
+        "custody": {
+            "live_negative_control_log": {
+                "name": LIVE_NEGATIVE_CONTROL_LOG_NAME,
+                "size": LIVE_NEGATIVE_CONTROL_LOG_SIZE,
+                "sha256": LIVE_NEGATIVE_CONTROL_LOG_SHA256,
+            },
+            "original_manifest": {
+                "name": ORIGINAL_CUSTODY_MANIFEST_NAME,
+                "size": ORIGINAL_CUSTODY_MANIFEST_SIZE,
+                "sha256": ORIGINAL_CUSTODY_MANIFEST_SHA256,
+            },
+            "active_manifest": {
+                "name": CUSTODY_MANIFEST_NAME,
+                "size": CUSTODY_MANIFEST_SIZE,
+                "sha256": CUSTODY_MANIFEST_SHA256,
             },
         },
         "geometry": {"rounds_div": 694, "rounds_mul": 693},
@@ -267,46 +350,55 @@ def bound_authority_document() -> dict[str, object]:
     }
 
 
+def bound_authority_document() -> dict[str, object]:
+    """Return exact Q1263 authority, or fail before any data-plane action."""
+
+    missing = [
+        label
+        for label, value in (
+            ("binding.sha256", BINDING_SHA256),
+            ("artifact.sha256", OPS_SHA256),
+            ("checkpoint.sha256", CHECKPOINT_SHA256),
+            ("fixtures.nonces_32.sha256", NONCES_32_SHA256),
+            ("fixtures.nonces_32.normalized_values_sha256", NONCES_32_NORMALIZED_SHA256),
+            ("fixtures.control_parity.sha256", CONTROL_PARITY_SHA256),
+            ("fixtures.control_parity.normalized_rows_sha256", CONTROL_ROWS_SHA256),
+            ("control_manifest.sha256", CONTROL_MANIFEST_SHA256),
+            ("fixtures.p3_nonces_256.sha256", P3_NONCES_SHA256),
+            (
+                "fixtures.p3_nonces_256.normalized_values_sha256",
+                P3_NORMALIZED_NONCES_SHA256,
+            ),
+            ("custody.live_negative_control_log.sha256", LIVE_NEGATIVE_CONTROL_LOG_SHA256),
+            ("custody.original_manifest.sha256", ORIGINAL_CUSTODY_MANIFEST_SHA256),
+            ("custody.active_manifest.sha256", CUSTODY_MANIFEST_SHA256),
+        )
+        if not _is_sha256(value)
+    ]
+    for label, value in (
+        ("control_manifest.size", CONTROL_MANIFEST_SIZE),
+        ("custody.active_manifest.size", CUSTODY_MANIFEST_SIZE),
+    ):
+        if type(value) is not int or value <= 0:
+            missing.append(label)
+    if missing:
+        raise AuthorityUnbound("unbound authority: " + ", ".join(missing))
+    authority = _authority_document_unchecked()
+    _validate_authority_shape(authority)
+    return authority
+
+
 def _validate_authority_shape(authority: object) -> dict[str, object]:
     if type(authority) is not dict:
         raise ReceiptError("authority must be an object")
-    try:
-        checkpoint = authority["checkpoint"]
-        expected_static = {
-            "schema": "q1263-discovery-authority-v1",
-            "source": {"commit": SOURCE_COMMIT, "tree": SOURCE_TREE},
-            "binding": {"size": BINDING_SIZE, "sha256": BINDING_SHA256},
-            "artifact": {"count": OPS_COUNT, "size": OPS_SIZE, "sha256": OPS_SHA256},
-            "fixtures": {
-                "nonces_32": {"name": NONCES_32_NAME, "sha256": NONCES_32_SHA256},
-                "p3_nonces_256": {
-                    "name": P3_NONCES_NAME,
-                    "sha256": P3_NONCES_SHA256,
-                    "count": P3_PARITY_COUNT,
-                },
-            },
-            "geometry": {"rounds_div": 694, "rounds_mul": 693},
-            "feature_controls": dict(REQUIRED_FEATURE_CONTROLS),
-            "evidence_classification": "discovery_only",
-            "submit": "CLOSED",
-        }
-    except KeyError as error:
-        raise ReceiptError(f"authority is missing {error.args[0]}") from error
+    checkpoint = authority.get("checkpoint")
     if type(checkpoint) is not dict:
         raise ReceiptError("authority checkpoint must be an object")
     checkpoint_sha = checkpoint.get("sha256")
     _require_sha256(checkpoint_sha, "authority checkpoint SHA-256")
     if checkpoint_sha != CHECKPOINT_SHA256:
         raise ReceiptError("authority checkpoint SHA-256 does not match exact Q1263 binding")
-    expected_checkpoint = {
-        "schema": CHECKPOINT_SCHEMA,
-        "size": CHECKPOINT_SIZE,
-        "payload_size": CHECKPOINT_PAYLOAD_SIZE,
-        "residual_bytes": CHECKPOINT_RESIDUAL_BYTES,
-        "sha256": CHECKPOINT_SHA256,
-    }
-    expected = dict(expected_static)
-    expected["checkpoint"] = expected_checkpoint
+    expected = _authority_document_unchecked()
     if authority != expected:
         raise ReceiptError("authority does not match exact Q1263 static bindings")
     return authority
@@ -536,6 +628,10 @@ class P3Custody:
     control_nonces: FrozenFile
     p3_nonces: FrozenFile
     control_parity: FrozenFile
+    control_manifest: FrozenFile
+    live_negative_control_log: FrozenFile
+    original_custody_manifest: FrozenFile
+    active_custody_manifest: FrozenFile
 
     @classmethod
     def open_paths(
@@ -552,6 +648,10 @@ class P3Custody:
         control_nonces_path: os.PathLike[str] | str,
         p3_nonces_path: os.PathLike[str] | str,
         control_parity_path: os.PathLike[str] | str,
+        control_manifest_path: os.PathLike[str] | str,
+        live_negative_control_log_path: os.PathLike[str] | str,
+        original_custody_manifest_path: os.PathLike[str] | str,
+        active_custody_manifest_path: os.PathLike[str] | str,
     ) -> "P3Custody":
         opened: list[FrozenFile] = []
 
@@ -609,6 +709,26 @@ class P3Custody:
                     CONTROL_PARITY_SHA256,
                     size=CONTROL_PARITY_SIZE,
                 ),
+                control_manifest=hold(
+                    control_manifest_path,
+                    CONTROL_MANIFEST_SHA256,
+                    size=CONTROL_MANIFEST_SIZE,
+                ),
+                live_negative_control_log=hold(
+                    live_negative_control_log_path,
+                    LIVE_NEGATIVE_CONTROL_LOG_SHA256,
+                    size=LIVE_NEGATIVE_CONTROL_LOG_SIZE,
+                ),
+                original_custody_manifest=hold(
+                    original_custody_manifest_path,
+                    ORIGINAL_CUSTODY_MANIFEST_SHA256,
+                    size=ORIGINAL_CUSTODY_MANIFEST_SIZE,
+                ),
+                active_custody_manifest=hold(
+                    active_custody_manifest_path,
+                    CUSTODY_MANIFEST_SHA256,
+                    size=CUSTODY_MANIFEST_SIZE,
+                ),
             )
         except BaseException:
             for frozen in reversed(opened):
@@ -625,6 +745,10 @@ class P3Custody:
             self.control_nonces,
             self.p3_nonces,
             self.control_parity,
+            self.control_manifest,
+            self.live_negative_control_log,
+            self.original_custody_manifest,
+            self.active_custody_manifest,
         )
 
     def revalidate(self) -> None:
@@ -2456,6 +2580,12 @@ def make_p3_receipt(
                 "size": CONTROL_PARITY_SIZE,
                 "sha256": CONTROL_PARITY_SHA256,
             },
+            "trusted_manifest": {
+                "name": CONTROL_MANIFEST_NAME,
+                "schema": CONTROL_MANIFEST_SCHEMA,
+                "size": CONTROL_MANIFEST_SIZE,
+                "sha256": CONTROL_MANIFEST_SHA256,
+            },
             "expected_rows": {"size": 322, "sha256": CONTROL_ROWS_SHA256},
             "cpu_capture": control_cpu_capture.document(),
             "gpu_capture": control_gpu_capture.document(),
@@ -2525,6 +2655,7 @@ def validate_p3_receipt(
     if type(control) is not dict or set(control) != {
         "population",
         "trusted_fixture",
+        "trusted_manifest",
         "expected_rows",
         "cpu_capture",
         "gpu_capture",
@@ -2544,6 +2675,13 @@ def validate_p3_receipt(
             "name": CONTROL_PARITY_NAME,
             "size": CONTROL_PARITY_SIZE,
             "sha256": CONTROL_PARITY_SHA256,
+        }
+        or control["trusted_manifest"]
+        != {
+            "name": CONTROL_MANIFEST_NAME,
+            "schema": CONTROL_MANIFEST_SCHEMA,
+            "size": CONTROL_MANIFEST_SIZE,
+            "sha256": CONTROL_MANIFEST_SHA256,
         }
         or control["expected_rows"] != {"size": 322, "sha256": CONTROL_ROWS_SHA256}
         or control["byte_identical_to_trusted"] is not True
@@ -3552,6 +3690,10 @@ def _parser() -> argparse.ArgumentParser:
     p3.add_argument("--control-nonces")
     p3.add_argument("--p3-nonces", "--fixture", dest="p3_nonces")
     p3.add_argument("--control-parity")
+    p3.add_argument("--control-manifest")
+    p3.add_argument("--live-negative-control-log")
+    p3.add_argument("--original-custody-manifest")
+    p3.add_argument("--custody-manifest")
     p3.add_argument("--install-marker")
     p3.add_argument("--output-dir")
     p3.add_argument("--provider-instance")
@@ -3609,6 +3751,9 @@ def _run_p3_cli(arguments: argparse.Namespace, authority: Mapping[str, object]) 
     cuobjdump_sha256 = _required_cli(arguments, "cuobjdump_sha256")
     ops = _required_cli(arguments, "ops")
     checkpoint = _required_cli(arguments, "checkpoint")
+    live_negative_control_log = _required_cli(arguments, "live_negative_control_log")
+    original_custody_manifest = _required_cli(arguments, "original_custody_manifest")
+    custody_manifest = _required_cli(arguments, "custody_manifest")
     install_marker = _required_cli(arguments, "install_marker")
     output_directory = _required_cli(arguments, "output_dir")
     provider_instance = _required_cli(arguments, "provider_instance")
@@ -3649,6 +3794,7 @@ def _run_p3_cli(arguments: argparse.Namespace, authority: Mapping[str, object]) 
     control_nonces = arguments.control_nonces or os.path.join(root, NONCES_32_NAME)
     p3_nonces = arguments.p3_nonces or os.path.join(root, P3_NONCES_NAME)
     control_parity = arguments.control_parity or os.path.join(root, CONTROL_PARITY_NAME)
+    control_manifest = arguments.control_manifest or os.path.join(root, CONTROL_MANIFEST_NAME)
     custody = P3Custody.open_paths(
         cpu_binary_path=cpu_binary,
         cpu_binary_sha256=cpu_sha256,
@@ -3661,6 +3807,10 @@ def _run_p3_cli(arguments: argparse.Namespace, authority: Mapping[str, object]) 
         control_nonces_path=control_nonces,
         p3_nonces_path=p3_nonces,
         control_parity_path=control_parity,
+        control_manifest_path=control_manifest,
+        live_negative_control_log_path=live_negative_control_log,
+        original_custody_manifest_path=original_custody_manifest,
+        active_custody_manifest_path=custody_manifest,
     )
     try:
         return run_p3_lifecycle(

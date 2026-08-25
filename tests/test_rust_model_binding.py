@@ -11,9 +11,9 @@ from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
-BINDING = ROOT / "generated/5a610ec-694-693-binding.rs"
+BINDING = ROOT / "generated/01c019d-694-693-binding.rs"
 INSTALLER = ROOT / "tools/install_into_challenge.py"
-CHALLENGE = Path("/Users/odin/Documents/coding with codin/ecdsafail-522-q1263-rebind-codex")
+CHALLENGE = Path("/Users/odin/Documents/coding with codin/ecdsafail-037-q1263-rebase-codex")
 
 
 class RustModelTests(unittest.TestCase):
@@ -45,8 +45,8 @@ class RustModelTests(unittest.TestCase):
 
     def test_readme_documents_exact_q1263_binding_and_fail_closed_install(self):
         readme = (ROOT / "README.md").read_text()
-        self.assertIn("5a610ec0fc1025d06faa3117333d2dc8248a6a5d", readme)
-        self.assertIn("40f31e2c31f04e480042dcf1ed3f705d3fe262a3", readme)
+        self.assertIn("01c019d5eac64739baf121bb25c5b732552b1106", readme)
+        self.assertIn("2b3b07e278cc1d9a888520b43a6026acc9a08faf", readme)
         self.assertIn("tools/install_into_challenge.py", readme)
         self.assertIn("SUB4_PP_ROUNDS=694", readme)
         self.assertIn("SUB4_PP_ROUNDS_MUL=693", readme)

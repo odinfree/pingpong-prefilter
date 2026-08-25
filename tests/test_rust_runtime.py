@@ -173,7 +173,8 @@ class RuntimeBindingTests(unittest.TestCase):
             text=True,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("source_commit=5a610ec0fc1025d06faa3117333d2dc8248a6a5d", result.stdout)
+        self.assertIn("source_commit=01c019d5eac64739baf121bb25c5b732552b1106", result.stdout)
+        self.assertIn("candidate_nonce=900613964630", result.stdout)
 
     def test_incomplete_install_marker_invalidates_the_runtime(self):
         with tempfile.TemporaryDirectory(

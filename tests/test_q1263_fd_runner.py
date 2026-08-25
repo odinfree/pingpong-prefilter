@@ -31,44 +31,7 @@ SHA_D = "d" * 64
 
 
 def test_authority() -> dict[str, object]:
-    return {
-        "schema": "q1263-discovery-authority-v1",
-        "source": {
-            "commit": runner.SOURCE_COMMIT,
-            "tree": runner.SOURCE_TREE,
-        },
-        "binding": {
-            "size": runner.BINDING_SIZE,
-            "sha256": runner.BINDING_SHA256,
-        },
-        "artifact": {
-            "count": runner.OPS_COUNT,
-            "size": runner.OPS_SIZE,
-            "sha256": runner.OPS_SHA256,
-        },
-        "checkpoint": {
-            "schema": runner.CHECKPOINT_SCHEMA,
-            "size": runner.CHECKPOINT_SIZE,
-            "payload_size": runner.CHECKPOINT_PAYLOAD_SIZE,
-            "residual_bytes": runner.CHECKPOINT_RESIDUAL_BYTES,
-            "sha256": runner.CHECKPOINT_SHA256,
-        },
-        "fixtures": {
-            "nonces_32": {
-                "name": runner.NONCES_32_NAME,
-                "sha256": runner.NONCES_32_SHA256,
-            },
-            "p3_nonces_256": {
-                "name": runner.P3_NONCES_NAME,
-                "sha256": runner.P3_NONCES_SHA256,
-                "count": runner.P3_PARITY_COUNT,
-            },
-        },
-        "geometry": {"rounds_div": 694, "rounds_mul": 693},
-        "feature_controls": dict(runner.REQUIRED_FEATURE_CONTROLS),
-        "evidence_classification": "discovery_only",
-        "submit": "CLOSED",
-    }
+    return runner._authority_document_unchecked()
 
 
 def host(suffix: str, *, instance: str | None = None) -> runner.PhysicalHost:
@@ -110,6 +73,59 @@ def gpu_selftest_stderr(suffix: str = "a") -> bytes:
 
 
 class AuthorityTests(unittest.TestCase):
+    def test_live_context_receipts_are_required_before_authority_binds(self) -> None:
+        for name in ("CONTROL_MANIFEST_SHA256", "CUSTODY_MANIFEST_SHA256"):
+            with self.subTest(name=name), mock.patch.object(runner, name, ""):
+                with self.assertRaisesRegex(runner.AuthorityUnbound, name.lower().split("_")[0]):
+                    runner.bound_authority_document()
+
+    def test_live_authority_serializes_exact_parent_candidate_and_custody_context(self) -> None:
+        with mock.patch.object(runner, "CONTROL_MANIFEST_SHA256", SHA_A), mock.patch.object(
+            runner, "CONTROL_MANIFEST_SIZE", 12_345
+        ), mock.patch.object(runner, "CUSTODY_MANIFEST_SHA256", SHA_B), mock.patch.object(
+            runner, "CUSTODY_MANIFEST_SIZE", 23_456
+        ):
+            authority = runner.bound_authority_document()
+        self.assertEqual(authority["schema"], "q1263-discovery-authority-v2")
+        self.assertEqual(
+            authority["source"],
+            {
+                "commit": runner.SOURCE_COMMIT,
+                "tree": runner.SOURCE_TREE,
+                "parent_commit": runner.SOURCE_PARENT_COMMIT,
+                "parent_tree": runner.SOURCE_PARENT_TREE,
+                "candidate_nonce": str(runner.CANDIDATE_NONCE),
+            },
+        )
+        self.assertEqual(authority["artifact"]["name"], runner.OPS_NAME)
+        self.assertEqual(authority["checkpoint"]["name"], runner.CHECKPOINT_NAME)
+        self.assertEqual(
+            authority["fixtures"]["control_manifest"],
+            {
+                "name": runner.CONTROL_MANIFEST_NAME,
+                "schema": "pingpong-parity-v2",
+                "size": 12_345,
+                "sha256": SHA_A,
+            },
+        )
+        self.assertEqual(
+            authority["official_live_negative_control"],
+            {
+                "classification": "official_live_inherited_negative_control",
+                "nonce": str(runner.CANDIDATE_NONCE),
+                "cpu_classical": "22",
+                "eval_classical": "22",
+                "eval_phase": "12",
+                "eval_ancilla": "0",
+                "avg_t": "908692.676",
+                "status": "FAIL",
+            },
+        )
+        self.assertEqual(
+            authority["custody"]["active_manifest"],
+            {"name": runner.CUSTODY_MANIFEST_NAME, "size": 23_456, "sha256": SHA_B},
+        )
+
     def test_fixture_and_checkpoint_authority_are_exactly_bound(self) -> None:
         self.assertEqual(
             runner.NONCES_32_SHA256,
@@ -121,9 +137,14 @@ class AuthorityTests(unittest.TestCase):
         )
         self.assertEqual(
             runner.CHECKPOINT_SHA256,
-            "7fb030d5a1b3eeea02a31cf8dcee63ed31f8cffeebc3aa31f987c5dd0fafd056",
+            "9f297217bc96d89450230b6e09113280a3ae5b79ffa337c2036aff409fe615e7",
         )
-        authority = runner.bound_authority_document()
+        with mock.patch.object(runner, "CONTROL_MANIFEST_SHA256", SHA_A), mock.patch.object(
+            runner, "CONTROL_MANIFEST_SIZE", 12_345
+        ), mock.patch.object(runner, "CUSTODY_MANIFEST_SHA256", SHA_B), mock.patch.object(
+            runner, "CUSTODY_MANIFEST_SIZE", 23_456
+        ):
+            authority = runner.bound_authority_document()
         self.assertEqual(authority["checkpoint"]["sha256"], runner.CHECKPOINT_SHA256)
         self.assertEqual(authority["checkpoint"]["residual_bytes"], 72)
         self.assertNotIn("residual_qubits", authority["checkpoint"])
@@ -232,6 +253,32 @@ class AuthorityTests(unittest.TestCase):
 
 
 class P3AuthorityInputTests(unittest.TestCase):
+    def test_p3_custody_and_cli_require_the_live_v2_context_manifest(self) -> None:
+        for field in (
+            "control_manifest",
+            "live_negative_control_log",
+            "original_custody_manifest",
+            "active_custody_manifest",
+        ):
+            self.assertIn(field, runner.P3Custody.__dataclass_fields__)
+        parsed = runner._parser().parse_args(
+            [
+                "p3",
+                "--control-manifest",
+                "/sealed/live.json",
+                "--live-negative-control-log",
+                "/sealed/control.log",
+                "--original-custody-manifest",
+                "/sealed/original.md",
+                "--custody-manifest",
+                "/sealed/active.md",
+            ]
+        )
+        self.assertEqual(parsed.control_manifest, "/sealed/live.json")
+        self.assertEqual(parsed.live_negative_control_log, "/sealed/control.log")
+        self.assertEqual(parsed.original_custody_manifest, "/sealed/original.md")
+        self.assertEqual(parsed.custody_manifest, "/sealed/active.md")
+
     def test_fixture_custody_is_distinct_from_sorted_row_domain(self) -> None:
         fixture_path = ROOT / runner.P3_NONCES_NAME
         frozen = runner.FrozenFile.open(
@@ -397,6 +444,14 @@ class CustodyTests(unittest.TestCase):
             runner.FrozenFile.open(alias, expected_sha256=self.digest)
         with self.assertRaisesRegex(runner.CustodyError, "SHA-256"):
             runner.FrozenFile.open(self.payload, expected_sha256=SHA_A)
+
+    def test_rejects_missing_and_hardlinked_custody_inputs(self) -> None:
+        with self.assertRaises(runner.CustodyError):
+            runner.FrozenFile.open(self.root / "missing", expected_sha256=self.digest)
+        alias = self.root / "hardlink.bin"
+        os.link(self.payload, alias)
+        with self.assertRaisesRegex(runner.CustodyError, "single-link"):
+            runner.FrozenFile.open(self.payload, expected_sha256=self.digest)
 
     def test_retained_descriptor_resists_path_swap(self) -> None:
         frozen = runner.FrozenFile.open(self.payload, expected_sha256=self.digest)
@@ -841,6 +896,15 @@ class QualificationTests(unittest.TestCase):
                 "normalized_values_sha256": runner.P3_NORMALIZED_NONCES_SHA256,
             },
         )
+        self.assertEqual(
+            receipt["control"]["trusted_manifest"],
+            {
+                "name": runner.CONTROL_MANIFEST_NAME,
+                "schema": runner.CONTROL_MANIFEST_SCHEMA,
+                "size": runner.CONTROL_MANIFEST_SIZE,
+                "sha256": runner.CONTROL_MANIFEST_SHA256,
+            },
+        )
         runner.validate_p3_receipt(receipt, expected_authority=test_authority())
 
         stale = json.loads(json.dumps(receipt))
@@ -964,6 +1028,18 @@ class P3LifecycleTests(unittest.TestCase):
             ),
             control_parity=self.freeze(
                 "control-parity.tsv", (ROOT / runner.CONTROL_PARITY_NAME).read_bytes()
+            ),
+            control_manifest=self.freeze(
+                "control-manifest.json", (ROOT / runner.CONTROL_MANIFEST_NAME).read_bytes()
+            ),
+            live_negative_control_log=self.freeze(
+                "live-negative-control.log", b"sealed live negative control\n"
+            ),
+            original_custody_manifest=self.freeze(
+                "original-custody.md", b"sealed original custody manifest\n"
+            ),
+            active_custody_manifest=self.freeze(
+                "active-custody.md", b"sealed active custody manifest\n"
             ),
         )
 

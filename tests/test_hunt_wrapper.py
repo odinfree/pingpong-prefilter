@@ -2487,10 +2487,14 @@ os.replace(stage, manifest_name)
                 source_root.mkdir(parents=True)
                 with tarfile.open(archive, "r:") as opened:
                     opened.extractall(source_root, filter="data")
-                for relative in ("Cargo.toml", "Cargo.lock", "src/bin/pingpong_binding.rs"):
+                for relative in ("Cargo.toml", "Cargo.lock"):
                     destination = source_root / relative
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(challenge / relative, destination)
+                shutil.copy2(
+                    ROOT / "generated/01c019d-694-693-binding.rs",
+                    source_root / "src/bin/pingpong_binding.rs",
+                )
                 shutil.copy2(ROOT / "pingpong_filter.rs", source_root / "src/bin/pingpong_filter.rs")
                 original_eval = source_root / "src/bin/eval_circuit.rs"
                 original_eval.write_bytes(apply_evaluator_overlay(original_eval.read_bytes()))
@@ -3512,7 +3516,8 @@ args = sys.argv[1:]
 if args == ['--version']:
     print('cargo 1.93.0 (bound synthetic component)')
     raise SystemExit(0)
-if pathlib.Path.cwd().resolve() == pathlib.Path({str(harness.challenge)!r}).resolve() or pathlib.Path.cwd().name != 'private-challenge-source': raise SystemExit(81)
+cwd = pathlib.Path.cwd()
+if cwd.resolve() == pathlib.Path({str(harness.challenge)!r}).resolve() or cwd.name != 'challenge' or cwd.parent.name != 'private-source-inputs': raise SystemExit(81)
 target = pathlib.Path(args[args.index('--target-dir') + 1]) / 'release'
 target.mkdir(parents=True, exist_ok=True)
 for name in ('pingpong_filter', 'build_circuit', 'eval_circuit'):
@@ -3557,7 +3562,8 @@ else:
             self.assertEqual(Path(rust["toolchains"]["rustc"]["resolved_path"]), (toolchain_bin / "rustc").resolve())
             cargo_cwds = [line.removeprefix("BOUND_CARGO_CWD ") for line in harness.log.read_text().splitlines() if line.startswith("BOUND_CARGO_CWD ")]
             self.assertEqual(len(cargo_cwds), 1)
-            self.assertEqual(Path(cargo_cwds[0]).name, "private-challenge-source")
+            self.assertEqual(Path(cargo_cwds[0]).name, "challenge")
+            self.assertEqual(Path(cargo_cwds[0]).parent.name, "private-source-inputs")
             self.assertNotEqual(Path(cargo_cwds[0]).resolve(), harness.challenge.resolve())
 
     def test_cargo_config_in_challenge_ancestor_is_rejected_before_toolchain_execution(self) -> None:

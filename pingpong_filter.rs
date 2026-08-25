@@ -49,9 +49,9 @@ mod source_binding {
 }
 use source_binding as bound;
 
-// Pinned to generated/5a610ec-694-693-binding.rs. The installer verifies the
+// Pinned to generated/01c019d-694-693-binding.rs. The installer verifies the
 // selected binding bytes against this digest before placing the pair together.
-const BINDING_FILE_SHA256: &str = "a2b78ba0f097c97ec6604efbce433df3a1fff14e22581f021927b8c8fe0e82f1";
+const BINDING_FILE_SHA256: &str = "fe347482467f03b6fc4cfea041926b4c71ee23ab0aa434c4cfb3bcbfb05c428e";
 
 fn canonical_install_marker(raw: &str) -> Result<std::path::PathBuf, String> {
     let path = std::path::PathBuf::from(raw);
@@ -816,6 +816,8 @@ fn bound_width(round: usize, rounds_div: usize) -> usize {
 impl Model {
     fn from_binding() -> Self {
         reject_unsupported_geometry_env();
+        assert_eq!(bound::BINDING_SCHEMA, "pingpong-source-binding-v3");
+        assert_eq!(bound::CANDIDATE_NONCE, 900_613_964_630);
         assert!((36..=64).contains(&bound::FOLD_DIV));
         assert!((36..=64).contains(&bound::FOLD_MUL));
         assert_eq!(bound::WIDTH_SCHEDULE.len(), bound::ROUNDS_DEFAULT);
@@ -1547,9 +1549,9 @@ fn point_add_classical(tx: &U4, ty: &U4, ox: &U4, oy: &U4, m: &Model, s: &mut Sc
 // ===========================================================================
 
 const EXACT_N_OPS: u64 = 12_550_038;
-const EXACT_OPS_SIZE: u64 = 45_761_657;
-const EXACT_OPS_SHA256: &str = "961049d362033b9d7168ce9d87de96f07e0aa675b68780aaf5a0fddd4421502d";
-const EXACT_CHECKPOINT_SHA256: &str = "7fb030d5a1b3eeea02a31cf8dcee63ed31f8cffeebc3aa31f987c5dd0fafd056";
+const EXACT_OPS_SIZE: u64 = 45_761_654;
+const EXACT_OPS_SHA256: &str = "3d4e466365dc4345e81bc45200ab862da9eaa308780d17e940532b381b1516a5";
+const EXACT_CHECKPOINT_SHA256: &str = "9f297217bc96d89450230b6e09113280a3ae5b79ffa337c2036aff409fe615e7";
 const OPS_MAGIC: &[u8; 8] = b"QECCOPSZ";
 const CHECKPOINT_MAGIC: &[u8; 8] = b"PPFSCKP2";
 const TAIL_OPS: usize = 96;
@@ -2630,6 +2632,9 @@ fn print_binding_info() {
     println!("schema={}", bound::BINDING_SCHEMA);
     println!("source_commit={}", bound::SOURCE_COMMIT);
     println!("source_tree={}", bound::SOURCE_TREE);
+    println!("source_parent_commit={}", bound::SOURCE_PARENT_COMMIT);
+    println!("source_parent_tree={}", bound::SOURCE_PARENT_TREE);
+    println!("candidate_nonce={}", bound::CANDIDATE_NONCE);
     println!("binding_sha256={BINDING_FILE_SHA256}");
     println!("rounds_default={}", bound::ROUNDS_DEFAULT);
     println!("rounds_div={}", bound::ROUNDS_DIV);

@@ -6,8 +6,10 @@ import subprocess
 from pathlib import Path
 
 
-EXPECTED_SOURCE_COMMIT = "5a610ec0fc1025d06faa3117333d2dc8248a6a5d"
-EXPECTED_SOURCE_TREE = "40f31e2c31f04e480042dcf1ed3f705d3fe262a3"
+EXPECTED_SOURCE_COMMIT = "01c019d5eac64739baf121bb25c5b732552b1106"
+EXPECTED_SOURCE_TREE = "2b3b07e278cc1d9a888520b43a6026acc9a08faf"
+EXPECTED_SOURCE_PARENT_COMMIT = "037b888f9e43a78b7ad3d31d9f4719b8ca161ae7"
+EXPECTED_SOURCE_PARENT_TREE = "a9d641f0ff19110a04aa2125434d0c778bdfbbde"
 EXPECTED_ROUNDS_DIV = 694
 EXPECTED_ROUNDS_MUL = 693
 EXPECTED_ROUNDS_DEFAULT = 704
@@ -24,6 +26,7 @@ EXPECTED_DEFAULTS = {
     "SUB4_PP_REPLAY_FLAG_COMPARE": 22,
     "SUB4_PP_REPLAY_CHUNK_COMPARE": 22,
 }
+EXPECTED_CANDIDATE_NONCE = 900_613_964_630
 EXPECTED_GENERIC_S2_BLOCKS = {
     "selector": (
         "fn generic_s2_elision_enabled() -> bool {",
@@ -51,6 +54,37 @@ EXPECTED_GENERIC_S2_BLOCKS = {
         "c3052d36f1fb33afafbf6bf605779c7a011661b3662a03051acf28af51b1e651",
     ),
 }
+
+GIT = "/usr/bin/git"
+GIT_FIXED_ARGS = (
+    "--no-replace-objects",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.attributesFile=/dev/null",
+)
+
+
+def git_environment() -> dict[str, str]:
+    """Return a non-inheriting Git environment for immutable object reads."""
+
+    return {
+        "PATH": "/usr/bin:/bin",
+        "HOME": "/var/empty",
+        "LANG": "C",
+        "LC_ALL": "C",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_SYSTEM": "/dev/null",
+        "GIT_NO_REPLACE_OBJECTS": "1",
+        "GIT_OPTIONAL_LOCKS": "0",
+    }
+
+
+def git_command(path: Path, *args: str) -> list[str]:
+    return [GIT, *GIT_FIXED_ARGS, "-C", str(path), *args]
 
 
 def exactly_one(pattern: str, text: str, label: str) -> re.Match[str]:
@@ -172,15 +206,37 @@ def default_env(text: str, name: str) -> int:
     return value
 
 
+def candidate_nonce_default(text: str) -> int:
+    value = int(
+        exactly_one(
+            r'std::env::var\("SUB4_PINGPONG_TAIL_NONCE"\)\s*'
+            r'\.unwrap_or_default\(\)\s*\.parse::<u64>\(\)\s*'
+            r'\.unwrap_or\(([0-9_]+)\);',
+            text,
+            "SUB4_PINGPONG_TAIL_NONCE fallback",
+        )
+        .group(1)
+        .replace("_", "")
+    )
+    if value != EXPECTED_CANDIDATE_NONCE:
+        raise ValueError(
+            "SUB4_PINGPONG_TAIL_NONCE fallback exact binding mismatch: "
+            f"found {value}, expected {EXPECTED_CANDIDATE_NONCE}"
+        )
+    return value
+
+
 def git(path: Path, *args: str) -> str:
     return subprocess.check_output(
-        ["git", "-C", str(path), *args], text=True
+        git_command(path, *args), env=git_environment(), text=True
     ).strip()
 
 
 def git_blob(path: Path, commit: str, source_path: str) -> str:
     return subprocess.check_output(
-        ["git", "-C", str(path), "show", f"{commit}:{source_path}"], text=True
+        git_command(path, "show", f"{commit}:{source_path}"),
+        env=git_environment(),
+        text=True,
     )
 
 
@@ -201,17 +257,32 @@ def extract_binding(challenge: Path, rounds_div: int, rounds_mul: int) -> dict:
         raise ValueError(
             f"source tree mismatch: found {tree}, expected {EXPECTED_SOURCE_TREE}"
         )
+    parent = git(challenge, "rev-parse", f"{commit}^")
+    if parent != EXPECTED_SOURCE_PARENT_COMMIT:
+        raise ValueError(
+            "source parent mismatch: "
+            f"found {parent}, expected {EXPECTED_SOURCE_PARENT_COMMIT}"
+        )
+    parent_tree = git(challenge, "rev-parse", f"{parent}^{{tree}}")
+    if parent_tree != EXPECTED_SOURCE_PARENT_TREE:
+        raise ValueError(
+            "source parent tree mismatch: "
+            f"found {parent_tree}, expected {EXPECTED_SOURCE_PARENT_TREE}"
+        )
     pingpong_source = git_blob(challenge, commit, "src/point_add/pingpong_div.rs")
     validate_generic_s2_source(pingpong_source)
     ping = extract_pingpong(pingpong_source)
     route = git_blob(challenge, commit, "src/point_add/mod.rs")
     return {
-        "schema": "pingpong-source-binding-v2",
+        "schema": "pingpong-source-binding-v3",
         "source_commit": commit,
         "source_tree": tree,
+        "source_parent_commit": parent,
+        "source_parent_tree": parent_tree,
         **ping,
         "rounds_div": rounds_div,
         "rounds_mul": rounds_mul,
+        "candidate_nonce": candidate_nonce_default(route),
         "fold_div": default_env(route, "SUB4_PP_REPLAY_FOLD_WINDOW"),
         "fold_mul": default_env(route, "SUB4_PP_REPLAY_FOLD_WINDOW_MUL"),
         "endpoint_fold": default_env(route, "SUB4_PP_ENDPOINT_FOLD_WINDOW"),
@@ -234,10 +305,13 @@ def render(binding: dict) -> str:
             f'pub const BINDING_SCHEMA: &str = "{binding["schema"]}";',
             f'pub const SOURCE_COMMIT: &str = "{binding["source_commit"]}";',
             f'pub const SOURCE_TREE: &str = "{binding["source_tree"]}";',
+            f'pub const SOURCE_PARENT_COMMIT: &str = "{binding["source_parent_commit"]}";',
+            f'pub const SOURCE_PARENT_TREE: &str = "{binding["source_parent_tree"]}";',
             *[
                 f"pub const {name}: usize = {binding[key]};"
                 for name, key in (
                     ("ROUNDS_DEFAULT", "rounds_default"),
+                    ("CANDIDATE_NONCE", "candidate_nonce"),
                     ("ROUNDS_DIV", "rounds_div"),
                     ("ROUNDS_MUL", "rounds_mul"),
                     ("FOLD_DIV", "fold_div"),

@@ -5,12 +5,14 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-CHALLENGE = Path("/Users/odin/Documents/coding with codin/ecdsafail-522-q1263-rebind-codex")
-EXPECTED_COMMIT = "5a610ec0fc1025d06faa3117333d2dc8248a6a5d"
-EXPECTED_TREE = "40f31e2c31f04e480042dcf1ed3f705d3fe262a3"
+CHALLENGE = Path("/Users/odin/Documents/coding with codin/ecdsafail-037-q1263-rebase-codex")
+EXPECTED_COMMIT = "01c019d5eac64739baf121bb25c5b732552b1106"
+EXPECTED_TREE = "2b3b07e278cc1d9a888520b43a6026acc9a08faf"
+EXPECTED_PARENT = "037b888f9e43a78b7ad3d31d9f4719b8ca161ae7"
+EXPECTED_PARENT_TREE = "a9d641f0ff19110a04aa2125434d0c778bdfbbde"
 PINGPONG_PATH = "src/point_add/pingpong_div.rs"
 ROUTE_PATH = "src/point_add/mod.rs"
-GENERATED = ROOT / "generated/5a610ec-694-693-binding.rs"
+GENERATED = ROOT / "generated/01c019d-694-693-binding.rs"
 SPEC = importlib.util.spec_from_file_location("extract_binding", ROOT / "tools/extract_source_binding.py")
 mod = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(mod)
@@ -41,6 +43,9 @@ class BindingTests(unittest.TestCase):
         binding = mod.extract_binding(CHALLENGE, 694, 693)
         self.assertEqual(binding["source_commit"], EXPECTED_COMMIT)
         self.assertEqual(binding["source_tree"], EXPECTED_TREE)
+        self.assertEqual(binding["source_parent_commit"], EXPECTED_PARENT)
+        self.assertEqual(binding["source_parent_tree"], EXPECTED_PARENT_TREE)
+        self.assertEqual(binding["candidate_nonce"], 900613964630)
         self.assertEqual(binding["rounds_default"], 704)
         self.assertEqual((binding["rounds_div"], binding["rounds_mul"]), (694, 693))
         self.assertEqual((binding["fold_div"], binding["fold_mul"]), (54, 53))
@@ -147,7 +152,7 @@ class BindingTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "source commit"):
                 mod.extract_binding(clone, 694, 693)
 
-    def test_different_source_tree_is_rejected(self):
+    def test_commit_replace_ref_is_ignored(self):
         with tempfile.TemporaryDirectory(prefix="binding-tree-") as temporary:
             clone = Path(temporary) / "challenge"
             self.clone_challenge(clone)
@@ -181,8 +186,10 @@ class BindingTests(unittest.TestCase):
                 check=True,
             )
 
-            with self.assertRaisesRegex(ValueError, "source tree"):
-                mod.extract_binding(clone, 694, 693)
+            self.assertEqual(
+                mod.extract_binding(clone, 694, 693),
+                mod.extract_binding(CHALLENGE, 694, 693),
+            )
 
     def test_non_exact_round_geometry_is_rejected(self):
         for rounds_div, rounds_mul in ((693, 693), (694, 694), (695, 692)):
