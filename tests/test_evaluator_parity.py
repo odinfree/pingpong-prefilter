@@ -107,6 +107,31 @@ class CollectorUnitTests(unittest.TestCase):
             EXPECTED_NONCES.index(collector.NEGATIVE_CONTROL_NONCE),
         )
 
+    def test_collector_is_explicitly_frozen_to_historical_q1266_authority(self) -> None:
+        collector = load_collector(self)
+        self.assertEqual(
+            collector.AUTHORITY_CLASSIFICATION,
+            "historical-q1266-evidence-reproduction-only",
+        )
+        self.assertIs(collector.CURRENT_REPAIR_AUTHORITY, False)
+        self.assertEqual(
+            collector.OWNED_PATH_HASHES["src/bin/pingpong_filter.rs"],
+            "19be3f82b95c07978ec529d03562c483aa22b117691cf514624fbbfe9f3d46f8",
+        )
+        self.assertEqual(
+            collector.EXPECTED_EXECUTABLE_SHA256["pingpong_filter"],
+            "4953cd738a1978014e282e195d84b106d86804c5022125cae47ddfc09cca94e1",
+        )
+        source = COLLECTOR.read_text()
+        inspect_block = source.split("def inspect_checkpoint(", 1)[1].split(
+            "def authority_snapshot(", 1
+        )[0]
+        cpu_block = source.split("def run_cpu_filter(", 1)[1].split(
+            "def run_builder(", 1
+        )[0]
+        self.assertNotIn('"--install-marker"', inspect_block)
+        self.assertNotIn('"--install-marker"', cpu_block)
+
     def test_executable_hashes_are_pinned_and_mutations_fail(self) -> None:
         collector = load_collector(self)
         self.assertTrue(

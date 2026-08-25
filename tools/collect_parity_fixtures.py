@@ -21,6 +21,12 @@ from typing import Iterable
 # ---------------------------------------------------------------------------
 
 ROOT = Path(__file__).resolve().parents[1]
+# This collector is deliberately frozen to the historical Q1266 evidence
+# authority below.  Its hash-pinned CPU binary predates the current mandatory
+# --install-marker interface; it is not current-repair/Q1263 production
+# authority.  Rebinding it requires a separate full recollection of both runs.
+AUTHORITY_CLASSIFICATION = "historical-q1266-evidence-reproduction-only"
+CURRENT_REPAIR_AUTHORITY = False
 SOURCE_COMMIT = "522d00296ab014b0f4d128915b53851516f17f4d"
 SOURCE_TREE = "eab2326ce33549eceeb5c10aa64eae33f148b0ac"
 PREDECLARATION_COMMIT = "a635dace26df54bbea77de5d5bd95e41c311fac1"
@@ -578,7 +584,7 @@ def validate_challenge(challenge: Path) -> dict[str, str]:
         raise RuntimeError("challenge source commit drifted")
     if git_text(challenge, "rev-parse", "HEAD^{tree}") != SOURCE_TREE:
         raise RuntimeError("challenge source tree drifted")
-    if (challenge / ".pingpong-filter-installing").exists():
+    if path_entry_exists(challenge / ".pingpong-filter-installing"):
         raise RuntimeError("incomplete pingpong-filter installation marker exists")
 
     unstaged = git_paths(challenge, "diff", "--name-only", "-z")

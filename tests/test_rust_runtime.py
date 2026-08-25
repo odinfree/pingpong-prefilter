@@ -9,8 +9,14 @@ DEFAULT_BINARY = Path(
     "/Users/odin/Documents/coding with codin/ecdsafail-522-profile-codex/target/release/pingpong_filter"
 )
 BINARY = Path(os.environ.get("PINGPONG_FILTER_BIN", DEFAULT_BINARY))
+INSTALL_MARKER = Path(
+    os.environ.get(
+        "PINGPONG_FILTER_INSTALL_MARKER",
+        str(BINARY.parents[2] / ".pingpong-filter-installing"),
+    )
+)
 class RuntimeBindingTests(unittest.TestCase):
-    def run_probe(self, overrides=None, *, include_rounds=True):
+    def run_probe(self, overrides=None, *, include_rounds=True, marker=INSTALL_MARKER):
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "RUST_BACKTRACE": "0",
@@ -20,7 +26,7 @@ class RuntimeBindingTests(unittest.TestCase):
         if overrides:
             env.update(overrides)
         return subprocess.run(
-            [str(BINARY), "--check-runtime-binding"],
+            [str(BINARY), "--install-marker", str(marker), "--check-runtime-binding"],
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -121,7 +127,7 @@ class RuntimeBindingTests(unittest.TestCase):
 
     def test_print_binding_remains_environment_independent(self):
         result = subprocess.run(
-            [str(BINARY), "--print-binding"],
+            [str(BINARY), "--install-marker", str(INSTALL_MARKER), "--print-binding"],
             env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -136,12 +142,24 @@ class RuntimeBindingTests(unittest.TestCase):
         ) as temporary:
             marker = Path(temporary) / ".pingpong-filter-installing"
             marker.write_text("runtime marker test\n")
-            result = self.run_probe(
-                {"PINGPONG_FILTER_ADDITIONAL_INSTALL_MARKER": str(marker)}
-            )
+            result = self.run_probe(marker=marker)
             self.assertNotEqual(result.returncode, 0, result.stdout)
             self.assertIn("incomplete pingpong filter installation", result.stderr)
             self.assertTrue(marker.is_file())
+
+    def test_dangling_install_marker_symlink_invalidates_the_runtime(self):
+        with tempfile.TemporaryDirectory(
+            prefix="pingpong-runtime-dangling-marker-"
+        ) as temporary:
+            directory = Path(temporary).resolve()
+            marker = directory / ".pingpong-filter-installing"
+            target = directory / "missing-target"
+            marker.symlink_to(target)
+            result = self.run_probe(marker=marker)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn("incomplete pingpong filter installation", result.stderr)
+            self.assertTrue(marker.is_symlink())
+            self.assertFalse(target.exists())
 
 
 if __name__ == "__main__":

@@ -1608,8 +1608,16 @@ int main(int argc, char **argv) {
     // ---- device setup ----
     CUCHK(cudaSetDevice(device));
     cudaDeviceProp prop; CUCHK(cudaGetDeviceProperties(&prop, device));
-    if (verbose) fprintf(stderr, "device %d: %s, %d SMs, sm_%d%d\n",
-                         device, prop.name, prop.multiProcessorCount, prop.major, prop.minor);
+    if (verbose) {
+        fprintf(stderr, "device %d: %s, %d SMs, sm_%d%d\n",
+                device, prop.name, prop.multiProcessorCount, prop.major, prop.minor);
+        const unsigned char *uuid = reinterpret_cast<const unsigned char *>(prop.uuid.bytes);
+        fprintf(stderr,
+                "device UUID: GPU-%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-"
+                "%02x%02x%02x%02x%02x%02x\n",
+                uuid[0], uuid[1], uuid[2], uuid[3], uuid[4], uuid[5], uuid[6], uuid[7],
+                uuid[8], uuid[9], uuid[10], uuid[11], uuid[12], uuid[13], uuid[14], uuid[15]);
+    }
 
     std::vector<u64> masks((VALUE_WIDTH + 1) * 5, 0);
     for (int w = 0; w <= VALUE_WIDTH; ++w)

@@ -14,6 +14,13 @@ DEFAULT_BINARY = Path(
     "/Users/odin/Documents/coding with codin/ecdsafail-522-profile-codex/target/release/pingpong_filter"
 )
 BINARY = Path(os.environ.get("PINGPONG_FILTER_BIN", DEFAULT_BINARY))
+BUILDER = BINARY.with_name("build_circuit")
+INSTALL_MARKER = Path(
+    os.environ.get(
+        "PINGPONG_FILTER_INSTALL_MARKER",
+        str(BINARY.parents[2] / ".pingpong-filter-installing"),
+    )
+)
 OPS_BIN = Path(os.environ.get("PINGPONG_FILTER_OPS_BIN", ""))
 BINDING = ROOT / "generated/522d002-694-693-binding.rs"
 
@@ -99,6 +106,8 @@ class CheckpointV2Tests(unittest.TestCase):
     def setUpClass(cls) -> None:
         if not BINARY.is_file():
             raise AssertionError(f"missing installed release binary: {BINARY}")
+        if not BUILDER.is_file():
+            raise AssertionError(f"missing installed release builder: {BUILDER}")
         if not OPS_BIN.is_file():
             raise AssertionError(
                 "set PINGPONG_FILTER_OPS_BIN to the freshly built exact artifact"
@@ -123,7 +132,7 @@ class CheckpointV2Tests(unittest.TestCase):
     @staticmethod
     def run_binary(*args: str, env: dict[str, str] | None = None):
         return subprocess.run(
-            [str(BINARY), *args],
+            [str(BINARY), "--install-marker", str(INSTALL_MARKER), *args],
             env=exact_env(**(env or {})),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -135,6 +144,34 @@ class CheckpointV2Tests(unittest.TestCase):
         path.write_bytes(blob)
         return self.run_binary(
             "--ops-bin", str(OPS_BIN), "--inspect-checkpoint", str(path)
+        )
+
+    def build_candidate(self, nonce: int, name: str) -> Path:
+        candidate_dir = self.directory / name
+        candidate_dir.mkdir()
+        built = subprocess.run(
+            [str(BUILDER)],
+            cwd=candidate_dir,
+            env=exact_env(SUB4_PINGPONG_TAIL_NONCE=str(nonce)),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+        self.assertEqual(built.stderr, "")
+        self.assertIn(f"emitted ops : {N_OPS}", built.stdout)
+        return candidate_dir / "ops.bin"
+
+    def inspect_candidate(self, candidate: Path, nonce: int):
+        return self.run_binary(
+            "--ops-bin",
+            str(OPS_BIN),
+            "--inspect-checkpoint",
+            str(self.checkpoint),
+            "--inspect-candidate-artifact",
+            str(candidate),
+            "--candidate-nonce",
+            str(nonce),
         )
 
     def assert_checkpoint_rejected(self, blob: bytes, label: str) -> None:
@@ -528,6 +565,120 @@ class CheckpointV2Tests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "82505456522172 17\n")
+
+    def test_real_nonce_varying_artifact_is_authenticated_against_checkpoint(self):
+        candidate = self.build_candidate(10, "candidate-nonce-10")
+        self.assertNotEqual(candidate.stat().st_size, OPS_SIZE)
+        self.assertNotEqual(hashlib.sha256(candidate.read_bytes()).digest(), OPS_SHA256)
+        result = self.inspect_candidate(candidate, 10)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("candidate_artifact=ok\n", result.stdout)
+        self.assertIn("candidate_nonce=10\n", result.stdout)
+        self.assertIn(f"candidate_ops_size={candidate.stat().st_size}\n", result.stdout)
+        self.assertIn(
+            f"candidate_ops_sha256={hashlib.sha256(candidate.read_bytes()).hexdigest()}\n",
+            result.stdout,
+        )
+
+    def test_candidate_tail_must_encode_the_declared_nonce(self):
+        candidate = self.build_candidate(10, "candidate-wrong-declaration")
+        result = self.inspect_candidate(candidate, 11)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("candidate tail does not encode nonce 11", result.stderr)
+
+    def test_candidate_artifact_symlink_is_rejected(self):
+        candidate = self.build_candidate(10, "candidate-symlink-target")
+        alias = self.directory / "candidate.ops.symlink"
+        alias.symlink_to(candidate)
+        result = self.inspect_candidate(alias, 10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("candidate artifact must be a regular non-symlink file", result.stderr)
+
+    def test_candidate_header_count_and_truncation_are_rejected(self):
+        bad_count = self.directory / "candidate-bad-count.ops"
+        bad_count.write_bytes(b"QECCOPSZ" + (N_OPS - 1).to_bytes(8, "little"))
+        result = self.inspect_candidate(bad_count, 10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("bad candidate ops count", result.stderr)
+
+        truncated = self.directory / "candidate-truncated.ops"
+        truncated.write_bytes(b"QECCOPSZ" + N_OPS.to_bytes(8, "little"))
+        result = self.inspect_candidate(truncated, 10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("candidate artifact decode failed", result.stderr)
+
+    def test_candidate_compressed_stream_rejects_a_trailing_frame(self):
+        zstd = shutil.which("zstd")
+        self.assertIsNotNone(zstd, "zstd command is required for artifact mutation tests")
+        candidate = self.build_candidate(10, "candidate-trailing-frame-source")
+        trailing = self.directory / "candidate-trailing-frame.ops"
+        shutil.copyfile(candidate, trailing)
+        empty_frame = subprocess.run(
+            [zstd, "-3", "-q", "-c"],
+            input=b"",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        self.assertEqual(empty_frame.returncode, 0, empty_frame.stderr.decode())
+        self.assertNotEqual(empty_frame.stdout, b"")
+        with trailing.open("ab") as output:
+            output.write(empty_frame.stdout)
+        result = self.inspect_candidate(trailing, 10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("compressed ops artifact has trailing bytes", result.stderr)
+
+    def test_candidate_nonce_is_restricted_to_the_exact_48_bit_domain(self):
+        candidate = self.build_candidate(10, "candidate-domain")
+        result = self.inspect_candidate(candidate, 1 << 48)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("candidate nonce is outside the exact 48-bit domain", result.stderr)
+
+    def test_candidate_prefix_and_nontarget_tail_mutations_are_rejected(self):
+        zstd = shutil.which("zstd")
+        self.assertIsNotNone(zstd, "zstd command is required for artifact mutation tests")
+        candidate = self.build_candidate(10, "candidate-mutation-source")
+        raw = self.directory / "candidate.raw"
+        with candidate.open("rb", buffering=0) as source, raw.open("wb") as output:
+            header = source.read(16)
+            decoded = subprocess.run(
+                [zstd, "-d", "-q", "-c"],
+                stdin=source,
+                stdout=output,
+                stderr=subprocess.PIPE,
+            )
+        self.assertEqual(decoded.returncode, 0, decoded.stderr.decode())
+        self.assertEqual(raw.stat().st_size, N_OPS * 56)
+
+        for label, offset, expected_error in (
+            ("prefix", 24, "candidate prefix does not match the sealed checkpoint"),
+            ("padding", 4, "noncanonical nonzero op padding at record 0"),
+            (
+                "tail-control",
+                (N_OPS - 1) * 56 + 8,
+                "candidate tail record 95 differs outside q_target",
+            ),
+        ):
+            with self.subTest(label=label):
+                with raw.open("r+b") as body:
+                    body.seek(offset)
+                    original = body.read(1)
+                    body.seek(offset)
+                    body.write(bytes([original[0] ^ 1]))
+                mutant = self.directory / f"candidate-{label}.ops"
+                with mutant.open("wb", buffering=0) as output:
+                    output.write(header)
+                    encoded = subprocess.run(
+                        [zstd, "-3", "-q", "-c", str(raw)],
+                        stdout=output,
+                        stderr=subprocess.PIPE,
+                    )
+                self.assertEqual(encoded.returncode, 0, encoded.stderr.decode())
+                result = self.inspect_candidate(mutant, 10)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected_error, result.stderr)
+                with raw.open("r+b") as body:
+                    body.seek(offset)
+                    body.write(original)
 
 
 if __name__ == "__main__":

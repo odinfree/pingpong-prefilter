@@ -52,17 +52,78 @@ use source_binding as bound;
 // Pinned to generated/522d002-694-693-binding.rs. The installer verifies the
 // selected binding bytes against this digest before placing the pair together.
 const BINDING_FILE_SHA256: &str = "82c6e68ef58a3420cda948da9c4125bfb2fadd757221d4d4299ad087cc2e3c12";
-const INSTALL_MARKER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/.pingpong-filter-installing");
 
-fn assert_install_complete() {
+fn canonical_install_marker(raw: &str) -> Result<std::path::PathBuf, String> {
+    let path = std::path::PathBuf::from(raw);
+    if !path.is_absolute() {
+        return Err("--install-marker must be absolute".to_string());
+    }
+    if path.file_name().and_then(|name| name.to_str()) != Some(".pingpong-filter-installing") {
+        return Err("--install-marker must name .pingpong-filter-installing".to_string());
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| "--install-marker has no parent".to_string())?;
+    let metadata = std::fs::symlink_metadata(parent)
+        .map_err(|error| format!("--install-marker parent is unavailable: {error}"))?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err("--install-marker parent must be a regular directory".to_string());
+    }
+    let canonical = std::fs::canonicalize(parent)
+        .map_err(|error| format!("--install-marker parent cannot be canonicalized: {error}"))?;
+    if canonical != parent {
+        return Err("--install-marker parent is not canonical".to_string());
+    }
+    Ok(path)
+}
+
+fn take_install_marker(arguments: Vec<String>) -> Result<(std::path::PathBuf, Vec<String>), String> {
+    let mut marker = None;
+    let mut remaining = Vec::with_capacity(arguments.len());
+    let mut index = 0;
+    while index < arguments.len() {
+        let argument = &arguments[index];
+        let value = if argument == "--install-marker" {
+            index += 1;
+            arguments
+                .get(index)
+                .cloned()
+                .ok_or_else(|| "--install-marker requires a value".to_string())?
+        } else if let Some(value) = argument.strip_prefix("--install-marker=") {
+            if value.is_empty() {
+                return Err("--install-marker requires a value".to_string());
+            }
+            value.to_string()
+        } else {
+            remaining.push(argument.clone());
+            index += 1;
+            continue;
+        };
+        if marker.is_some() {
+            return Err("duplicate --install-marker".to_string());
+        }
+        marker = Some(canonical_install_marker(&value)?);
+        index += 1;
+    }
+    let marker = marker.ok_or_else(|| "missing required --install-marker".to_string())?;
+    Ok((marker, remaining))
+}
+
+fn assert_install_complete(install_marker: &std::path::Path) {
     let assert_absent = |path: &std::path::Path| {
-        assert!(
-            !path.exists(),
-            "incomplete pingpong filter installation: {} exists",
-            path.display(),
-        );
+        match std::fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!(
+                "cannot inspect pingpong filter installation marker {}: {error}",
+                path.display(),
+            ),
+            Ok(_) => panic!(
+                "incomplete pingpong filter installation: {} exists",
+                path.display(),
+            ),
+        }
     };
-    assert_absent(std::path::Path::new(INSTALL_MARKER));
+    assert_absent(install_marker);
     // Additive probe hook: it can only make execution fail closed and cannot
     // bypass the compile-time marker. Runtime tests use a temporary path so
     // they never create or remove state in the authoritative challenge tree.
@@ -1464,6 +1525,8 @@ const CHECKPOINT_MAGIC: &[u8; 8] = b"PPFSCKP2";
 const TAIL_OPS: usize = 96;
 const ABSORB_BYTES_PER_OP: usize = 49;
 const CHECKPOINT_PAYLOAD_BYTES: usize = 8_070;
+const MAX_CANDIDATE_OPS_SIZE: u64 = 64 << 20;
+const ZSTD_WINDOW_LOG_MAX: u32 = 27;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct OpsArtifact {
@@ -1474,7 +1537,7 @@ struct OpsArtifact {
 
 struct VerifiedOpsArtifact {
     identity: OpsArtifact,
-    file: std::fs::File,
+    file: std::io::Cursor<Vec<u8>>,
 }
 
 fn decode_hex_32(value: &str) -> Result<[u8; 32], String> {
@@ -1493,12 +1556,16 @@ fn hex_32(value: &[u8; 32]) -> String {
     value.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Validate size, plaintext header, count, and SHA-256 from one opened handle.
-/// Keeping the handle open for the entire check avoids a path-level TOCTOU
-/// window between header inspection and hashing.
+/// Validate size, plaintext header, count, and SHA-256 from one stable,
+/// bounded in-memory snapshot of a regular path and its opened handle.
 fn verify_ops_artifact(path: &std::path::Path) -> Result<VerifiedOpsArtifact, String> {
     use std::io::Read;
 
+    let path_metadata = std::fs::symlink_metadata(path)
+        .map_err(|error| format!("failed to stat ops artifact {}: {error}", path.display()))?;
+    if !path_metadata.file_type().is_file() || path_metadata.file_type().is_symlink() {
+        return Err("ops artifact must be a regular non-symlink file".to_string());
+    }
     let mut file = std::fs::File::open(path)
         .map_err(|error| format!("failed to open ops artifact {}: {error}", path.display()))?;
     let metadata = file
@@ -1514,9 +1581,53 @@ fn verify_ops_artifact(path: &std::path::Path) -> Result<VerifiedOpsArtifact, St
         ));
     }
 
-    let mut header = [0u8; 16];
-    file.read_exact(&mut header)
-        .map_err(|error| format!("truncated ops header: {error}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (path_metadata.dev(), path_metadata.ino()) != (metadata.dev(), metadata.ino()) {
+            return Err("ops artifact identity changed while opening".to_string());
+        }
+    }
+    let snapshot_len = usize::try_from(size)
+        .map_err(|_| "exact ops artifact size overflows usize".to_string())?;
+    let mut snapshot = Vec::new();
+    snapshot
+        .try_reserve_exact(snapshot_len)
+        .map_err(|error| format!("failed to reserve exact ops snapshot: {error}"))?;
+    snapshot.resize(snapshot_len, 0);
+    file.read_exact(&mut snapshot)
+        .map_err(|error| format!("truncated ops artifact: {error}"))?;
+    let mut extra = [0u8; 1];
+    if file
+        .read(&mut extra)
+        .map_err(|error| format!("failed after ops artifact snapshot: {error}"))?
+        != 0
+    {
+        return Err("ops artifact grew while snapshotting".to_string());
+    }
+    let after = file
+        .metadata()
+        .map_err(|error| format!("failed to restat opened ops artifact: {error}"))?;
+    let path_after = std::fs::symlink_metadata(path)
+        .map_err(|error| format!("failed to restat ops artifact path: {error}"))?;
+    if !path_after.file_type().is_file() || path_after.file_type().is_symlink() {
+        return Err("ops artifact path changed while snapshotting".to_string());
+    }
+    if after.len() != size || path_after.len() != size {
+        return Err("ops artifact size changed while snapshotting".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let before_identity = (metadata.dev(), metadata.ino());
+        if (after.dev(), after.ino()) != before_identity
+            || (path_after.dev(), path_after.ino()) != before_identity
+        {
+            return Err("ops artifact identity changed while snapshotting".to_string());
+        }
+    }
+
+    let header: [u8; 16] = snapshot[..16].try_into().unwrap();
     if &header[..8] != OPS_MAGIC {
         return Err("bad ops magic: expected QECCOPSZ".to_string());
     }
@@ -1527,19 +1638,7 @@ fn verify_ops_artifact(path: &std::path::Path) -> Result<VerifiedOpsArtifact, St
         ));
     }
 
-    let mut hasher = Sha256::new();
-    hasher.update(header);
-    let mut buffer = [0u8; 1 << 20];
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .map_err(|error| format!("failed to hash ops artifact: {error}"))?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    let sha256: [u8; 32] = hasher.finalize().into();
+    let sha256: [u8; 32] = Sha256::digest(&snapshot).into();
     let expected_sha = decode_hex_32(EXACT_OPS_SHA256)?;
     if sha256 != expected_sha {
         return Err(format!(
@@ -1549,7 +1648,111 @@ fn verify_ops_artifact(path: &std::path::Path) -> Result<VerifiedOpsArtifact, St
     }
     Ok(VerifiedOpsArtifact {
         identity: OpsArtifact { count, size, sha256 },
-        file,
+        file: std::io::Cursor::new(snapshot),
+    })
+}
+
+/// Open and identify a nonce-varying artifact without assuming that its zstd
+/// bytes, compressed size, or SHA-256 match the inherited-nonce artifact.
+/// The caller must subsequently authenticate its decoded prefix and nonce tail
+/// against the sealed checkpoint before treating the artifact as source-bound.
+fn verify_candidate_ops_artifact(
+    path: &std::path::Path,
+) -> Result<VerifiedOpsArtifact, String> {
+    use std::io::Read;
+
+    let path_metadata = std::fs::symlink_metadata(path).map_err(|error| {
+        format!(
+            "failed to stat candidate artifact {}: {error}",
+            path.display()
+        )
+    })?;
+    if !path_metadata.file_type().is_file() || path_metadata.file_type().is_symlink() {
+        return Err("candidate artifact must be a regular non-symlink file".to_string());
+    }
+    let mut file = std::fs::File::open(path).map_err(|error| {
+        format!(
+            "failed to open candidate artifact {}: {error}",
+            path.display()
+        )
+    })?;
+    let metadata = file.metadata().map_err(|error| {
+        format!(
+            "failed to stat opened candidate artifact {}: {error}",
+            path.display()
+        )
+    })?;
+    if !metadata.file_type().is_file() {
+        return Err("candidate artifact must be a regular non-symlink file".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (path_metadata.dev(), path_metadata.ino()) != (metadata.dev(), metadata.ino()) {
+            return Err("candidate artifact identity changed while opening".to_string());
+        }
+    }
+    let size = metadata.len();
+    if !(16..=MAX_CANDIDATE_OPS_SIZE).contains(&size) {
+        return Err(format!(
+            "candidate artifact size {size} is outside the bounded range 16..={MAX_CANDIDATE_OPS_SIZE}"
+        ));
+    }
+
+    let snapshot_len = usize::try_from(size)
+        .map_err(|_| "candidate artifact size overflows usize".to_string())?;
+    let mut snapshot = Vec::new();
+    snapshot
+        .try_reserve_exact(snapshot_len)
+        .map_err(|error| format!("failed to reserve candidate artifact snapshot: {error}"))?;
+    snapshot.resize(snapshot_len, 0);
+    file.read_exact(&mut snapshot)
+        .map_err(|error| format!("truncated candidate artifact: {error}"))?;
+    let mut extra = [0u8; 1];
+    if file
+        .read(&mut extra)
+        .map_err(|error| format!("failed after candidate artifact snapshot: {error}"))?
+        != 0
+    {
+        return Err("candidate artifact grew while snapshotting".to_string());
+    }
+    let after = file
+        .metadata()
+        .map_err(|error| format!("failed to restat opened candidate artifact: {error}"))?;
+    let path_after = std::fs::symlink_metadata(path)
+        .map_err(|error| format!("failed to restat candidate artifact path: {error}"))?;
+    if !path_after.file_type().is_file() || path_after.file_type().is_symlink() {
+        return Err("candidate artifact path changed while snapshotting".to_string());
+    }
+    if after.len() != size || path_after.len() != size {
+        return Err("candidate artifact size changed while snapshotting".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let before_identity = (metadata.dev(), metadata.ino());
+        if (after.dev(), after.ino()) != before_identity
+            || (path_after.dev(), path_after.ino()) != before_identity
+        {
+            return Err("candidate artifact identity changed while snapshotting".to_string());
+        }
+    }
+
+    let header: [u8; 16] = snapshot[..16].try_into().unwrap();
+    if &header[..8] != OPS_MAGIC {
+        return Err("bad candidate ops magic: expected QECCOPSZ".to_string());
+    }
+    let count = u64::from_le_bytes(header[8..16].try_into().unwrap());
+    if count != EXACT_N_OPS {
+        return Err(format!(
+            "bad candidate ops count: header has {count}, expected {EXACT_N_OPS}"
+        ));
+    }
+
+    let sha256: [u8; 32] = Sha256::digest(&snapshot).into();
+    Ok(VerifiedOpsArtifact {
+        identity: OpsArtifact { count, size, sha256 },
+        file: std::io::Cursor::new(snapshot),
     })
 }
 
@@ -1950,18 +2153,19 @@ impl Checkpoint {
     ) -> Result<Self, String> {
         use std::io::{BufReader, Read, Seek, SeekFrom};
 
-        if artifact.identity.count != meta.n_ops
-            || artifact.identity.sha256 != meta.ops_sha256
-            || artifact.identity.size != EXACT_OPS_SIZE
-        {
+        if artifact.identity.count != meta.n_ops || artifact.identity.sha256 != meta.ops_sha256 {
             return Err("verified artifact identity disagrees with checkpoint metadata".to_string());
         }
         artifact
             .file
             .seek(SeekFrom::Start(16))
             .map_err(|error| format!("failed to seek verified ops artifact: {error}"))?;
-        let decoder = zstd::stream::read::Decoder::new(artifact.file)
+        let mut decoder = zstd::stream::read::Decoder::new(artifact.file)
             .map_err(|error| format!("failed to open verified zstd op stream: {error}"))?;
+        decoder
+            .window_log_max(ZSTD_WINDOW_LOG_MAX)
+            .map_err(|error| format!("verified zstd window cap failed: {error}"))?;
+        let decoder = decoder.single_frame();
         let mut reader = BufReader::with_capacity(1 << 20, decoder);
         let n_ops = usize::try_from(meta.n_ops)
             .map_err(|_| "verified op count overflows usize".to_string())?;
@@ -2023,6 +2227,15 @@ impl Checkpoint {
         {
             return Err("decompressed ops artifact has trailing record bytes".to_string());
         }
+        let decoder = reader.into_inner();
+        let mut compressed = decoder.finish();
+        if compressed
+            .read(&mut extra)
+            .map_err(|error| format!("failed while checking compressed artifact EOF: {error}"))?
+            != 0
+        {
+            return Err("compressed ops artifact has trailing bytes".to_string());
+        }
         if sponge.len != 83 {
             return Err(format!(
                 "unexpected exact prefix residual length {}, expected 83",
@@ -2031,6 +2244,45 @@ impl Checkpoint {
         }
         sponge.buf[sponge.len..].fill(0);
         Ok(Self { meta, sponge, tail_template })
+    }
+
+    fn authenticate_candidate(
+        candidate: VerifiedOpsArtifact,
+        supplied: &Self,
+        model: &Model,
+        nonce: u64,
+    ) -> Result<OpsArtifact, String> {
+        if nonce >= (1u64 << 48) {
+            return Err("candidate nonce is outside the exact 48-bit domain".to_string());
+        }
+        let identity = candidate.identity;
+        let candidate_meta = CheckpointMeta::exact(model, &identity)?;
+        let decoded = Self::build_from_verified_artifact(candidate, candidate_meta)
+            .map_err(|error| format!("candidate artifact decode failed: {error}"))?;
+        if decoded.sponge != supplied.sponge {
+            return Err("candidate prefix does not match the sealed checkpoint".to_string());
+        }
+        for (index, (actual, sealed)) in decoded
+            .tail_template
+            .iter()
+            .zip(&supplied.tail_template)
+            .enumerate()
+        {
+            let mut outside_target = *actual;
+            outside_target[17..25].copy_from_slice(&sealed[17..25]);
+            if &outside_target != sealed {
+                return Err(format!(
+                    "candidate tail record {index} differs outside q_target"
+                ));
+            }
+            let bit = (nonce >> (index / 2)) & 1;
+            if actual[17..25] != bit.to_le_bytes() {
+                return Err(format!(
+                    "candidate tail does not encode nonce {nonce} at record {index}"
+                ));
+            }
+        }
+        Ok(identity)
     }
 
     fn build(ops: &[Op], meta: CheckpointMeta) -> Result<Self, String> {
@@ -2373,14 +2625,19 @@ fn usage() -> ! {
     eprintln!("       [--selftest]                 run the built-in Fiat-Shamir + model KATs and exit");
     eprintln!("       [--dump-checkpoint <path>]   atomically write a sealed PPFSCKP2 checkpoint");
     eprintln!("       [--inspect-checkpoint <path>] validate a PPFSCKP2 against the artifact and rebuilt circuit");
+    eprintln!("       [--inspect-candidate-artifact <path> --candidate-nonce <u48>] authenticate one rebuilt nonce artifact");
     eprintln!("       [--print-binding]            print the exact generated source/model binding");
     eprintln!("       [--check-runtime-binding]    validate the runtime environment and exit");
     std::process::exit(2);
 }
 
 fn main() {
-    assert_install_complete();
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let (install_marker, args) = take_install_marker(raw_args).unwrap_or_else(|error| {
+        eprintln!("pingpong_filter: {error}");
+        std::process::exit(2);
+    });
+    assert_install_complete(&install_marker);
     let mut from: Option<u64> = None;
     let mut to: Option<u64> = None;
     let mut jobs: usize = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4);
@@ -2390,6 +2647,8 @@ fn main() {
     let mut nonce_file: Option<String> = None;
     let mut dump: Option<String> = None;
     let mut inspect: Option<String> = None;
+    let mut inspect_candidate: Option<String> = None;
+    let mut candidate_nonce: Option<u64> = None;
     let mut ops_bin: Option<String> = None;
     let mut print_binding = false;
     let mut check_runtime_binding = false;
@@ -2457,6 +2716,25 @@ fn main() {
                 i += 1;
                 inspect = Some(args.get(i).unwrap_or_else(|| usage()).clone());
             }
+            "--inspect-candidate-artifact" => {
+                if inspect_candidate.is_some() {
+                    usage();
+                }
+                i += 1;
+                inspect_candidate = Some(args.get(i).unwrap_or_else(|| usage()).clone());
+            }
+            "--candidate-nonce" => {
+                if candidate_nonce.is_some() {
+                    usage();
+                }
+                i += 1;
+                candidate_nonce = Some(
+                    args.get(i)
+                        .unwrap_or_else(|| usage())
+                        .parse()
+                        .unwrap_or_else(|_| usage()),
+                );
+            }
             "--ops-bin" => {
                 if ops_bin.is_some() {
                     usage();
@@ -2485,6 +2763,14 @@ fn main() {
         (None, None) => false,
         _ => usage(),
     };
+    let candidate_mode = match (&inspect_candidate, candidate_nonce) {
+        (Some(_), Some(_)) => true,
+        (None, None) => false,
+        _ => usage(),
+    };
+    if candidate_mode && inspect.is_none() {
+        usage();
+    }
     let circuit_modes = usize::from(selftest)
         + usize::from(dump.is_some())
         + usize::from(nonce_file.is_some())
@@ -2502,6 +2788,7 @@ fn main() {
     if print_binding {
         if circuit_modes != 0
             || check_runtime_binding
+            || candidate_mode
             || ops_bin.is_some()
             || jobs_set
             || verbose
@@ -2512,7 +2799,7 @@ fn main() {
         return;
     }
     if check_runtime_binding {
-        if circuit_modes != 0 || ops_bin.is_some() || jobs_set || verbose {
+        if circuit_modes != 0 || ops_bin.is_some() || jobs_set || verbose || candidate_mode {
             usage();
         }
         let _ = Model::from_binding();
@@ -2560,6 +2847,18 @@ fn main() {
             );
         }
         print_checkpoint_info(&supplied);
+        if let (Some(candidate_path), Some(nonce)) =
+            (inspect_candidate.as_ref(), candidate_nonce)
+        {
+            let candidate = verify_candidate_ops_artifact(std::path::Path::new(candidate_path))
+                .unwrap_or_else(|error| fail(error));
+            let identity = Checkpoint::authenticate_candidate(candidate, &supplied, &m, nonce)
+                .unwrap_or_else(|error| fail(error));
+            println!("candidate_artifact=ok");
+            println!("candidate_nonce={nonce}");
+            println!("candidate_ops_size={}", identity.size);
+            println!("candidate_ops_sha256={}", hex_32(&identity.sha256));
+        }
         return;
     }
 
@@ -2794,6 +3093,7 @@ fn run_selftest(cp: &Checkpoint, comb: &CombTable, m: &Model) {
 #[cfg(test)]
 mod model_tests {
     use super::*;
+    use std::io::{Read, Seek, SeekFrom};
 
     const ROUND1_H: u64 = (FC - 1) >> 1;
 
@@ -2941,5 +3241,56 @@ mod model_tests {
         let reset_input = fused_round1_reverse(&mut u, &v, 0, width, m.round1_m);
         assert_eq!(reset_input, 1);
         assert_eq!(w_bit(&u, 1), 1);
+    }
+
+    #[test]
+    fn candidate_verification_keeps_an_immutable_byte_snapshot() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "pingpong-candidate-snapshot-{}-{unique}.ops",
+            std::process::id()
+        ));
+        let mut original = Vec::from(*OPS_MAGIC);
+        original.extend_from_slice(&EXACT_N_OPS.to_le_bytes());
+        original.extend_from_slice(b"immutable-candidate-snapshot");
+        std::fs::write(&path, &original).unwrap();
+
+        let mut verified = verify_candidate_ops_artifact(&path).unwrap();
+        std::fs::write(&path, b"replaced-after-verification").unwrap();
+        verified.file.seek(SeekFrom::Start(0)).unwrap();
+        let mut snapshot = Vec::new();
+        verified.file.read_to_end(&mut snapshot).unwrap();
+
+        assert_eq!(snapshot, original);
+        assert_eq!(
+            verified.identity.sha256,
+            <[u8; 32]>::from(Sha256::digest(&original))
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn candidate_verification_rejects_a_sparse_file_above_the_snapshot_cap() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "pingpong-candidate-oversize-{}-{unique}.ops",
+            std::process::id()
+        ));
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_CANDIDATE_OPS_SIZE + 1).unwrap();
+        drop(file);
+
+        let error = match verify_candidate_ops_artifact(&path) {
+            Err(error) => error,
+            Ok(_) => panic!("oversized sparse candidate was accepted"),
+        };
+        assert!(error.contains("outside the bounded range"), "{error}");
+        std::fs::remove_file(path).unwrap();
     }
 }

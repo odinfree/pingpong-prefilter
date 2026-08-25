@@ -1,10 +1,13 @@
 import hashlib
+import importlib.util
 import os
 import re
+import stat
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -14,6 +17,15 @@ CHALLENGE = Path("/Users/odin/Documents/coding with codin/ecdsafail-522-profile-
 
 
 class RustModelTests(unittest.TestCase):
+    def test_install_marker_is_an_explicit_canonical_runtime_argument(self) -> None:
+        src = (ROOT / "pingpong_filter.rs").read_text()
+        self.assertNotIn('env!("CARGO_MANIFEST_DIR")', src)
+        self.assertIn('"--install-marker"', src)
+        self.assertIn('"--install-marker="', src)
+        self.assertIn("canonical_install_marker", src)
+        self.assertIn("symlink_metadata", src)
+        self.assertIn("std::io::ErrorKind::NotFound", src)
+
     def test_readme_documents_exact_522_binding_and_fail_closed_install(self):
         readme = (ROOT / "README.md").read_text()
         self.assertIn("522d00296ab014b0f4d128915b53851516f17f4d", readme)
@@ -90,7 +102,7 @@ class RustModelTests(unittest.TestCase):
 class InstallerTests(unittest.TestCase):
     def clone_challenge(self, destination: Path) -> None:
         subprocess.run(
-            ["git", "clone", "--quiet", "--shared", str(CHALLENGE), str(destination)],
+            ["git", "clone", "--quiet", "--no-local", str(CHALLENGE), str(destination)],
             check=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -103,11 +115,14 @@ class InstallerTests(unittest.TestCase):
         binding: Path = BINDING,
         *,
         inject_failure: str | None = None,
+        extra_env: dict[str, str] | None = None,
     ):
         self.assertTrue(INSTALLER.is_file(), f"missing installer: {INSTALLER}")
         env = os.environ.copy()
         if inject_failure is not None:
             env["PINGPONG_INSTALL_INJECT_FAILURE"] = inject_failure
+        if extra_env is not None:
+            env.update(extra_env)
         return subprocess.run(
             [
                 "python3",
@@ -212,6 +227,50 @@ class InstallerTests(unittest.TestCase):
                 ['sha2 = "0.10"'],
             )
 
+    def test_exact_task6_install_is_a_supported_transactional_upgrade(self):
+        with tempfile.TemporaryDirectory(prefix="pingpong-install-task6-upgrade-") as temporary:
+            challenge = Path(temporary) / "challenge"
+            self.clone_challenge(challenge)
+
+            cargo = (challenge / "Cargo.toml").read_text()
+            cargo = cargo.replace(
+                "[dependencies]\n", '[dependencies]\nsha2 = "0.10"\n', 1
+            )
+            cargo += (
+                '\n[[bin]]\nname = "pingpong_filter"\n'
+                'path = "src/bin/pingpong_filter.rs"\n'
+            )
+            (challenge / "Cargo.toml").write_text(cargo)
+
+            lock_path = challenge / "Cargo.lock"
+            lock = lock_path.read_bytes()
+            lock_anchor = b' "ruint",\n "sha3",\n'
+            self.assertEqual(lock.count(lock_anchor), 1)
+            lock_path.write_bytes(
+                lock.replace(lock_anchor, b' "ruint",\n "sha2",\n "sha3",\n', 1)
+            )
+
+            bin_dir = challenge / "src/bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            previous_rust = subprocess.check_output(
+                [
+                    "git",
+                    "-C",
+                    str(ROOT),
+                    "show",
+                    "3e60957ea8e68c87bfdd99874e31dfa188ab6b98:pingpong_filter.rs",
+                ]
+            )
+            (bin_dir / "pingpong_filter.rs").write_bytes(previous_rust)
+            (bin_dir / "pingpong_binding.rs").write_bytes(BINDING.read_bytes())
+
+            result = self.run_installer(challenge)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                (challenge / "src/bin/pingpong_filter.rs").read_bytes(),
+                (ROOT / "pingpong_filter.rs").read_bytes(),
+            )
+
     def test_nonmatching_head_is_rejected_before_install(self):
         with tempfile.TemporaryDirectory(prefix="pingpong-install-head-") as temporary:
             challenge = Path(temporary) / "challenge"
@@ -251,6 +310,101 @@ class InstallerTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("binding SHA-256", result.stderr)
             self.assertFalse((challenge / "src/bin/pingpong_filter.rs").exists())
+
+    def test_installer_sources_use_one_identity_checked_snapshot_for_parse_hash_and_publish(self):
+        specification = importlib.util.spec_from_file_location(
+            "pingpong_installer_snapshot_test", INSTALLER
+        )
+        self.assertIsNotNone(specification)
+        self.assertIsNotNone(specification.loader)
+        installer = importlib.util.module_from_spec(specification)
+        specification.loader.exec_module(installer)
+
+        for target_name in ("binding", "rust"):
+            with self.subTest(target=target_name), tempfile.TemporaryDirectory(
+                prefix=f"pingpong-install-source-swap-{target_name}-"
+            ) as temporary:
+                temporary_path = Path(temporary)
+                challenge = temporary_path / "challenge"
+                self.clone_challenge(challenge)
+                source_root = temporary_path / "prefilter-source"
+                source_root.mkdir()
+                rust_path = source_root / "pingpong_filter.rs"
+                rust_path.write_bytes((ROOT / "pingpong_filter.rs").read_bytes())
+                binding_path = temporary_path / "binding.rs"
+                binding_path.write_bytes(BINDING.read_bytes())
+                installer.ROOT = source_root
+                target = binding_path if target_name == "binding" else rust_path
+                target_inode = target.stat().st_ino
+                replacement = temporary_path / f"{target_name}.replacement"
+                replacement.write_bytes(target.read_bytes() + b"\n// reviewer atomic swap\n")
+                real_read = os.read
+                swapped = False
+
+                def swap_after_open(descriptor: int, count: int) -> bytes:
+                    nonlocal swapped
+                    if not swapped and os.fstat(descriptor).st_ino == target_inode:
+                        os.replace(replacement, target)
+                        swapped = True
+                    return real_read(descriptor, count)
+
+                with mock.patch.object(installer.os, "read", side_effect=swap_after_open):
+                    with self.assertRaises(SystemExit) as raised:
+                        installer.install(challenge, binding_path)
+                self.assertTrue(swapped, "atomic source swap seam was not exercised")
+                self.assertIn("source identity drifted while", str(raised.exception))
+                self.assertFalse((challenge / ".pingpong-filter-installing").exists())
+                self.assertFalse((challenge / "src/bin/pingpong_filter.rs").exists())
+                self.assertFalse((challenge / "src/bin/pingpong_binding.rs").exists())
+
+    def test_installer_rejects_clean_head_advance_between_identity_check_and_object_reads(self):
+        specification = importlib.util.spec_from_file_location(
+            "pingpong_installer_head_race_test", INSTALLER
+        )
+        self.assertIsNotNone(specification)
+        self.assertIsNotNone(specification.loader)
+        installer = importlib.util.module_from_spec(specification)
+        specification.loader.exec_module(installer)
+
+        with tempfile.TemporaryDirectory(prefix="pingpong-install-head-race-") as temporary:
+            challenge = Path(temporary) / "challenge"
+            self.clone_challenge(challenge)
+            subprocess.run(
+                ["git", "-C", str(challenge), "config", "user.name", "installer-race-test"],
+                check=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(challenge), "config", "user.email", "installer-race@example.invalid"],
+                check=True,
+            )
+            original_object = installer.git_object_bytes
+            advanced = False
+
+            def advance_head_before_bound_object_read(repository: Path, spec: str):
+                nonlocal advanced
+                if not advanced and spec.endswith(":Cargo.toml"):
+                    drift = challenge / "reviewer-head-drift.txt"
+                    drift.write_text("clean concurrent HEAD advance\n")
+                    subprocess.run(
+                        ["git", "-C", str(challenge), "add", drift.name], check=True
+                    )
+                    subprocess.run(
+                        ["git", "-C", str(challenge), "commit", "--quiet", "-m", "review head race"],
+                        check=True,
+                    )
+                    advanced = True
+                return original_object(repository, spec)
+
+            with mock.patch.object(
+                installer, "git_object_bytes", side_effect=advance_head_before_bound_object_read
+            ):
+                with self.assertRaises(SystemExit) as raised:
+                    installer.install(challenge, BINDING)
+            self.assertTrue(advanced, "HEAD race seam was not exercised")
+            self.assertIn("identity drifted", str(raised.exception))
+            self.assertFalse(os.path.lexists(challenge / ".pingpong-filter-installing"))
+            self.assertFalse((challenge / "src/bin/pingpong_filter.rs").exists())
+            self.assertFalse((challenge / "src/bin/pingpong_binding.rs").exists())
 
     def test_staged_and_unstaged_point_add_mutations_are_rejected(self):
         for staged in (False, True):
@@ -326,7 +480,221 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(marker.read_text(), "previous incomplete install\n")
             self.assertFalse((challenge / "src/bin/pingpong_filter.rs").exists())
 
-    def test_injected_publication_failure_rolls_back_every_output(self):
+    def test_dangling_install_marker_symlink_is_rejected_without_creating_its_target(self):
+        with tempfile.TemporaryDirectory(prefix="pingpong-install-marker-symlink-") as temporary:
+            root = Path(temporary)
+            challenge = root / "challenge"
+            self.clone_challenge(challenge)
+            exclude = challenge / ".git/info/exclude"
+            exclude.write_text(exclude.read_text() + "\n.pingpong-filter-installing\n")
+            target = root / "must-remain-absent"
+            marker = challenge / ".pingpong-filter-installing"
+            marker.symlink_to(target)
+            self.assertTrue(marker.is_symlink())
+            self.assertFalse(target.exists())
+
+            result = self.run_installer(challenge)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("incomplete installation marker", result.stderr)
+            self.assertTrue(marker.is_symlink())
+            self.assertFalse(target.exists(), "installer followed and created the marker target")
+            self.assertFalse((challenge / "src/bin/pingpong_filter.rs").exists())
+
+    def test_inherited_git_control_environment_is_rejected_before_publication(self):
+        for name, value in (
+            ("GIT_DIR", "/tmp/reviewer-git-dir"),
+            ("GIT_CONFIG_COUNT", "0"),
+            ("GIT_ALTERNATE_OBJECT_DIRECTORIES", "/tmp/reviewer-objects"),
+        ):
+            with self.subTest(name=name), tempfile.TemporaryDirectory(
+                prefix="pingpong-install-git-env-"
+            ) as temporary:
+                challenge = Path(temporary) / "challenge"
+                self.clone_challenge(challenge)
+                result = self.run_installer(
+                    challenge, extra_env={name: value}
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Git control environment is forbidden", result.stderr)
+                self.assertFalse(os.path.lexists(challenge / ".pingpong-filter-installing"))
+                self.assertFalse((challenge / "src/bin/pingpong_filter.rs").exists())
+
+    def test_ignored_untracked_config_is_still_rejected(self):
+        with tempfile.TemporaryDirectory(prefix="pingpong-install-ignored-") as temporary:
+            challenge = Path(temporary) / "challenge"
+            self.clone_challenge(challenge)
+            cargo_dir = challenge / ".cargo"
+            cargo_dir.mkdir()
+            config = cargo_dir / "config.toml"
+            config.write_text('[build]\nrustflags = ["--cfg", "reviewer_poison"]\n')
+            exclude = challenge / ".git/info/exclude"
+            exclude.write_text(exclude.read_text() + "\n.cargo/\n")
+
+            result = self.run_installer(challenge)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("dirty challenge path(s): .cargo/config.toml", result.stderr)
+            self.assertFalse(os.path.lexists(challenge / ".pingpong-filter-installing"))
+
+    def test_git_replace_poison_tree_cannot_authorize_installed_bytes(self):
+        with tempfile.TemporaryDirectory(prefix="pingpong-install-replace-") as temporary:
+            root = Path(temporary)
+            challenge = root / "challenge"
+            self.clone_challenge(challenge)
+            cargo = challenge / "Cargo.toml"
+            poison = cargo.read_bytes() + b"\n# reviewer replace-tree poison\n"
+            object_id = subprocess.check_output(
+                ["git", "-C", str(challenge), "hash-object", "-w", "--stdin"],
+                input=poison,
+            ).decode().strip()
+            original_tree = subprocess.check_output(
+                ["git", "-C", str(challenge), "rev-parse", "HEAD^{tree}"],
+                text=True,
+            ).strip()
+            poison_index = root / "poison.index"
+            poison_env = os.environ.copy()
+            poison_env["GIT_INDEX_FILE"] = str(poison_index)
+            subprocess.run(
+                ["git", "-C", str(challenge), "read-tree", "HEAD"],
+                check=True,
+                env=poison_env,
+            )
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(challenge),
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    f"100644,{object_id},Cargo.toml",
+                ],
+                check=True,
+                env=poison_env,
+            )
+            poison_tree = subprocess.check_output(
+                ["git", "-C", str(challenge), "write-tree"],
+                text=True,
+                env=poison_env,
+            ).strip()
+            subprocess.run(
+                ["git", "-C", str(challenge), "replace", original_tree, poison_tree],
+                check=True,
+            )
+            cargo.write_bytes(poison)
+            subprocess.run(
+                ["git", "-C", str(challenge), "add", "Cargo.toml"], check=True
+            )
+
+            result = self.run_installer(challenge)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("unexpected installer-owned bytes in index", result.stderr)
+            self.assertEqual(cargo.read_bytes(), poison)
+            self.assertFalse((challenge / "src/bin/pingpong_filter.rs").exists())
+
+    def test_destination_symlink_and_hardlink_are_rejected_without_touching_target(self):
+        for kind in ("symlink", "hardlink"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory(
+                prefix=f"pingpong-install-destination-{kind}-"
+            ) as temporary:
+                root = Path(temporary)
+                challenge = root / "challenge"
+                self.clone_challenge(challenge)
+                destination = challenge / "src/bin/pingpong_filter.rs"
+                external = root / "external-rust.rs"
+                external.write_bytes((ROOT / "pingpong_filter.rs").read_bytes())
+                if kind == "symlink":
+                    destination.symlink_to(external)
+                else:
+                    os.link(external, destination)
+                before = external.read_bytes()
+
+                result = self.run_installer(challenge)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("private canonical regular file", result.stderr)
+                self.assertEqual(external.read_bytes(), before)
+                self.assertFalse(os.path.lexists(challenge / ".pingpong-filter-installing"))
+
+    def test_destination_parent_symlink_escape_is_rejected_before_publication(self):
+        with tempfile.TemporaryDirectory(prefix="pingpong-install-parent-escape-") as temporary:
+            root = Path(temporary)
+            challenge = root / "challenge"
+            self.clone_challenge(challenge)
+            original_bin = challenge / "src/bin.original"
+            (challenge / "src/bin").rename(original_bin)
+            external = root / "external-bin"
+            external.mkdir()
+            (challenge / "src/bin").symlink_to(external, target_is_directory=True)
+
+            result = self.run_installer(challenge)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("destination parent is not a real contained directory", result.stderr)
+            self.assertEqual(list(external.iterdir()), [])
+            self.assertFalse(os.path.lexists(challenge / ".pingpong-filter-installing"))
+
+    def test_marker_swap_is_quarantined_without_unlinking_the_substituted_node(self):
+        specification = importlib.util.spec_from_file_location(
+            "pingpong_installer_marker_swap_test", INSTALLER
+        )
+        self.assertIsNotNone(specification)
+        self.assertIsNotNone(specification.loader)
+        installer = importlib.util.module_from_spec(specification)
+        specification.loader.exec_module(installer)
+
+        with tempfile.TemporaryDirectory(prefix="pingpong-install-marker-swap-") as temporary:
+            root = Path(temporary).resolve()
+            descriptor = os.open(
+                root,
+                os.O_RDONLY
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0),
+            )
+            info = os.fstat(descriptor)
+            binding = installer.DirectoryBinding(
+                root, descriptor, info.st_dev, info.st_ino
+            )
+            identity = installer.create_install_marker(binding, b"original marker\n")
+            attacker = root / "attacker-marker"
+            attacker.write_bytes(b"attacker node must not be unlinked\n")
+            real_rename = installer.os.rename
+            swapped = False
+
+            def swap_before_capture(src, dst, *args, **kwargs):
+                nonlocal swapped
+                if not swapped and src == installer.MARKER_NAME:
+                    real_rename(
+                        installer.MARKER_NAME,
+                        "original-marker",
+                        src_dir_fd=descriptor,
+                        dst_dir_fd=descriptor,
+                    )
+                    real_rename(
+                        attacker.name,
+                        installer.MARKER_NAME,
+                        src_dir_fd=descriptor,
+                        dst_dir_fd=descriptor,
+                    )
+                    swapped = True
+                return real_rename(src, dst, *args, **kwargs)
+
+            try:
+                with mock.patch.object(
+                    installer.os, "rename", side_effect=swap_before_capture
+                ):
+                    with self.assertRaises(RuntimeError) as raised:
+                        installer.unlink_owned_marker(binding, identity)
+                self.assertTrue(swapped)
+                self.assertIn("capture raced", str(raised.exception))
+                quarantined = list(root.glob(".pingpong-marker-quarantine-*/marker"))
+                self.assertEqual(len(quarantined), 1)
+                self.assertEqual(
+                    quarantined[0].read_bytes(), b"attacker node must not be unlinked\n"
+                )
+                self.assertTrue((root / installer.MARKER_NAME).is_file())
+                self.assertEqual((root / "original-marker").read_bytes(), b"original marker\n")
+            finally:
+                binding.close()
+
+    def test_injected_publication_failure_retains_durable_fail_closed_marker(self):
         for failure_point in (
             "after-rust",
             "after-binding",
@@ -338,10 +706,6 @@ class InstallerTests(unittest.TestCase):
             ) as temporary:
                 challenge = Path(temporary) / "challenge"
                 self.clone_challenge(challenge)
-                before = subprocess.check_output(
-                    ["git", "-C", str(challenge), "status", "--porcelain"],
-                    text=True,
-                )
                 cargo_before = (challenge / "Cargo.toml").read_bytes()
                 lock_before = (challenge / "Cargo.lock").read_bytes()
 
@@ -352,24 +716,17 @@ class InstallerTests(unittest.TestCase):
                 self.assertIn(
                     f"injected publication failure {failure_point}", result.stderr
                 )
-                self.assertEqual(
-                    subprocess.check_output(
-                        ["git", "-C", str(challenge), "status", "--porcelain"],
-                        text=True,
-                    ),
-                    before,
-                )
-                self.assertEqual((challenge / "Cargo.toml").read_bytes(), cargo_before)
-                self.assertEqual((challenge / "Cargo.lock").read_bytes(), lock_before)
-                self.assertFalse(
-                    (challenge / ".pingpong-filter-installing").exists()
-                )
-                self.assertFalse(
-                    (challenge / "src/bin/pingpong_filter.rs").exists()
-                )
-                self.assertFalse(
-                    (challenge / "src/bin/pingpong_binding.rs").exists()
-                )
+                marker = challenge / ".pingpong-filter-installing"
+                self.assertTrue(marker.is_file())
+                self.assertEqual(marker.stat().st_nlink, 1)
+                self.assertEqual(stat.S_IMODE(marker.stat().st_mode), 0o600)
+                self.assertIn("runtime-invalid marker retained", result.stderr)
+                second = self.run_installer(challenge)
+                self.assertNotEqual(second.returncode, 0)
+                self.assertIn("incomplete installation marker", second.stderr)
+                if failure_point in ("after-rust", "after-binding"):
+                    self.assertEqual((challenge / "Cargo.toml").read_bytes(), cargo_before)
+                    self.assertEqual((challenge / "Cargo.lock").read_bytes(), lock_before)
 
 
 if __name__ == "__main__":

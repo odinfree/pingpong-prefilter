@@ -17,6 +17,12 @@ RUST_BINARY = Path(
         "/Users/odin/Documents/coding with codin/ecdsafail-522-profile-codex/target/release/pingpong_filter",
     )
 )
+INSTALL_MARKER = Path(
+    os.environ.get(
+        "PINGPONG_FILTER_INSTALL_MARKER",
+        str(RUST_BINARY.parents[2] / ".pingpong-filter-installing"),
+    )
+)
 OPS_BIN = Path(
     os.environ.get(
         "PINGPONG_FILTER_OPS_BIN",
@@ -105,6 +111,14 @@ class CudaSourceContractTests(unittest.TestCase):
         first_cuda_call = self.source.index("cudaSetDevice(", production_main)
         self.assertLess(parser_call, first_cuda_call)
 
+    def test_verbose_device_evidence_includes_the_physical_gpu_uuid(self):
+        self.assertIn("prop.uuid.bytes", self.source)
+        self.assertIn("device UUID: GPU-", self.source)
+        self.assertRegex(
+            self.source,
+            r"device UUID: GPU-%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-",
+        )
+
     def test_range_validation_and_checked_planner_precede_cuda(self):
         production_main = self.source.rindex("int main(")
         validation_call = self.source.index("validate_nonce_range(", production_main)
@@ -117,7 +131,108 @@ class CudaSourceContractTests(unittest.TestCase):
         self.assertNotIn("alias to nonce", self.source)
 
     def test_normal_nvcc_build_pins_the_host_language_standard(self):
-        self.assertRegex(BUILD_SCRIPT.read_text(), r'NVCC_FLAGS="[^"]*-std=c\+\+17')
+        self.assertRegex(BUILD_SCRIPT.read_text(), r"NVCC_FLAGS=\([^)]*-std=c\+\+17")
+
+    def test_normal_nvcc_build_does_not_bypass_host_compiler_compatibility(self):
+        build = BUILD_SCRIPT.read_text()
+        self.assertNotIn("-allow-unsupported-compiler", build)
+        self.assertNotIn("NVCC_EXTRA", build)
+
+    def test_nvcc_environment_injection_and_nonexact_arch_fail_before_execution(self):
+        with tempfile.TemporaryDirectory(prefix="pingpong-nvcc-env-") as temporary:
+            directory = Path(temporary)
+            fake_bin = directory / "bin"
+            fake_bin.mkdir()
+            marker = directory / "nvcc-called"
+            nvcc = fake_bin / "nvcc"
+            nvcc.write_text(f"#!/bin/sh\n: > {str(marker)!r}\nexit 0\n")
+            nvcc.chmod(0o755)
+            base_env = {
+                "PATH": f"{fake_bin}:/usr/bin:/bin",
+                "ARCH": "sm_89",
+                "OUT": str(directory / "pingpong_gpu"),
+            }
+            poisoned = (
+                ("NVCC_PREPEND_FLAGS", "-allow-unsupported-compiler"),
+                ("NVCC_APPEND_FLAGS", "-allow-unsupported-compiler"),
+                ("NVCC_CCBIN", "/tmp/forged-host-compiler"),
+                ("ARCH", "sm_89 & echo injected"),
+            )
+            for name, value in poisoned:
+                with self.subTest(name=name):
+                    marker.unlink(missing_ok=True)
+                    env = dict(base_env)
+                    env[name] = value
+                    result = subprocess.run(
+                        ["/bin/bash", str(BUILD_SCRIPT)],
+                        env=env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(marker.exists(), result.stdout + result.stderr)
+
+    def test_nvcc_build_uses_the_explicit_absolute_host_compiler(self):
+        with tempfile.TemporaryDirectory(prefix="pingpong-nvcc-host-") as temporary:
+            directory = Path(temporary)
+            fake_bin = directory / "bin"
+            fake_bin.mkdir()
+            argv_log = directory / "nvcc.argv"
+            collision_marker = directory / "path-nvcc-called"
+            host_compiler = directory / "bound-g++"
+            host_compiler.write_text("#!/bin/sh\nexit 0\n")
+            host_compiler.chmod(0o755)
+            nvcc = directory / "bound-nvcc"
+            nvcc.write_text(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + repr(str(argv_log)) + "\n"
+            )
+            nvcc.chmod(0o755)
+            path_nvcc = fake_bin / "nvcc"
+            path_nvcc.write_text(f"#!/bin/sh\n: > {str(collision_marker)!r}\nexit 99\n")
+            path_nvcc.chmod(0o755)
+            result = subprocess.run(
+                ["/bin/bash", str(BUILD_SCRIPT)],
+                env={
+                    "PATH": f"{fake_bin}:/usr/bin:/bin",
+                    "ARCH": "sm_89",
+                    "OUT": str(directory / "pingpong_gpu"),
+                    "HOST_COMPILER": str(host_compiler),
+                    "NVCC_BIN": str(nvcc),
+                },
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertFalse(collision_marker.exists())
+            argv = argv_log.read_text().splitlines()
+            self.assertIn("-ccbin", argv)
+            self.assertEqual(argv[argv.index("-ccbin") + 1], str(host_compiler))
+
+    def test_host_parser_rejects_path_resolved_or_symlink_cxx_before_execution(self):
+        with tempfile.TemporaryDirectory(prefix="pingpong-host-parser-cxx-") as temporary:
+            directory = Path(temporary)
+            fake_bin = directory / "bin"
+            fake_bin.mkdir()
+            marker = directory / "cxx-called"
+            forged = fake_bin / "c++"
+            forged.write_text(f"#!/bin/sh\n: > {str(marker)!r}\nexit 0\n")
+            forged.chmod(0o755)
+            linked = directory / "linked-cxx"
+            linked.symlink_to(forged)
+            for cxx in ("c++", str(linked)):
+                with self.subTest(cxx=cxx):
+                    marker.unlink(missing_ok=True)
+                    result = subprocess.run(
+                        ["/bin/bash", str(BUILD_SCRIPT), "--host-parser"],
+                        env={"PATH": f"{fake_bin}:/usr/bin:/bin", "CXX": cxx},
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(marker.exists(), result.stdout + result.stderr)
 
     def test_checkpoint_domains_drive_the_exact_device_paths(self):
         self.assertRegex(
@@ -177,6 +292,8 @@ class CudaCheckpointParserTests(unittest.TestCase):
         dump = subprocess.run(
             [
                 str(RUST_BINARY),
+                "--install-marker",
+                str(INSTALL_MARKER),
                 "--ops-bin",
                 str(OPS_BIN),
                 "--dump-checkpoint",
