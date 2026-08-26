@@ -10,6 +10,7 @@ import re
 import shlex
 import signal
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -1604,55 +1605,7 @@ class HuntExecutionTests(unittest.TestCase):
             self.assertEqual(receipt["ops"]["size"], harness.ops.stat().st_size)
 
             wrapper = (harness.prefilter / "hunt.sh").read_text()
-            verifier = re.search(
-                r"P3_VERIFY_CODE='\n(.*?)\n'\n  verify_p3_receipt\(\)",
-                wrapper,
-                re.DOTALL,
-            )
-            self.assertIsNotNone(verifier)
-            p3_identity = harness.root / "emitted-p3.identity"
-            physical_host = receipt["physical_host"]
-            current_machine = (
-                "0" * 64
-                if physical_host["machine_id_sha256"] != "0" * 64
-                else "1" * 64
-            )
-            current_fingerprint = (
-                "2" * 64
-                if physical_host["fingerprint_sha256"] != "2" * 64
-                else "3" * 64
-            )
-            strict_p4_verification = subprocess.run(
-                [
-                    "/usr/bin/python3", "-I", "-c", verifier.group(1),
-                    str(harness.receipt),
-                    receipt["source_commit"], receipt["source_tree"],
-                    receipt["source_parent_commit"], receipt["source_parent_tree"],
-                    str(receipt["candidate_nonce"]), receipt["authority_namespace"],
-                    receipt["ops"]["name"], str(OPS_SIZE),
-                    receipt["checkpoint"]["name"],
-                    receipt["prefilter_commit"], receipt["prefilter_tree"],
-                    receipt["ops"]["sha256"], receipt["checkpoint"]["sha256"],
-                    receipt["parity_population"]["sha256"],
-                    receipt["runtime_build"]["rust_toolchain_file_sha256"],
-                    receipt["runtime_build"]["source_snapshots"]["challenge"]["manifest_sha256"],
-                    receipt["runtime_build"]["source_snapshots"]["prefilter"]["manifest_sha256"],
-                    "strict-p4-instance", current_machine, current_fingerprint,
-                    str(p3_identity),
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-            self.assertEqual(
-                strict_p4_verification.returncode,
-                0,
-                strict_p4_verification.stdout + strict_p4_verification.stderr,
-            )
-            self.assertEqual(
-                p3_identity.read_text().split()[0],
-                hashlib.sha256(harness.receipt.read_bytes()).hexdigest(),
-            )
+            self.assertNotIn("P3_VERIFY_CODE=", wrapper)
             calls = harness.log.read_text().splitlines()
             self.assertTrue(any(line.startswith("GPU ") and " --selftest" in line for line in calls))
             self.assertFalse(any(line.startswith("GPU ") and " --screen" in line for line in calls))
@@ -1697,6 +1650,56 @@ class HuntExecutionTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
             self.assertIn("--p3-receipt", result.stderr)
             self.assertFalse(harness.receipt.exists())
+
+    def test_normal_hunt_requires_canonical_predeclared_p3_receipt_identity(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hunt-p3-v3-identity-args-") as temporary:
+            harness = SyntheticHunt(Path(temporary))
+            command, env = harness.invocation(start="10", count="1")
+            payload = harness.p3_receipt.read_bytes()
+            digest = hashlib.sha256(payload).hexdigest()
+            size = str(len(payload))
+
+            missing_sha = subprocess.run(
+                command + ["--p3-receipt-size", size],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            self.assertEqual(missing_sha.returncode, 2, missing_sha.stdout + missing_sha.stderr)
+            self.assertIn("--p3-receipt-sha256", missing_sha.stderr)
+
+            missing_size = subprocess.run(
+                command + ["--p3-receipt-sha256", digest],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            self.assertEqual(missing_size.returncode, 2, missing_size.stdout + missing_size.stderr)
+            self.assertIn("--p3-receipt-size", missing_size.stderr)
+
+            for label, supplied_sha, supplied_size in (
+                ("uppercase", digest.upper(), size),
+                ("nonminimal-size", digest, "0" + size),
+            ):
+                with self.subTest(label=label):
+                    result = subprocess.run(
+                        command + [
+                            "--p3-receipt-sha256", supplied_sha,
+                            "--p3-receipt-size", supplied_size,
+                        ],
+                        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    )
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertIn("P3 receipt", result.stderr)
+                    self.assertFalse(harness.log.exists())
+
+            qualify, qualify_env = harness.qualify_invocation()
+            rejected_qualify = subprocess.run(
+                qualify + ["--p3-receipt-sha256", digest, "--p3-receipt-size", size],
+                env=qualify_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            self.assertEqual(
+                rejected_qualify.returncode,
+                2,
+                rejected_qualify.stdout + rejected_qualify.stderr,
+            )
+            self.assertIn("--qualify-only accepts no", rejected_qualify.stderr)
 
     def test_p3_receipt_rejects_unknown_noncanonical_and_nested_binding_drift(self) -> None:
         mutations = {
@@ -4125,6 +4128,84 @@ class HuntStaticContractTests(unittest.TestCase):
             with self.subTest(forbidden=forbidden):
                 self.assertNotIn(forbidden, self.source)
 
+    def test_p4_v3_binding_uses_dedicated_state_and_local_custody(self) -> None:
+        for required in (
+            "P3_RECEIPT_EXPECTED_SHA256=",
+            "P3_RECEIPT_EXPECTED_SIZE=",
+            "P4_BIND_AUTH_LINE=",
+            "P4_BIND_ATTESTATION=",
+            "P4_BIND_ATTESTATION_SHA256=",
+            "P3_LOCAL_IDENTITY=",
+            "P4_P3_RECEIPT_BIND_CODE=",
+            "capture_p4_bind_auth_output()",
+            "verify_p3_v3_local_binding()",
+        ):
+            with self.subTest(required=required):
+                self.assertIn(required, self.source)
+        self.assertNotIn("P3_VERIFY_CODE=", self.source)
+        self.assertNotIn('verify_p3_receipt p3-final-verify', self.source)
+        self.assertNotRegex(
+            self.source,
+            r"(?:RECEIPT_AUTH_LINE|RECEIPT_ID_READY|RECEIPT_PUBLISHED)=.*P4_BIND_ATTESTATION",
+        )
+
+    def test_p4_v3_local_custody_copy_survives_transferred_path_removal(self) -> None:
+        match = re.search(
+            r"P4_P3_RECEIPT_BIND_CODE='\n(.*?)\n'\nP4_BIND_ATTESTATION_CODE=",
+            self.source,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(match, "missing dedicated P4 local custody binder")
+        bind_code = match.group(1)
+        with tempfile.TemporaryDirectory(prefix="hunt-p3-v3-local-custody-") as temporary:
+            directory = Path(temporary)
+            transferred = directory / "transferred-v3.json"
+            custody = directory / "p3-v3.receipt.json"
+            identity = directory / "p3.local.identity.json"
+            payload = b'{"sealed":"p3-v3"}\n'
+            transferred.write_bytes(payload)
+            transferred.chmod(0o600)
+            digest = hashlib.sha256(payload).hexdigest()
+            replacement = directory / "replacement-v3.json"
+            replacement.write_bytes(b'{"sealed":"replacement"}\n')
+            replacement.chmod(0o600)
+            os.replace(replacement, transferred)
+            replaced = subprocess.run(
+                [
+                    sys.executable, "-I", "-c", bind_code, "capture", str(transferred),
+                    digest, str(len(payload)), str(custody), str(identity),
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            self.assertEqual(replaced.returncode, 2, replaced.stdout + replaced.stderr)
+            self.assertFalse(custody.exists())
+            self.assertFalse(identity.exists())
+            transferred.write_bytes(payload)
+            transferred.chmod(0o600)
+            captured = subprocess.run(
+                [
+                    sys.executable, "-I", "-c", bind_code, "capture", str(transferred),
+                    digest, str(len(payload)), str(custody), str(identity),
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            self.assertEqual(captured.returncode, 0, captured.stdout + captured.stderr)
+            self.assertEqual(custody.read_bytes(), payload)
+            self.assertEqual(stat.S_IMODE(custody.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(identity.stat().st_mode), 0o600)
+            local_identity = json.loads(identity.read_text(encoding="ascii"))
+            self.assertEqual(local_identity["sha256"], digest)
+            self.assertEqual(local_identity["size"], len(payload))
+            transferred.unlink()
+            verified = subprocess.run(
+                [
+                    sys.executable, "-I", "-c", bind_code, "verify", str(custody),
+                    digest, str(len(payload)), str(identity),
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
+
     def test_exact_cpu_guards_precede_gpu_inspection_and_screening(self) -> None:
         cpu_inspect = self.source.index(
             '"$FLT" --install-marker "$REPO/.pingpong-filter-installing" '
@@ -4237,7 +4318,7 @@ class HuntStaticContractTests(unittest.TestCase):
 
     def test_p3_receipt_binding_rejects_same_content_replacement_inode(self) -> None:
         match = re.search(
-            r"P3_RECEIPT_BIND_CODE='\n(.*?)\n'\nP3_AUTH_MEMFD_CODE=",
+            r"P3_RECEIPT_BIND_CODE='\n(.*?)\n'\nP4_P3_RECEIPT_BIND_CODE=",
             self.source,
             re.DOTALL,
         )
@@ -4380,7 +4461,7 @@ class HuntStaticContractTests(unittest.TestCase):
 
     def test_future_p3_cleanup_rejects_self_consistent_replacement_pair(self) -> None:
         binding_match = re.search(
-            r"P3_RECEIPT_BIND_CODE='\n(.*?)\n'\nP3_AUTH_MEMFD_CODE=",
+            r"P3_RECEIPT_BIND_CODE='\n(.*?)\n'\nP4_P3_RECEIPT_BIND_CODE=",
             self.source,
             re.DOTALL,
         )
@@ -5046,7 +5127,7 @@ class HuntStaticContractTests(unittest.TestCase):
 
     def test_committed_receipt_signal_after_auth_fd_close_cannot_orphan_pair(self) -> None:
         binding = re.search(
-            r"P3_RECEIPT_BIND_CODE='\n(.*?)\n'\nP3_AUTH_MEMFD_CODE=",
+            r"P3_RECEIPT_BIND_CODE='\n(.*?)\n'\nP4_P3_RECEIPT_BIND_CODE=",
             self.source,
             re.DOTALL,
         )
@@ -5092,7 +5173,7 @@ class HuntStaticContractTests(unittest.TestCase):
             capture_started = root / "capture.started"
             capture_release = root / "capture.release"
             boundary = "  RECEIPT_AUTH_MEMFD_FD=\n"
-            self.assertEqual(receipt_functions.count(boundary), 1)
+            self.assertGreaterEqual(receipt_functions.count(boundary), 1)
             receipt_functions = receipt_functions.replace(
                 boundary,
                 boundary
@@ -5168,7 +5249,7 @@ class HuntStaticContractTests(unittest.TestCase):
 
     def test_cleanup_auth_capture_keeps_signals_ignored_until_restore_and_rollback(self) -> None:
         binding = re.search(
-            r"P3_RECEIPT_BIND_CODE='\n(.*?)\n'\nP3_AUTH_MEMFD_CODE=",
+            r"P3_RECEIPT_BIND_CODE='\n(.*?)\n'\nP4_P3_RECEIPT_BIND_CODE=",
             self.source,
             re.DOTALL,
         )
@@ -5501,7 +5582,7 @@ class HuntStaticContractTests(unittest.TestCase):
 
     def test_final_revalidation_and_receipt_signal_cleanup_are_explicit(self) -> None:
         for required in (
-            'verify_p3_receipt p3-final-verify "$W/p3.final.identity"',
+            'verify_p3_v3_local_binding p3-final-verify',
             'P4 chunk/ACK chain drifted before final receipt publication',
             'P4 post-run parity evidence drifted before final receipt publication',
             'signal.pthread_sigmask(signal.SIG_BLOCK, blocked_signals)',

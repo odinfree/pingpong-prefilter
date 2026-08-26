@@ -9,7 +9,8 @@
 #     --teardown-reserve-seconds DECIMAL --live-negative-control-log PATH \
 #     --original-custody-manifest PATH --custody-manifest PATH --receipt PATH
 #   ./hunt.sh --repo PATH --ops-bin PATH --checkpoint PATH \
-#     --from DECIMAL --count DECIMAL --p3-receipt PATH --progress-dir PATH \
+#     --from DECIMAL --count DECIMAL --p3-receipt PATH --p3-receipt-sha256 LOWERCASE_SHA256 \
+#     --p3-receipt-size MINIMAL_POSITIVE_DECIMAL --progress-dir PATH \
 #     --rustup ABS --cargo-home ABS --rustup-home ABS --nvcc ABS --cuobjdump ABS \
 #     --host-compiler ABS --cc ABS --ar ABS --provider NAME --instance ID \
 #     --spend-cap-usd DECIMAL --receipt PATH
@@ -102,7 +103,7 @@ die() {
 }
 
 usage() {
-  die "usage: hunt.sh --repo PATH --ops-bin PATH --checkpoint PATH (--qualify-only --spent-usd DECIMAL --teardown-reserve-usd DECIMAL --deadline-epoch DECIMAL --estimated-seconds DECIMAL --teardown-reserve-seconds DECIMAL --live-negative-control-log PATH --original-custody-manifest PATH --custody-manifest PATH | --from DECIMAL --count DECIMAL --p3-receipt PATH --progress-dir ABS) --rustup ABS --cargo-home ABS --rustup-home ABS --nvcc ABS --cuobjdump ABS --host-compiler ABS --cc ABS --ar ABS --provider NAME --instance ID --spend-cap-usd DECIMAL --receipt PATH"
+  die "usage: hunt.sh --repo PATH --ops-bin PATH --checkpoint PATH (--qualify-only --spent-usd DECIMAL --teardown-reserve-usd DECIMAL --deadline-epoch DECIMAL --estimated-seconds DECIMAL --teardown-reserve-seconds DECIMAL --live-negative-control-log PATH --original-custody-manifest PATH --custody-manifest PATH | --from DECIMAL --count DECIMAL --p3-receipt PATH --p3-receipt-sha256 LOWERCASE_SHA256 --p3-receipt-size MINIMAL_POSITIVE_DECIMAL --progress-dir ABS) --rustup ABS --cargo-home ABS --rustup-home ABS --nvcc ABS --cuobjdump ABS --host-compiler ABS --cc ABS --ar ABS --provider NAME --instance ID --spend-cap-usd DECIMAL --receipt PATH"
 }
 
 ORIGINAL_ARGS=("$@")
@@ -116,6 +117,8 @@ INSTANCE=
 SPEND_CAP_USD=
 RECEIPT=
 P3_RECEIPT=
+P3_RECEIPT_EXPECTED_SHA256=
+P3_RECEIPT_EXPECTED_SIZE=
 PROGRESS_DIR=
 QUALIFY_ONLY=0
 P3_SPENT_USD=
@@ -144,7 +147,7 @@ while [ "$#" -gt 0 ]; do
       SEEN_OPTIONS="$SEEN_OPTIONS $option"
       QUALIFY_ONLY=1
       ;;
-    --repo|--ops-bin|--checkpoint|--from|--count|--p3-receipt|--progress-dir|--rustup|--cargo-home|--rustup-home|--nvcc|--cuobjdump|--host-compiler|--cc|--ar|--provider|--instance|--spend-cap-usd|--spent-usd|--teardown-reserve-usd|--deadline-epoch|--estimated-seconds|--teardown-reserve-seconds|--live-negative-control-log|--original-custody-manifest|--custody-manifest|--receipt)
+    --repo|--ops-bin|--checkpoint|--from|--count|--p3-receipt|--p3-receipt-sha256|--p3-receipt-size|--progress-dir|--rustup|--cargo-home|--rustup-home|--nvcc|--cuobjdump|--host-compiler|--cc|--ar|--provider|--instance|--spend-cap-usd|--spent-usd|--teardown-reserve-usd|--deadline-epoch|--estimated-seconds|--teardown-reserve-seconds|--live-negative-control-log|--original-custody-manifest|--custody-manifest|--receipt)
       case " $SEEN_OPTIONS " in *" $option "*) die "duplicate $option" ;; esac
       SEEN_OPTIONS="$SEEN_OPTIONS $option"
       [ "$#" -gt 0 ] || usage
@@ -157,6 +160,8 @@ while [ "$#" -gt 0 ]; do
         --from) FROM=$value ;;
         --count) CNT=$value ;;
         --p3-receipt) P3_RECEIPT=$value ;;
+        --p3-receipt-sha256) P3_RECEIPT_EXPECTED_SHA256=$value ;;
+        --p3-receipt-size) P3_RECEIPT_EXPECTED_SIZE=$value ;;
         --progress-dir) PROGRESS_DIR=$value ;;
         --rustup) RUSTUP_INPUT=$value ;;
         --cargo-home) CARGO_HOME_INPUT=$value ;;
@@ -189,7 +194,7 @@ for required in REPO OPS_BIN CHECKPOINT PROVIDER INSTANCE SPEND_CAP_USD RECEIPT;
 done
 TO=
 if [ "$QUALIFY_ONLY" -eq 1 ]; then
-  [ -z "$FROM" ] && [ -z "$CNT" ] && [ -z "$P3_RECEIPT" ] && [ -z "$PROGRESS_DIR" ] || die "--qualify-only accepts no --from, --count, --p3-receipt, or --progress-dir"
+  [ -z "$FROM" ] && [ -z "$CNT" ] && [ -z "$P3_RECEIPT" ] && [ -z "$P3_RECEIPT_EXPECTED_SHA256" ] && [ -z "$P3_RECEIPT_EXPECTED_SIZE" ] && [ -z "$PROGRESS_DIR" ] || die "--qualify-only accepts no --from, --count, --p3-receipt, --p3-receipt-sha256, --p3-receipt-size, or --progress-dir"
 else
   [ -n "$FROM" ] && [ -n "$CNT" ] || die "normal hunt requires --from and --count"
   [ -z "$P3_SPENT_USD$P3_TEARDOWN_RESERVE_USD$P3_DEADLINE_EPOCH$P3_ESTIMATED_SECONDS$P3_TEARDOWN_RESERVE_SECONDS$P3_LIVE_NEGATIVE_CONTROL_LOG$P3_ORIGINAL_CUSTODY_MANIFEST$P3_CUSTODY_MANIFEST" ] || die "normal hunt rejects P3-only custody, budget, and deadline arguments"
@@ -205,6 +210,11 @@ if count <= 0 or start >= limit or start + count > limit:
 print(start + count - 1)
 ' "$FROM" "$CNT") || die "range must have count > 0 and remain inside the exact 48-bit nonce domain without overflow"
   [ -n "$P3_RECEIPT" ] || die "normal hunt requires --p3-receipt"
+  [ -n "$P3_RECEIPT_EXPECTED_SHA256" ] || die "normal hunt requires --p3-receipt-sha256"
+  [ -n "$P3_RECEIPT_EXPECTED_SIZE" ] || die "normal hunt requires --p3-receipt-size"
+  case "$P3_RECEIPT_EXPECTED_SHA256" in *[!0-9a-f]*) die "P3 receipt SHA-256 must be lowercase hexadecimal" ;; esac
+  [ "${#P3_RECEIPT_EXPECTED_SHA256}" -eq 64 ] || die "P3 receipt SHA-256 must be lowercase hexadecimal"
+  case "$P3_RECEIPT_EXPECTED_SIZE" in ''|0|0[0-9]*|*[!0-9]*) die "P3 receipt size must be a minimal positive decimal" ;; esac
   [ -n "$PROGRESS_DIR" ] || die "normal hunt requires --progress-dir"
 fi
 
@@ -292,6 +302,200 @@ finally:
     os.close(receipt_fd)
 print(identity)
 '
+P4_P3_RECEIPT_BIND_CODE='
+import hashlib, json, os, re, stat, sys
+
+mode = sys.argv[1] if len(sys.argv) else ""
+if mode == "capture" and len(sys.argv) == 7:
+    _, _, receipt_name, expected_sha256, expected_size_text, custody_name, identity_name = sys.argv
+elif mode == "verify" and len(sys.argv) == 6:
+    _, _, receipt_name, expected_sha256, expected_size_text, identity_name = sys.argv
+    custody_name = None
+else:
+    raise SystemExit(2)
+if re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None or re.fullmatch(r"[1-9][0-9]*", expected_size_text) is None:
+    raise SystemExit(2)
+expected_size = int(expected_size_text)
+if expected_size <= 0 or expected_size > 1024 * 1024:
+    raise SystemExit(2)
+flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+
+def signature(info):
+    return (info.st_dev, info.st_ino, info.st_nlink, stat.S_IMODE(info.st_mode), info.st_uid, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+def require_regular(info):
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600 or info.st_uid != os.geteuid() or info.st_size != expected_size):
+        raise SystemExit(2)
+
+def read_checked(path):
+    before = os.lstat(path)
+    descriptor = os.open(path, flags)
+    try:
+        opened = os.fstat(descriptor)
+        require_regular(opened)
+        if signature(before) != signature(opened):
+            raise SystemExit(2)
+        digest = hashlib.sha256()
+        chunks = []
+        offset = 0
+        while offset < expected_size:
+            chunk = os.pread(descriptor, min(1024 * 1024, expected_size - offset), offset)
+            if not chunk:
+                raise SystemExit(2)
+            digest.update(chunk)
+            chunks.append(chunk)
+            offset += len(chunk)
+        if os.pread(descriptor, 1, offset) or digest.hexdigest() != expected_sha256:
+            raise SystemExit(2)
+        if signature(os.fstat(descriptor)) != signature(opened) or signature(os.lstat(path)) != signature(opened):
+            raise SystemExit(2)
+        return opened, b"".join(chunks)
+    finally:
+        os.close(descriptor)
+
+def read_identity(path):
+    before = os.lstat(path)
+    descriptor = os.open(path, flags)
+    try:
+        opened = os.fstat(descriptor)
+        if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or stat.S_IMODE(opened.st_mode) != 0o600 or opened.st_uid != os.geteuid() or opened.st_size <= 0 or opened.st_size > 4096 or signature(before) != signature(opened)):
+            raise SystemExit(2)
+        data = os.pread(descriptor, opened.st_size + 1, 0)
+        if len(data) != opened.st_size or signature(os.fstat(descriptor)) != signature(opened) or signature(os.lstat(path)) != signature(opened):
+            raise SystemExit(2)
+    finally:
+        os.close(descriptor)
+    try:
+        document = json.loads(data.decode("ascii"))
+        canonical = json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii") + b"\n"
+    except (UnicodeDecodeError, ValueError, json.JSONDecodeError):
+        raise SystemExit(2)
+    if data != canonical or type(document) is not dict or set(document) != {"device", "inode", "size", "sha256", "uid", "mode", "mtime_ns", "ctime_ns"}:
+        raise SystemExit(2)
+    return document
+
+if mode == "capture":
+    source_info, data = read_checked(receipt_name)
+    out_fd = -1
+    identity_fd = -1
+    try:
+        out_fd = os.open(custody_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0), 0o600)
+        os.fchmod(out_fd, 0o600)
+        view = memoryview(data)
+        while view:
+            written = os.write(out_fd, view)
+            if written <= 0:
+                raise SystemExit(2)
+            view = view[written:]
+        os.fsync(out_fd)
+        if signature(os.fstat(out_fd))[:6] != (os.fstat(out_fd).st_dev, os.fstat(out_fd).st_ino, 1, 0o600, os.geteuid(), expected_size):
+            raise SystemExit(2)
+        if signature(os.lstat(receipt_name)) != signature(source_info):
+            raise SystemExit(2)
+        custody_info, custody_data = read_checked(custody_name)
+        if custody_data != data:
+            raise SystemExit(2)
+        document = {"device": custody_info.st_dev, "inode": custody_info.st_ino, "size": custody_info.st_size, "sha256": expected_sha256, "uid": custody_info.st_uid, "mode": stat.S_IMODE(custody_info.st_mode), "mtime_ns": custody_info.st_mtime_ns, "ctime_ns": custody_info.st_ctime_ns}
+        identity_data = json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii") + b"\n"
+        identity_fd = os.open(identity_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0), 0o600)
+        os.fchmod(identity_fd, 0o600)
+        identity_view = memoryview(identity_data)
+        while identity_view:
+            written = os.write(identity_fd, identity_view)
+            if written <= 0:
+                raise SystemExit(2)
+            identity_view = identity_view[written:]
+        os.fsync(identity_fd)
+    except BaseException:
+        for name, descriptor in ((identity_name, identity_fd), (custody_name, out_fd)):
+            if descriptor >= 0:
+                try: os.close(descriptor)
+                except OSError: pass
+            try:
+                info = os.lstat(name)
+                if stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid(): os.unlink(name)
+            except FileNotFoundError: pass
+        raise
+    finally:
+        if identity_fd >= 0:
+            os.close(identity_fd)
+        if out_fd >= 0:
+            os.close(out_fd)
+    read_checked(custody_name)
+    read_identity(identity_name)
+else:
+    custody_info, _ = read_checked(receipt_name)
+    document = read_identity(identity_name)
+    expected = {"device": custody_info.st_dev, "inode": custody_info.st_ino, "size": custody_info.st_size, "sha256": expected_sha256, "uid": custody_info.st_uid, "mode": stat.S_IMODE(custody_info.st_mode), "mtime_ns": custody_info.st_mtime_ns, "ctime_ns": custody_info.st_ctime_ns}
+    if document != expected:
+        raise SystemExit(2)
+'
+P4_BIND_ATTESTATION_CODE='
+import hashlib, json, os, re, stat, sys
+
+(mode, input_name, output_name, expected_attestation_sha256, expected_receipt_sha256,
+ expected_receipt_size_text, expected_authority_sha256, expected_provider_instance,
+ expected_machine_sha256, expected_host_fingerprint_sha256) = sys.argv[1:]
+if mode not in ("capture", "verify") or re.fullmatch(r"[0-9a-f]{64}", expected_receipt_sha256) is None or re.fullmatch(r"[1-9][0-9]*", expected_receipt_size_text) is None or re.fullmatch(r"[0-9a-f]{64}", expected_authority_sha256) is None or re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", expected_provider_instance) is None:
+    raise SystemExit(2)
+if mode == "capture":
+    try: data = input_name.encode("ascii", errors="strict") + b"\n"
+    except UnicodeEncodeError: raise SystemExit(2)
+    if expected_attestation_sha256 != "-" or not data or len(data) > 8192: raise SystemExit(2)
+else:
+    if re.fullmatch(r"[0-9a-f]{64}", expected_attestation_sha256) is None: raise SystemExit(2)
+    before = os.lstat(input_name)
+    descriptor = os.open(input_name, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        opened = os.fstat(descriptor)
+        if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or stat.S_IMODE(opened.st_mode) != 0o600 or opened.st_uid != os.geteuid() or opened.st_size <= 0 or opened.st_size > 8192 or (before.st_dev, before.st_ino, before.st_nlink, stat.S_IMODE(before.st_mode), before.st_uid, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (opened.st_dev, opened.st_ino, opened.st_nlink, stat.S_IMODE(opened.st_mode), opened.st_uid, opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns)):
+            raise SystemExit(2)
+        data = os.pread(descriptor, opened.st_size + 1, 0)
+        if len(data) != opened.st_size or hashlib.sha256(data).hexdigest() != expected_attestation_sha256 or (os.fstat(descriptor).st_dev, os.fstat(descriptor).st_ino, os.fstat(descriptor).st_nlink, stat.S_IMODE(os.fstat(descriptor).st_mode), os.fstat(descriptor).st_uid, os.fstat(descriptor).st_size, os.fstat(descriptor).st_mtime_ns, os.fstat(descriptor).st_ctime_ns) != (opened.st_dev, opened.st_ino, opened.st_nlink, stat.S_IMODE(opened.st_mode), opened.st_uid, opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns): raise SystemExit(2)
+    finally: os.close(descriptor)
+    after = os.lstat(input_name)
+    if (after.st_dev, after.st_ino, after.st_nlink, stat.S_IMODE(after.st_mode), after.st_uid, after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (opened.st_dev, opened.st_ino, opened.st_nlink, stat.S_IMODE(opened.st_mode), opened.st_uid, opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns): raise SystemExit(2)
+try:
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result: raise ValueError("duplicate key")
+            result[key] = value
+        return result
+    document = json.loads(data.decode("ascii"), object_pairs_hook=unique_object, parse_constant=lambda _: (_ for _ in ()).throw(ValueError("constant")))
+    canonical = json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii") + b"\n"
+except (UnicodeDecodeError, ValueError, json.JSONDecodeError):
+    raise SystemExit(2)
+if data != canonical or type(document) is not dict or set(document) != {"schema", "terminal", "authority_sha256", "p3_receipt", "p3_physical_host", "p4_pre_gpu_host", "p3_binaries", "p3_parity", "decision", "evidence_classification", "is_validator", "submit"}:
+    raise SystemExit(2)
+if document["schema"] != "q1263-p4-p3-binding-attestation-v1" or document["terminal"] != "P3_RECEIPT_V3_BOUND" or document["authority_sha256"] != expected_authority_sha256 or document["decision"] != "ADMIT_P4_PARITY_ONLY" or document["evidence_classification"] != "discovery_only" or document["is_validator"] is not False or document["submit"] != "CLOSED": raise SystemExit(2)
+def sha(value): return type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+def record(value): return type(value) is dict and set(value) == {"size", "sha256"} and type(value["size"]) is int and value["size"] > 0 and sha(value["sha256"])
+if not record(document["p3_receipt"]) or document["p3_receipt"] != {"size": int(expected_receipt_size_text), "sha256": expected_receipt_sha256}: raise SystemExit(2)
+p3_host = document["p3_physical_host"]
+p4_host = document["p4_pre_gpu_host"]
+if type(p3_host) is not dict or set(p3_host) != {"provider_instance", "gpu_uuid", "machine_id_sha256", "hostname_sha256", "host_fingerprint_sha256"} or type(p4_host) is not dict or set(p4_host) != {"provider_instance", "machine_id_sha256", "host_fingerprint_sha256"}: raise SystemExit(2)
+if not isinstance(p3_host["provider_instance"], str) or re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", p3_host["provider_instance"]) is None or not isinstance(p3_host["gpu_uuid"], str) or re.fullmatch(r"GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", p3_host["gpu_uuid"]) is None or any(not sha(p3_host[key]) for key in ("machine_id_sha256", "hostname_sha256", "host_fingerprint_sha256")): raise SystemExit(2)
+if p4_host != {"provider_instance": expected_provider_instance, "machine_id_sha256": expected_machine_sha256, "host_fingerprint_sha256": expected_host_fingerprint_sha256}: raise SystemExit(2)
+if any(p3_host[key] == p4_host[key] for key in ("provider_instance", "machine_id_sha256", "host_fingerprint_sha256")): raise SystemExit(2)
+binaries = document["p3_binaries"]
+parity = document["p3_parity"]
+if type(binaries) is not dict or set(binaries) != {"cpu", "gpu"} or not record(binaries["cpu"]) or not record(binaries["gpu"]) or type(parity) is not dict or set(parity) != {"count", "rows_size", "cpu_rows_sha256", "gpu_rows_sha256"} or type(parity["count"]) is not int or parity["count"] != 256 or type(parity["rows_size"]) is not int or parity["rows_size"] <= 0 or not sha(parity["cpu_rows_sha256"]) or parity["cpu_rows_sha256"] != parity["gpu_rows_sha256"]: raise SystemExit(2)
+if mode == "capture":
+    descriptor = os.open(output_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0), 0o600)
+    try:
+        os.fchmod(descriptor, 0o600)
+        view = memoryview(data)
+        while view:
+            written = os.write(descriptor, view)
+            if written <= 0: raise SystemExit(2)
+            view = view[written:]
+        os.fsync(descriptor)
+        opened = os.fstat(descriptor)
+        if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or stat.S_IMODE(opened.st_mode) != 0o600 or opened.st_uid != os.geteuid() or opened.st_size != len(data): raise SystemExit(2)
+    finally: os.close(descriptor)
+print("{} {} {} {} {} {} {} {} {} {} {} {} {}".format(p3_host["provider_instance"], p3_host["gpu_uuid"], p3_host["machine_id_sha256"], p3_host["host_fingerprint_sha256"], binaries["cpu"]["size"], binaries["cpu"]["sha256"], binaries["gpu"]["size"], binaries["gpu"]["sha256"], parity["rows_size"], parity["cpu_rows_sha256"], parity["gpu_rows_sha256"], hashlib.sha256(data).hexdigest(), len(data)))
+'
 P3_AUTH_MEMFD_CODE='
 import fcntl, os, stat, sys
 mode, fd_text = sys.argv[1:]
@@ -326,7 +530,7 @@ except UnicodeDecodeError: raise SystemExit(2)
 if not line or "\r" in line: raise SystemExit(2)
 sys.stdout.write(line)
 '
-P3_FD_RUNNER_SHA256=1732648510bc23fa45ed4440ba18b9ca4d519da266fef620395e2670cc843d9d
+P3_FD_RUNNER_SHA256=2a667de4b7f14a097d978e5e1bfc6dd0c9555f30880056ce2829e447bf04521b
 P3_RUNNER_BOOTSTRAP_CODE='
 import fcntl, hashlib, os, stat, sys
 source, expected_sha256, *arguments = sys.argv[1:]
@@ -568,6 +772,10 @@ RECEIPT_AUTH_OUTPUT=
 RECEIPT_AUTH_LINE=
 RECEIPT_AUTH_REQUIRED=0
 RECEIPT_AUTH_MEMFD_FD=${PINGPONG_AUTH_MEMFD_FD-}
+P4_BIND_AUTH_LINE=
+P4_BIND_ATTESTATION=
+P4_BIND_ATTESTATION_SHA256=
+P3_LOCAL_IDENTITY=
 
 STATE_CODE='
 import hashlib, json, os, stat, sys
@@ -963,6 +1171,32 @@ capture_receipt_auth_output() {
     capture "$RECEIPT_AUTH_MEMFD_FD") || capture_rc=$?
   if [ "$capture_rc" -eq 0 ] && [ -n "$captured_auth_line" ]; then
     RECEIPT_AUTH_LINE=$captured_auth_line
+  else
+    [ "$capture_rc" -ne 0 ] || capture_rc=1
+  fi
+  if [ "$capture_rc" -eq 0 ]; then
+    if exec 196>&-; then
+      RECEIPT_AUTH_MEMFD_FD=
+    else
+      capture_rc=2
+    fi
+  fi
+  [ "$capture_deferred_signals" -eq 0 ] || finish_shutdown_deferral
+  return "$capture_rc"
+}
+
+capture_p4_bind_auth_output() {
+  [ -z "$P4_BIND_AUTH_LINE" ] || return 0
+  [ "$RECEIPT_AUTH_MEMFD_FD" = 196 ] || return 1
+  capture_deferred_signals=0
+  if [ "${CLEANUP_ACTIVE:-0}" -eq 0 ]; then
+    begin_shutdown_deferral || return 2
+    capture_deferred_signals=1
+  fi
+  capture_rc=0
+  captured_bind_line=$("$CORE_PYTHON" -I -c "$P3_AUTH_MEMFD_CODE" capture "$RECEIPT_AUTH_MEMFD_FD") || capture_rc=$?
+  if [ "$capture_rc" -eq 0 ] && [ -n "$captured_bind_line" ]; then
+    P4_BIND_AUTH_LINE=$captured_bind_line
   else
     [ "$capture_rc" -ne 0 ] || capture_rc=1
   fi
@@ -2177,7 +2411,44 @@ P4_SAMPLE_GPU_SHA256=
 P4_POSTRUN_BUNDLE_PATH=
 P4_POSTRUN_BUNDLE_SHA256=
 if [ "$QUALIFY_ONLY" -eq 0 ]; then
-  P3_VERIFY_CODE='
+  P4_PROVIDER_INSTANCE="$PROVIDER:$INSTANCE"
+  P3_LOCAL_RECEIPT="$W/p3-v3.receipt.json"
+  P3_LOCAL_IDENTITY="$W/p3-v3.local.identity.json"
+  "$CORE_PYTHON" -I -c "$P4_P3_RECEIPT_BIND_CODE" capture "$P3_RECEIPT" "$P3_RECEIPT_EXPECTED_SHA256" "$P3_RECEIPT_EXPECTED_SIZE" "$P3_LOCAL_RECEIPT" "$P3_LOCAL_IDENTITY" || die "P3 transferred receipt failed local inode custody capture"
+  P3_FD_RUNNER="$SCRIPT_DIR/tools/q1263_fd_runner.py"
+  [ -f "$P3_FD_RUNNER" ] && [ ! -L "$P3_FD_RUNNER" ] || die "P3 v3 descriptor runner entry is unavailable"
+  [ "$RECEIPT_AUTH_MEMFD_FD" = 196 ] || die "P3 v3 authenticated-output memfd is unavailable"
+  "$CORE_PYTHON" -I -c "$P3_AUTH_MEMFD_CODE" preflight "$RECEIPT_AUTH_MEMFD_FD" || die "P3 v3 authenticated-output memfd preflight failed"
+  p4_bind_runner_rc=0
+  run_tracked_auth_memfd "$W/p3-v3-bind-runner.err" - "${EXACT_ENV[@]}" "$CORE_PYTHON" -I -c "$P3_RUNNER_BOOTSTRAP_CODE" \
+    "$P3_FD_RUNNER" "$P3_FD_RUNNER_SHA256" p4-consume-p3 \
+    --p3-receipt "$P3_LOCAL_RECEIPT" --p3-receipt-sha256 "$P3_RECEIPT_EXPECTED_SHA256" --p3-receipt-size "$P3_RECEIPT_EXPECTED_SIZE" \
+    --p4-provider-instance "$P4_PROVIDER_INSTANCE" || p4_bind_runner_rc=$?
+  if [ "$p4_bind_runner_rc" -ne 0 ]; then
+    capture_p4_bind_auth_output || true
+    die "HARD_NACK_P4_P3_BIND: sealed P3 v3 consumer did not bind local custody"
+  fi
+  capture_p4_bind_auth_output || die "HARD_NACK_P4_P3_BIND: sealed P3 v3 attestation output was empty or malformed"
+  [ ! -s "$W/p3-v3-bind-runner.err" ] || die "P3 v3 consumer emitted unexpected diagnostics"
+  P4_BIND_ATTESTATION="$W/p3-v3.attestation.json"
+  run_tracked "$W/p3-v3-attestation.out" "$W/p3-v3-attestation.err" - "${EXACT_ENV[@]}" "$CORE_PYTHON" -I -c "$P4_BIND_ATTESTATION_CODE" \
+    capture "$P4_BIND_AUTH_LINE" "$P4_BIND_ATTESTATION" - "$P3_RECEIPT_EXPECTED_SHA256" "$P3_RECEIPT_EXPECTED_SIZE" f961e0f0efb513644334a031163a6ba7c32ff5bd6bd14b7e47e3ac519a33fb04 "$P4_PROVIDER_INSTANCE" "$HOST_MACHINE_ID_SHA256" "$HOST_FINGERPRINT_SHA256" || die "P3 v3 sealed attestation is malformed or unauthorized"
+  [ ! -s "$W/p3-v3-attestation.err" ] || die "P3 v3 attestation parsing emitted unexpected diagnostics"
+  read -r P3_PROVIDER_INSTANCE P3_GPU_UUID P3_MACHINE_ID_SHA256 P3_HOST_FINGERPRINT_SHA256 P3_CPU_BINARY_SIZE P3_CPU_BINARY_SHA256 P3_GPU_BINARY_SIZE P3_GPU_BINARY_SHA256 P3_PARITY_ROWS_SIZE P3_CPU_ROWS_SHA256 P3_GPU_ROWS_SHA256 P4_BIND_ATTESTATION_SHA256 P4_BIND_ATTESTATION_SIZE < "$W/p3-v3-attestation.out" || die "P3 v3 attestation extraction is incomplete"
+  P3_PROVIDER=$P3_PROVIDER_INSTANCE
+  P3_INSTANCE=$P3_PROVIDER_INSTANCE
+  P3_RECEIPT_SHA256=$P3_RECEIPT_EXPECTED_SHA256
+  "$CORE_PYTHON" -I -c "$P4_P3_RECEIPT_BIND_CODE" verify "$P3_LOCAL_RECEIPT" "$P3_RECEIPT_EXPECTED_SHA256" "$P3_RECEIPT_EXPECTED_SIZE" "$P3_LOCAL_IDENTITY" || die "P3 local receipt custody drifted after attestation capture"
+  verify_p3_v3_local_binding() {
+    "$CORE_PYTHON" -I -c "$P4_P3_RECEIPT_BIND_CODE" verify "$P3_LOCAL_RECEIPT" "$P3_RECEIPT_EXPECTED_SHA256" "$P3_RECEIPT_EXPECTED_SIZE" "$P3_LOCAL_IDENTITY" || die "P3 local receipt custody drifted at $1"
+    [ "$(hash_file "$P4_BIND_ATTESTATION")" = "$P4_BIND_ATTESTATION_SHA256" ] || die "P3 v3 attestation hash drifted at $1"
+    run_tracked "$W/$1.out" "$W/$1.err" - "${EXACT_ENV[@]}" "$CORE_PYTHON" -I -c "$P4_BIND_ATTESTATION_CODE" \
+      verify "$P4_BIND_ATTESTATION" - "$P4_BIND_ATTESTATION_SHA256" "$P3_RECEIPT_EXPECTED_SHA256" "$P3_RECEIPT_EXPECTED_SIZE" f961e0f0efb513644334a031163a6ba7c32ff5bd6bd14b7e47e3ac519a33fb04 "$P4_PROVIDER_INSTANCE" "$HOST_MACHINE_ID_SHA256" "$HOST_FINGERPRINT_SHA256" || die "P3 v3 attestation verification failed at $1"
+    [ ! -s "$W/$1.err" ] || die "P3 v3 attestation verification emitted diagnostics at $1"
+    read -r verified_provider_instance verified_gpu_uuid verified_machine_sha verified_host_sha verified_cpu_size verified_cpu_sha verified_gpu_size verified_gpu_sha verified_rows_size verified_cpu_rows_sha verified_gpu_rows_sha verified_attestation_sha verified_attestation_size < "$W/$1.out" || die "P3 v3 attestation verification extraction is incomplete at $1"
+    [ "$verified_provider_instance:$verified_gpu_uuid:$verified_machine_sha:$verified_host_sha:$verified_cpu_size:$verified_cpu_sha:$verified_gpu_size:$verified_gpu_sha:$verified_rows_size:$verified_cpu_rows_sha:$verified_gpu_rows_sha:$verified_attestation_sha:$verified_attestation_size" = "$P3_PROVIDER_INSTANCE:$P3_GPU_UUID:$P3_MACHINE_ID_SHA256:$P3_HOST_FINGERPRINT_SHA256:$P3_CPU_BINARY_SIZE:$P3_CPU_BINARY_SHA256:$P3_GPU_BINARY_SIZE:$P3_GPU_BINARY_SHA256:$P3_PARITY_ROWS_SIZE:$P3_CPU_ROWS_SHA256:$P3_GPU_ROWS_SHA256:$P4_BIND_ATTESTATION_SHA256:$P4_BIND_ATTESTATION_SIZE" ] || die "P3 v3 attestation values drifted at $1"
+  }
+  P3_RETIRED_V2_VALIDATOR_CODE='
 import datetime, hashlib, json, os, re, stat, sys
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
@@ -2360,17 +2631,12 @@ if document["zurich_calendar_dates"] != sorted({started_zurich.date().isoformat(
 with open(output_name, "x", encoding="ascii", newline="\n") as output:
     output.write("{} {} {} {} {} {} {} {}\n".format(hashlib.sha256(data).hexdigest(), cpu_sha, gpu_sha, document["provider"], document["instance"], physical["gpu_uuid"], physical["machine_id_sha256"], physical["fingerprint_sha256"]))
 '
-  verify_p3_receipt() {
+  retired_p3_v2_verifier() {
     p3_verify_label=$1
     p3_verify_identity=$2
-    run_tracked "$W/$p3_verify_label.out" "$W/$p3_verify_label.err" - "${EXACT_ENV[@]}" "$CORE_PYTHON" -I -c "$P3_VERIFY_CODE" "$P3_RECEIPT" "$SOURCE_COMMIT" "$SOURCE_TREE" "$SOURCE_PARENT_COMMIT" "$SOURCE_PARENT_TREE" "$CANDIDATE_NONCE" "$AUTHORITY_NAMESPACE" "$OPS_NAME" "$OPS_SIZE" "$CHECKPOINT_NAME" "$PREFILTER_COMMIT" "$PREFILTER_TREE" "$OPS_SHA256" "$CHECKPOINT_SHA256" "$P3_NONCES_SHA256" "$RUST_TOOLCHAIN_SHA256" "$CHALLENGE_SOURCE_MANIFEST_SHA256" "$PREFILTER_SOURCE_MANIFEST_SHA256" "$INSTANCE" "$HOST_MACHINE_ID_SHA256" "$HOST_FINGERPRINT_SHA256" "$p3_verify_identity" || die "--p3-receipt failed strict qualification verification"
+    run_tracked "$W/$p3_verify_label.out" "$W/$p3_verify_label.err" - "${EXACT_ENV[@]}" "$CORE_PYTHON" -I -c "$P3_RETIRED_V2_VALIDATOR_CODE" "$P3_RECEIPT" "$SOURCE_COMMIT" "$SOURCE_TREE" "$SOURCE_PARENT_COMMIT" "$SOURCE_PARENT_TREE" "$CANDIDATE_NONCE" "$AUTHORITY_NAMESPACE" "$OPS_NAME" "$OPS_SIZE" "$CHECKPOINT_NAME" "$PREFILTER_COMMIT" "$PREFILTER_TREE" "$OPS_SHA256" "$CHECKPOINT_SHA256" "$P3_NONCES_SHA256" "$RUST_TOOLCHAIN_SHA256" "$CHALLENGE_SOURCE_MANIFEST_SHA256" "$PREFILTER_SOURCE_MANIFEST_SHA256" "$INSTANCE" "$HOST_MACHINE_ID_SHA256" "$HOST_FINGERPRINT_SHA256" "$p3_verify_identity" || die "--p3-receipt failed strict qualification verification"
     [ ! -s "$W/$p3_verify_label.out" ] && [ ! -s "$W/$p3_verify_label.err" ] || die "--p3-receipt verification emitted unexpected output"
   }
-  verify_p3_receipt p3-verify "$W/p3.identity"
-  read -r P3_RECEIPT_SHA256 P3_CPU_ROWS_SHA256 P3_GPU_ROWS_SHA256 P3_PROVIDER P3_INSTANCE P3_GPU_UUID P3_MACHINE_ID_SHA256 P3_HOST_FINGERPRINT_SHA256 < "$W/p3.identity"
-  case "$P3_RECEIPT_SHA256:$P3_CPU_ROWS_SHA256:$P3_GPU_ROWS_SHA256" in *[!0-9a-f:]*) die "--p3-receipt identities are noncanonical" ;; esac
-  [ "${#P3_RECEIPT_SHA256}" -eq 64 ] && [ "${#P3_CPU_ROWS_SHA256}" -eq 64 ] && [ "${#P3_GPU_ROWS_SHA256}" -eq 64 ] || die "--p3-receipt identities have noncanonical lengths"
-  case "$P3_PROVIDER:$P3_INSTANCE" in *[!A-Za-z0-9._:-]*) die "--p3-receipt provider identity is noncanonical" ;; esac
 fi
 
 GPU_BUILD_SCRIPT="$PREFILTER_BUILD_SOURCE/gpu_filter/build.sh"
@@ -4105,9 +4371,8 @@ check_hash "$REPO/src/bin/pingpong_filter.rs" "$RUST_FILTER_SHA256" "final insta
 check_hash "$REPO/src/bin/pingpong_binding.rs" "$BINDING_SHA256" "final installed source binding"
 [ -z "$(git_exact -C "$SCRIPT_DIR" status --porcelain --untracked-files=all)" ] || die "prefilter worktree drifted before receipt publication"
 if [ "$QUALIFY_ONLY" -eq 0 ]; then
-  verify_p3_receipt p3-final-verify "$W/p3.final.identity"
-  cmp -s "$W/p3.identity" "$W/p3.final.identity" || die "--p3-receipt identity drifted before final receipt publication"
-  P3_FINAL_IDENTITY_NAME="$W/p3.final.identity"
+  verify_p3_v3_local_binding p3-final-verify
+  P3_FINAL_IDENTITY_NAME="$P3_LOCAL_IDENTITY"
   P3_FINAL_IDENTITY_SHA256=$(hash_file "$P3_FINAL_IDENTITY_NAME")
 
   verify_progress_lock
