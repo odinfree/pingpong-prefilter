@@ -5384,6 +5384,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     global _TERMINAL_ATTESTATION_COMMITTED, _TERMINAL_SUCCESS_EXIT_ARMED
     global _TERMINAL_SUCCESS_COMMAND
     arguments = _parser().parse_args(argv)
+    _TERMINAL_OUTPUT_SEALED = False
+    _TERMINAL_PAIR_RELEASED = False
+    _TERMINAL_ATTESTATION_COMMITTED = False
+    _TERMINAL_SUCCESS_EXIT_ARMED = False
+    _TERMINAL_SUCCESS_COMMAND = ""
     if not sys.platform.startswith("linux"):
         print("HARD_NACK_PLATFORM: Q1263 FD runner is Linux-only", file=sys.stderr)
         return HARD_NACK_EXIT
@@ -5404,9 +5409,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         run_cli = _run_p3_cli
         failure = "terminal receipt handoff did not commit exactly"
-    _TERMINAL_OUTPUT_SEALED = False
-    _TERMINAL_PAIR_RELEASED = False
-    _TERMINAL_ATTESTATION_COMMITTED = False
     _TERMINAL_SUCCESS_COMMAND = arguments.command
     _TERMINAL_SUCCESS_EXIT_ARMED = True
     try:

@@ -226,6 +226,58 @@ class AuthorityTests(unittest.TestCase):
             self.assertIn(expected, stderr.getvalue())
             custody_open.assert_not_called()
 
+    def test_early_main_returns_reset_every_terminal_lifecycle_global(self) -> None:
+        cases = (
+            (
+                "non-linux",
+                ["p4"],
+                mock.patch.object(runner.sys, "platform", "darwin"),
+            ),
+            (
+                "unbound-authority",
+                ["p4"],
+                mock.patch.object(runner.sys, "platform", "linux"),
+                mock.patch.object(
+                    runner,
+                    "bound_authority_document",
+                    side_effect=runner.AuthorityUnbound("test authority is unavailable"),
+                ),
+            ),
+            (
+                "closed-p4",
+                ["p4"],
+                mock.patch.object(runner.sys, "platform", "linux"),
+                mock.patch.object(runner, "bound_authority_document", return_value=test_authority()),
+            ),
+        )
+        for case in cases:
+            label, argv, *patches = case
+            with self.subTest(label=label), mock.patch("sys.stderr", io.StringIO()):
+                runner._TERMINAL_OUTPUT_SEALED = True
+                runner._TERMINAL_PAIR_RELEASED = True
+                runner._TERMINAL_ATTESTATION_COMMITTED = True
+                runner._TERMINAL_SUCCESS_EXIT_ARMED = True
+                runner._TERMINAL_SUCCESS_COMMAND = "p4-consume-p3"
+                try:
+                    with patches[0]:
+                        if len(patches) == 2:
+                            with patches[1]:
+                                status = runner.main(argv)
+                        else:
+                            status = runner.main(argv)
+                    self.assertEqual(status, runner.HARD_NACK_EXIT)
+                    self.assertFalse(runner._TERMINAL_OUTPUT_SEALED)
+                    self.assertFalse(runner._TERMINAL_PAIR_RELEASED)
+                    self.assertFalse(runner._TERMINAL_ATTESTATION_COMMITTED)
+                    self.assertFalse(runner._TERMINAL_SUCCESS_EXIT_ARMED)
+                    self.assertEqual(runner._TERMINAL_SUCCESS_COMMAND, "")
+                finally:
+                    runner._TERMINAL_OUTPUT_SEALED = False
+                    runner._TERMINAL_PAIR_RELEASED = False
+                    runner._TERMINAL_ATTESTATION_COMMITTED = False
+                    runner._TERMINAL_SUCCESS_EXIT_ARMED = False
+                    runner._TERMINAL_SUCCESS_COMMAND = ""
+
     def test_p4_consume_parser_requires_predeclared_receipt_identity(self) -> None:
         parser = runner._parser()
         command = [
@@ -358,7 +410,7 @@ class AuthorityTests(unittest.TestCase):
             " runner._TERMINAL_PAIR_RELEASED=True\n"
             "runner._run_p3_cli=fake\n"
             "source,start=inspect.getsourcelines(runner.main)\n"
-            "target=next(start+i for i,line in enumerate(source) if 'if not _TERMINAL_OUTPUT_SEALED' in line)\n"
+            "target=next(start+i for i,line in enumerate(source) if 'if not _terminal_handoff_committed()' in line)\n"
             "sent=False\n"
             "def trace(frame,event,arg):\n"
             " global sent\n"
