@@ -292,6 +292,8 @@ P3_GPU_ROWS_SHA256
 
 Form current provider identity once as `P4_PROVIDER_INSTANCE="$PROVIDER:$INSTANCE"`; pass it as one quoted argument and never split the P3 value. Re-run local receipt `verify` immediately after attestation capture.
 
+Define `verify_p3_v3_local_binding` in this task. It reruns the local inode binder in `verify` mode, requires the stored attestation hash, reparses the exact canonical attestation, and compares all extracted values. Replace the later legacy `verify_p3_receipt p3-final-verify` call with this function in the same commit, so Task 3 never leaves a dangling final-boundary call. Task 4 extends this already-working local boundary into the final receipt publisher.
+
 - [ ] **Step 6: Update and bind the runner hash**
 
 Set `P3_FD_RUNNER_SHA256` to the exact Task 2 runner file SHA-256 and update static tests to require equality with `tools/q1263_fd_runner.py`.
