@@ -549,6 +549,7 @@ WORKSPACE_READY=0
 MANAGED_RESULTS_SNAPSHOTTED=0
 MANAGED_SCORE_SNAPSHOTTED=0
 RECOVERY_REQUIRED=0
+CLEANUP_ACTIVE=0
 LEDGER_ANCHOR=
 SCORE_ANCHOR=
 LEDGER_LOCK_FD=${PINGPONG_LEDGER_LOCK_FD-}
@@ -952,7 +953,11 @@ print(value)
 capture_receipt_auth_output() {
   [ -z "$RECEIPT_AUTH_LINE" ] || return 0
   [ "$RECEIPT_AUTH_MEMFD_FD" = 196 ] || return 1
-  begin_shutdown_deferral || return 2
+  capture_deferred_signals=0
+  if [ "${CLEANUP_ACTIVE:-0}" -eq 0 ]; then
+    begin_shutdown_deferral || return 2
+    capture_deferred_signals=1
+  fi
   capture_rc=0
   captured_auth_line=$("$CORE_PYTHON" -I -c "$P3_AUTH_MEMFD_CODE" \
     capture "$RECEIPT_AUTH_MEMFD_FD") || capture_rc=$?
@@ -968,7 +973,7 @@ capture_receipt_auth_output() {
       capture_rc=2
     fi
   fi
-  finish_shutdown_deferral
+  [ "$capture_deferred_signals" -eq 0 ] || finish_shutdown_deferral
   return "$capture_rc"
 }
 
@@ -983,6 +988,7 @@ cleanup() {
   cleanup_failed=0
   trap - EXIT
   trap '' HUP INT TERM
+  CLEANUP_ACTIVE=1
   if ! terminate_active_group; then
     cleanup_failed=1
     RECOVERY_REQUIRED=1

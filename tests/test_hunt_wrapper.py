@@ -4577,7 +4577,7 @@ class HuntStaticContractTests(unittest.TestCase):
                 1,
             )
             child = (
-                'sleep 60 & descendant=$!; '
+                'sleep 15 & descendant=$!; '
                 'printf "%s %s\\n" "$$" "$descendant" > "$1"; '
                 'wait "$descendant"'
             )
@@ -4650,13 +4650,136 @@ class HuntStaticContractTests(unittest.TestCase):
                 self.assertEqual(residue, [], f"queued launch signal left group residue: {residue}")
             finally:
                 if process.poll() is None:
-                    process.kill()
-                    process.wait(timeout=5)
-                if owned is not None:
                     try:
-                        os.killpg(owned[0], signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
+                        release.write_text("release\n")
+                        process.send_signal(signal.SIGTERM)
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=5)
+
+    def test_generic_launch_defers_term_until_exact_group_registration(self) -> None:
+        lifecycle_start = self.source.index("adopt_active_group() {")
+        lifecycle_end = self.source.index("\n\nrestore_managed_state() {", lifecycle_start)
+        lifecycle = self.source[lifecycle_start:lifecycle_end]
+        tracked_code = re.search(
+            r"TRACKED_CODE='\n(.*?)\n'\n\nSHUTDOWN_DEFERRAL_ACTIVE=0",
+            self.source,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(tracked_code)
+        tracked_start = self.source.index("run_tracked() {")
+        tracked_end = self.source.index("\n\nrun_tracked_auth_memfd() {", tracked_start)
+        tracked = self.source[tracked_start:tracked_end]
+        helpers_match = re.search(
+            r"SHUTDOWN_DEFERRAL_ACTIVE=0\n.*?\n\nrun_tracked\(\) \{",
+            self.source,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(helpers_match)
+        helpers = helpers_match.group(0).rsplit("\n\n", 1)[0]
+        launch = (
+            '  "$CORE_PYTHON" -I -c "$TRACKED_CODE" "$tracked_ready" "$tracked_cwd" "$@" '
+            '> "$tracked_stdout" 2> "$tracked_stderr" &\n'
+            "  ACTIVE_PID=$!"
+        )
+        self.assertEqual(tracked.count(launch), 1)
+
+        with tempfile.TemporaryDirectory(prefix="q1263-generic-launch-signal-") as temporary:
+            directory = Path(temporary)
+            gap = directory / "launch-gap"
+            release = directory / "launch-release"
+            pids = directory / "owned.pids"
+            stdout_path = directory / "tracked.out"
+            stderr_path = directory / "tracked.err"
+            tracked = tracked.replace(
+                launch,
+                launch.split("\n", 1)[0]
+                + "\n"
+                + f"  : > {shlex.quote(str(gap))}\n"
+                + f"  while [ ! -e {shlex.quote(str(release))} ]; do sleep 0.01 || true; done\n"
+                + "  ACTIVE_PID=$!",
+                1,
+            )
+            child = (
+                'sleep 15 & descendant=$!; '
+                'printf "%s %s\\n" "$$" "$descendant" > "$1"; '
+                'wait "$descendant"'
+            )
+            harness = (
+                "set -u\n"
+                f"CORE_PYTHON={shlex.quote(sys.executable)}\n"
+                f"W={shlex.quote(str(directory))}\n"
+                "TRACKED_SEQUENCE=0\nACTIVE_READY=\nACTIVE_PID=\nACTIVE_PGID=\n"
+                'WRAPPER_PGID=$("$CORE_PYTHON" -I -c "import os; print(os.getpgrp())")\n'
+                "trap 'exit 129' HUP\ntrap 'exit 130' INT\ntrap 'exit 143' TERM\n"
+                + lifecycle
+                + "\n"
+                + helpers
+                + "\n"
+                + tracked
+                + "\n"
+                + f"run_tracked {shlex.quote(str(stdout_path))} {shlex.quote(str(stderr_path))} - /bin/sh -c "
+                + shlex.quote(child)
+                + f" q1263-generic-launch {shlex.quote(str(pids))}\n"
+                + "exit $?\n"
+            )
+            process = subprocess.Popen(
+                ["/bin/bash", "--noprofile", "--norc", "-c", harness],
+                env={
+                    "PATH": "/bin:/usr/bin",
+                    "ADOPT_GROUP_CODE": re.search(
+                        r"ADOPT_GROUP_CODE='\n(.*?)\n'\n\nadopt_active_group\(\)",
+                        self.source,
+                        re.DOTALL,
+                    ).group(1),
+                    "TRACKED_CODE": tracked_code.group(1),
+                },
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            owned: tuple[int, int] | None = None
+            try:
+                deadline = time.monotonic() + 10
+                while (
+                    (not gap.exists() or not pids.exists())
+                    and process.poll() is None
+                    and time.monotonic() < deadline
+                ):
+                    time.sleep(0.01)
+                self.assertTrue(gap.exists(), "generic wrapper never entered launch-registration gap")
+                self.assertTrue(pids.exists(), "generic tracked group never created its descendant")
+                owned = tuple(int(value) for value in pids.read_text().split())
+                self.assertEqual(len(owned), 2)
+                process.send_signal(signal.SIGTERM)
+                time.sleep(0.05)
+                release.write_text("release\n")
+                process_stdout, process_stderr = process.communicate(timeout=10)
+                self.assertEqual(process.returncode, 143, process_stdout + process_stderr)
+                residue = list(owned)
+                deadline = time.monotonic() + 5
+                while residue and time.monotonic() < deadline:
+                    residue = []
+                    for pid in owned:
+                        try:
+                            os.kill(pid, 0)
+                        except ProcessLookupError:
+                            pass
+                        else:
+                            residue.append(pid)
+                    if residue:
+                        time.sleep(0.02)
+                self.assertEqual(residue, [], f"queued generic launch signal left residue: {residue}")
+            finally:
+                if process.poll() is None:
+                    try:
+                        release.write_text("release\n")
+                        process.send_signal(signal.SIGTERM)
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=5)
 
     def test_generic_and_auth_launch_register_before_releasing_deferred_signals(self) -> None:
         for name, end_marker, launch_marker in (
@@ -4721,7 +4844,7 @@ class HuntStaticContractTests(unittest.TestCase):
                 1,
             )
             child = (
-                'sleep 60 & descendant=$!; '
+                'sleep 15 & descendant=$!; '
                 'printf "%s %s\\n" "$$" "$descendant" > "$1"; '
                 'wait "$descendant"'
             )
@@ -4795,13 +4918,13 @@ class HuntStaticContractTests(unittest.TestCase):
                 self.assertEqual(residue, [], f"registration failure left group residue: {residue}")
             finally:
                 if process.poll() is None:
-                    process.kill()
-                    process.wait(timeout=5)
-                if owned is not None:
                     try:
-                        os.killpg(owned[0], signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
+                        release.write_text("release\n")
+                        process.send_signal(signal.SIGTERM)
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=5)
 
     def test_committed_receipt_signal_after_auth_fd_close_cannot_orphan_pair(self) -> None:
         binding = re.search(
@@ -4924,6 +5047,120 @@ class HuntStaticContractTests(unittest.TestCase):
                 workspace.exists(),
                 "successful adoption rollback left identity state: " + stdout + stderr,
             )
+
+    def test_cleanup_auth_capture_keeps_signals_ignored_until_restore_and_rollback(self) -> None:
+        binding = re.search(
+            r"P3_RECEIPT_BIND_CODE='\n(.*?)\n'\nP3_AUTH_MEMFD_CODE=",
+            self.source,
+            re.DOTALL,
+        )
+        rollback = re.search(
+            r"ROLLBACK_RECEIPT_CODE='\n(.*?)\n'\n\nrollback_published_receipt\(\)",
+            self.source,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(binding)
+        self.assertIsNotNone(rollback)
+        receipt_start = self.source.index("rollback_published_receipt() {")
+        cleanup_end = self.source.index("\ntrap cleanup EXIT", receipt_start)
+        receipt_functions = self.source[receipt_start:cleanup_end]
+        helpers_match = re.search(
+            r"SHUTDOWN_DEFERRAL_ACTIVE=0\n.*?\n\nrun_tracked\(\) \{",
+            self.source,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(helpers_match)
+        helpers = helpers_match.group(0).rsplit("\n\n", 1)[0]
+
+        with tempfile.TemporaryDirectory(prefix="q1263-cleanup-auth-signal-") as temporary:
+            root = Path(temporary)
+            tmp_base = root / "tmp"
+            workspace = tmp_base / "pingpong-hunt.cleanup-capture"
+            workspace.mkdir(parents=True)
+            (workspace / ".pingpong-hunt-owned").write_text("owned\n")
+            receipt = root / "qualified.json"
+            payload = b'{"terminal":"P3_DEVICE_PARITY_QUALIFIED"}\n'
+            receipt.write_bytes(payload)
+            receipt.chmod(0o600)
+            receipt_info = receipt.stat()
+            marker = workspace / "receipt.identity"
+            marker.write_text(f"{receipt_info.st_dev}:{receipt_info.st_ino}\n", encoding="ascii")
+            marker.chmod(0o600)
+            trusted_line = (
+                "P3_DEVICE_PARITY_QUALIFIED "
+                f"receipt_sha256={hashlib.sha256(payload).hexdigest()} "
+                f"receipt_identity={receipt_info.st_dev}:{receipt_info.st_ino} "
+                f"receipt={receipt}"
+            )
+            auth_file = root / "auth.txt"
+            auth_file.write_text(f"{trusted_line}\n", encoding="ascii")
+            capture_started = root / "cleanup-capture.started"
+            capture_release = root / "cleanup-capture.release"
+            restore_marker = root / "managed.restore"
+            workspace_info = workspace.stat()
+            fake_auth_code = (
+                "import os,pathlib,sys,time;"
+                f"started=pathlib.Path({str(capture_started)!r});"
+                f"release=pathlib.Path({str(capture_release)!r});"
+                "started.write_text('started\\n');"
+                "deadline=time.monotonic()+10;"
+                "\nwhile not release.exists() and time.monotonic()<deadline: time.sleep(0.01)"
+                "\nfd=int(sys.argv[2]);data=os.pread(fd,4096,0);"
+                "sys.stdout.write(data.decode('ascii').removesuffix('\\n'))"
+            )
+            harness = (
+                "set -u\n"
+                f"CORE_PYTHON={shlex.quote(sys.executable)}\n"
+                f"TMP_BASE={shlex.quote(str(tmp_base))}\n"
+                f"W={shlex.quote(str(workspace))}\n"
+                f"W_ID={workspace_info.st_dev}:{workspace_info.st_ino}\n"
+                "WORKSPACE_READY=1\nRECOVERY_REQUIRED=0\n"
+                "MANAGED_RESULTS_SNAPSHOTTED=0\nMANAGED_SCORE_SNAPSHOTTED=0\n"
+                "LEDGER_ANCHOR=none\nSCORE_ANCHOR=none\nLEDGER_LOCK_FD=\nPROGRESS_LOCK_FD=\n"
+                "ACTIVE_PID=\nACTIVE_PGID=\nACTIVE_READY=\n"
+                f"RECEIPT={shlex.quote(str(receipt))}\n"
+                f"RECEIPT_ID_READY={shlex.quote(str(marker))}\n"
+                "RECEIPT_AUTH_LINE=\nRECEIPT_AUTH_MEMFD_FD=196\nRECEIPT_AUTH_REQUIRED=1\n"
+                "RECEIPT_PUBLISHED=0\nRECEIPT_ID=\n"
+                f"restore_managed_state() {{ printf restored > {shlex.quote(str(restore_marker))}; return 0; }}\n"
+                "release_ledger_lock() { return 0; }\n"
+                "release_progress_lock() { return 0; }\n"
+                "terminate_active_group() { return 0; }\n"
+                + helpers
+                + "\n"
+                + receipt_functions
+                + "\ntrap cleanup EXIT\ntrap 'exit 129' HUP\ntrap 'exit 130' INT\ntrap 'exit 143' TERM\n"
+                + f"exec 196< {shlex.quote(str(auth_file))}\n"
+                + "exit 91\n"
+            )
+            process = subprocess.Popen(
+                ["/bin/bash", "--noprofile", "--norc", "-c", harness],
+                env={
+                    "PATH": "/bin:/usr/bin",
+                    "P3_AUTH_MEMFD_CODE": fake_auth_code,
+                    "P3_RECEIPT_BIND_CODE": binding.group(1),
+                    "ROLLBACK_RECEIPT_CODE": rollback.group(1),
+                },
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            deadline = time.monotonic() + 10
+            while (
+                not capture_started.exists()
+                and process.poll() is None
+                and time.monotonic() < deadline
+            ):
+                time.sleep(0.01)
+            self.assertTrue(capture_started.exists(), "cleanup never entered authenticated capture")
+            process.send_signal(signal.SIGTERM)
+            time.sleep(0.05)
+            capture_release.write_text("release\n")
+            stdout, stderr = process.communicate(timeout=10)
+            self.assertEqual(process.returncode, 91, stdout + stderr)
+            self.assertTrue(restore_marker.exists(), "cleanup skipped managed-state restoration")
+            self.assertFalse(receipt.exists(), "cleanup signal left an adopted receipt unrolled")
+            self.assertFalse(workspace.exists(), "cleanup signal skipped private-workspace finalization")
 
     def test_cleanup_preserves_committed_identity_when_auth_adoption_fails(self) -> None:
         receipt_start = self.source.index("rollback_published_receipt() {")
