@@ -94,7 +94,8 @@ The runner emits one canonical, single-line JSON document through sealed FD
   "p3_parity": {
     "count": 256,
     "cpu_rows_sha256": "<sha256>",
-    "gpu_rows_sha256": "<sha256>"
+    "gpu_rows_sha256": "<sha256>",
+    "rows_size": 1
   },
   "p3_physical_host": {
     "gpu_uuid": "GPU-00000000-0000-0000-0000-000000000000",
@@ -126,10 +127,11 @@ may split it on `:` or infer a provider name or instance ID from it.
 
 1. The controller predeclares the transferred receipt SHA-256 and byte size.
    These two values are the only cross-host continuity identity.
-2. On the P4 host, `hunt.sh` opens the path no-follow, requires a single-link
-   mode-0600 regular file owned by the effective user, verifies SHA-256 and
-   size, and records its local device/inode signature in a create-new identity
-   record.
+2. On the P4 host, `hunt.sh` opens the transferred path no-follow, requires a
+   single-link mode-0600 regular file owned by the effective user, verifies
+   SHA-256 and size while copying the bytes into a create-new mode-0600 custody
+   file under the private workspace, and records that local copy's device/inode
+   signature. The transferred pathname has no authority after this copy.
 3. The hash-bound runner entry is copied to a sealed memfd by the existing
    bootstrap. The runner independently opens the same receipt with the
    predeclared SHA-256 and size; `FrozenFile.open` copies the authenticated bytes
@@ -143,21 +145,25 @@ may split it on `:` or infer a provider name or instance ID from it.
    wrapper stores it in dedicated `P4_BIND_AUTH_*` state. It must not reuse
    `RECEIPT_AUTH_LINE`, `RECEIPT_ID_READY`, receipt adoption, or receipt rollback
    state, because those names authorize the P3 producer's terminal publication.
+   The runner has a separate attestation-commit flag. It blocks shutdown signals
+   across final receipt revalidation, memfd sealing, and the commit-flag write;
+   the signal handler treats success as committed only for the active handoff
+   kind, never by pretending that a P3 receipt pair was released.
 6. The wrapper strictly parses the canonical attestation, writes a mode-0600
    create-new local identity record, and rechecks the source receipt's exact
    device/inode, SHA-256, and size.
 7. After fresh private P4 builds, the wrapper requires the P4 CPU and GPU binary
-   SHA-256 values to equal the P3 attested binary values. This is the provenance
+   byte sizes and SHA-256 values to equal the P3 attested binary values. This is the provenance
    bridge for the v3 receipt, which does not carry prefilter commit/tree fields.
 8. The wrapper identifies the current GPU and rejects equality with the P3 GPU
    UUID. It then repeats the exact sealed 256-row CPU/GPU population and requires
-   both fresh row hashes to equal the attested P3 row hash.
+   both fresh row sizes and hashes to equal the attested P3 row record.
 9. No fixed-range P4 screen can begin before steps 1-8 pass.
-10. Before final receipt publication, the wrapper reopens the source receipt,
-    requires the same local inode signature and predeclared SHA-256/size, and
+10. Before final receipt publication, the wrapper reopens the private custody
+    copy, requires the same local inode signature and predeclared SHA-256/size, and
     revalidates the stored canonical attestation. The final P4 evidence binds the
     v3 receipt hash, size, opaque provider instance, host fields, binary hashes,
-    parity hashes, and local attestation identity.
+   parity size/hashes, and local attestation identity.
 
 ## Failure and signal behavior
 
@@ -169,9 +175,10 @@ may split it on `:` or infer a provider name or instance ID from it.
   capture remains one-shot and preserves the admitted signal-registration and
   cleanup behavior.
 - The wrapper never executes a path named by the P3 receipt.
-- Receipt replacement, symlink substitution, hard-link substitution, size/hash
-  mismatch, duplicate JSON keys, noncanonical JSON, or attestation mutation is
-  rejected.
+- Receipt replacement during the authenticated copy, symlink substitution,
+  hard-link substitution, size/hash mismatch, duplicate JSON keys, noncanonical
+  JSON, private custody-copy drift, or attestation mutation is rejected. The
+  transferred path may disappear after the custody copy commits.
 
 ## Test strategy
 
@@ -194,7 +201,10 @@ may split it on `:` or infer a provider name or instance ID from it.
 - The legacy v2 inline validator is not the P4 authority path.
 - The hash-bound runner is invoked through the admitted bootstrap and sealed FD
   196 route.
-- Receipt path substitution before, during, and after runner validation fails.
+- Receipt path substitution before or during the authenticated custody copy
+  fails; deletion or replacement of the transferred path after the copy has no
+  effect.
+- Private custody-copy substitution after runner validation fails.
 - Stored attestation mutation and noncanonical shape fail.
 - Fresh P4 CPU/GPU binary mismatch with P3 attestation fails before parity or
   screen.

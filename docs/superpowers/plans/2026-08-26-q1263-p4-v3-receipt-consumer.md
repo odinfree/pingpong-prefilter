@@ -58,6 +58,7 @@ def test_p4_binding_attestation_carries_only_validated_v3_evidence(self) -> None
     self.assertEqual(attestation["p3_physical_host"]["provider_instance"], "p3:opaque:instance")
     self.assertEqual(attestation["p3_binaries"]["cpu"], {"size": 1, "sha256": SHA_A})
     self.assertEqual(attestation["p3_parity"]["count"], 256)
+    self.assertEqual(attestation["p3_parity"]["rows_size"], 4096)
     self.assertEqual(attestation["decision"], "ADMIT_P4_PARITY_ONLY")
     self.assertEqual(attestation["submit"], "CLOSED")
     runner.validate_p4_p3_binding_attestation(attestation, expected_authority=authority)
@@ -122,6 +123,7 @@ def make_p4_p3_binding_attestation(
         },
         "p3_parity": {
             "count": P3_PARITY_COUNT,
+            "rows_size": parity["cpu_capture"]["raw"]["size"],
             "cpu_rows_sha256": parity["cpu_capture"]["raw"]["sha256"],
             "gpu_rows_sha256": parity["gpu_capture"]["raw"]["sha256"],
         },
@@ -163,7 +165,7 @@ git commit -m "feat: define P4 v3 binding attestation"
 
 **Interfaces:**
 - Consumes: Task 1's constructor/validator, `FrozenFile.open`, `load_receipt`, `capture_host_identity`, `_emit_sealed_terminal_output`.
-- Produces: `consume_p3_for_p4(...) -> dict[str, object]`, parser command `p4-consume-p3`, and `_run_p4_consume_p3_cli(...)`.
+- Produces: `consume_p3_for_p4(...) -> dict[str, object]`, parser command `p4-consume-p3`, `_run_p4_consume_p3_cli(...)`, and a command-specific committed-attestation success flag.
 
 - [ ] **Step 1: Write RED tests for custody, CLI shape, and no publication**
 
@@ -177,7 +179,7 @@ Add tests that require these exact parser arguments:
 --machine-id
 ```
 
-Test a valid mode-0600, single-link canonical v3 receipt; wrong digest; wrong size; symlink; hard link; malformed decimal; same provider instance; same machine identity; and a receipt replaced between `FrozenFile.open` and `load_receipt`. Patch `_emit_sealed_terminal_output` in the CLI unit test and assert its sole argument equals compact canonical JSON without a newline. Assert no file is created and the terminal publication/rollback helpers are not called.
+Test a valid mode-0600, single-link canonical v3 receipt; wrong digest; wrong size; symlink; hard link; malformed decimal; same provider instance; same machine identity; and a receipt replaced between `FrozenFile.open` and `load_receipt`. Patch `_emit_sealed_terminal_output` in the CLI unit test and assert its sole argument equals compact canonical JSON without a newline. Assert no file is created and the terminal publication/rollback helpers are not called. Add signal-boundary tests immediately before seal, after seal but before the attestation flag, and after the flag: precommit signals fail without success output, while a pending postcommit signal exits zero without requiring receipt-pair release.
 
 - [ ] **Step 2: Verify RED**
 
@@ -216,7 +218,7 @@ return validate_p4_p3_binding_attestation(
 )
 ```
 
-In `main`, dispatch `p4-consume-p3` before the intentionally closed `p4` branch. Under `OwnedChildSignalGuard`, call `_emit_sealed_terminal_output` with `canonical_json(attestation).decode("ascii").removesuffix("\n")`, require `_TERMINAL_OUTPUT_SEALED`, and use the same success-aware `os._exit(0)` boundary without setting or requiring terminal receipt-pair state. Map failures to `HARD_NACK_P4_P3_BIND` on stderr.
+In `main`, dispatch `p4-consume-p3` before the intentionally closed `p4` branch. Add `_TERMINAL_ATTESTATION_COMMITTED`, reset it for every command, and extend the shutdown-success predicate so the active P3 producer still requires `_TERMINAL_PAIR_RELEASED` while the read-only consumer requires `_TERMINAL_ATTESTATION_COMMITTED`. Under `OwnedChildSignalGuard`, block shutdown signals across the final frozen-receipt revalidation, `_emit_sealed_terminal_output(canonical_json(attestation).decode("ascii").removesuffix("\n"))`, and setting `_TERMINAL_ATTESTATION_COMMITTED = True`; restore the mask only after the flag is visible. Require `_TERMINAL_OUTPUT_SEALED` and the command-specific commit flag before `os._exit(0)`. Never set `_TERMINAL_PAIR_RELEASED` in this command. Map failures to `HARD_NACK_P4_P3_BIND` on stderr.
 
 - [ ] **Step 4: Verify GREEN on macOS and Linux**
 
@@ -258,7 +260,7 @@ Add execution tests proving normal P4 rejects missing SHA, missing size, upperca
 
 - [ ] **Step 2: Write RED dynamic capture and replacement tests**
 
-Extract the relevant shell functions into the established synthetic harness. Feed one canonical compact attestation through a fresh FD 196 memfd. Require successful capture to close FD 196, preserve empty P3 receipt-adoption state, create one mode-0600 attestation file, and record the exact hash. Replace the source receipt at each boundary and require exit 2 without screen invocation.
+Extract the relevant shell functions into the established synthetic harness. Feed one canonical compact attestation through a fresh FD 196 memfd. Require successful capture to close FD 196, preserve empty P3 receipt-adoption state, create one mode-0600 attestation file, and record the exact hash. Replace the transferred receipt before or during the custody copy and require exit 2 without screen invocation; delete it after the private copy commits and require local verification to remain valid.
 
 - [ ] **Step 3: Verify RED**
 
@@ -269,11 +271,11 @@ Run only the new argument, state-isolation, sealed-capture, and replacement test
 Extend usage, parsing, and mode checks. Add `P4_P3_RECEIPT_BIND_CODE` with two modes:
 
 ```text
-capture PATH EXPECTED_SHA EXPECTED_SIZE IDENTITY_OUTPUT
-verify  PATH EXPECTED_SHA EXPECTED_SIZE IDENTITY_INPUT
+capture TRANSFERRED_PATH EXPECTED_SHA EXPECTED_SIZE CUSTODY_OUTPUT IDENTITY_OUTPUT
+verify  CUSTODY_PATH    EXPECTED_SHA EXPECTED_SIZE IDENTITY_INPUT
 ```
 
-Both modes open no-follow, require one link, mode 0600, effective-user ownership, exact positive size, and exact SHA-256 while checking metadata before/open/after. `capture` writes one canonical create-new mode-0600 JSON identity containing device, inode, size, SHA-256, uid, mode, mtime-ns, and ctime-ns. `verify` requires the same signature and contents. Neither mode accepts inode continuity from another host.
+Both modes open no-follow, require one link, mode 0600, effective-user ownership, exact positive size, and exact SHA-256 while checking metadata before/open/after. `capture` copies the authenticated bytes into a create-new, fsynced mode-0600 file under `$W`, reopens and verifies that local file, then writes one canonical create-new mode-0600 JSON identity containing device, inode, size, SHA-256, uid, mode, mtime-ns, and ctime-ns. The runner consumes the private custody copy, never the transferred pathname. `verify` requires the same local signature and contents. Neither mode accepts inode continuity from another host.
 
 - [ ] **Step 5: Replace the legacy v2 validator with sealed v3 consumption**
 
@@ -284,8 +286,11 @@ P3_PROVIDER_INSTANCE
 P3_GPU_UUID
 P3_MACHINE_ID_SHA256
 P3_HOST_FINGERPRINT_SHA256
+P3_CPU_BINARY_SIZE
 P3_CPU_BINARY_SHA256
+P3_GPU_BINARY_SIZE
 P3_GPU_BINARY_SHA256
+P3_PARITY_ROWS_SIZE
 P3_CPU_ROWS_SHA256
 P3_GPU_ROWS_SHA256
 ```
@@ -341,11 +346,11 @@ Run the new provenance and ordering tests. Expected: current code reaches a late
 
 - [ ] **Step 3: Add the pre-screen gates**
 
-Immediately after `FLT_SHA256` and `GPU_SHA256` are computed, require equality with `P3_CPU_BINARY_SHA256` and `P3_GPU_BINARY_SHA256` in P4 mode. Preserve the existing GPU UUID distinctness check. Preserve the fresh 256-row CPU/GPU comparison, but source its expected P3 hashes from the v3 attestation. No screen command may appear before all checks.
+Immediately after `FLT_SHA256` and `GPU_SHA256` are computed, obtain both binary sizes from the same held descriptors used for hashing and require size-plus-SHA equality with `P3_CPU_BINARY_SIZE`/`P3_CPU_BINARY_SHA256` and `P3_GPU_BINARY_SIZE`/`P3_GPU_BINARY_SHA256` in P4 mode. Preserve the existing GPU UUID distinctness check. Preserve the fresh 256-row CPU/GPU comparison, but require both output size and SHA-256 to equal the v3 attested P3 row record. No screen command may appear before all checks.
 
 - [ ] **Step 4: Write RED final-boundary tests**
 
-At each final boundary, replace the P3 receipt, local identity file, or attestation file; mutate expected size; replace the attestation with a self-consistent but unsealed forged file; or change only the opaque provider instance. Require final publication failure and preservation of `submit=CLOSED`.
+At each final boundary, replace the private P3 custody copy, local identity file, or attestation file; mutate expected size; replace the attestation with a self-consistent but unsealed forged file; or change only the opaque provider instance. Require final publication failure and preservation of `submit=CLOSED`. Delete or replace only the original transferred path after custody commits and require final publication to remain unaffected.
 
 - [ ] **Step 5: Rebind final evidence to v3**
 
