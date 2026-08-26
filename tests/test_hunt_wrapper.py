@@ -238,6 +238,7 @@ fn main() {
             f"{nonce} {parity_rows.get(nonce, (nonce ^ (nonce >> 17)) & 1)}\n"
             for nonce in sorted(p3_values)
         ).encode("ascii")
+        self.p3_rows = p3_rows
         p3_rows_sha = hashlib.sha256(p3_rows).hexdigest()
         cpu_source = f"""#!/usr/bin/env python3
 import hashlib, os, pathlib, stat, struct, sys
@@ -542,7 +543,7 @@ case "$path" in
   *pingpong_filter.rs) digest=081577fd1aa4df8cba97998d115b30383337724d2b11794abb460c2851658c90 ;;
   *pingpong_binding.rs) digest=641fa1c1692c6990b09e806c85924d16bba1d343d2bbeba091a5b2e2b910d922 ;;
   *rust-toolchain) digest=92b454c1ccf330de9b94242f73bc3214370fb420d5152baeec12dc82ceef9dcc ;;
-  *cpu256.actual|*gpu256.actual) exec /usr/bin/shasum -a 256 "$path" ;;
+  *cpu256.actual|*gpu256.actual) digest=$(/usr/bin/python3 -I -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$path") ;;
   *) digest=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ;;
 esac
 printf '%s  %s\\n' "$digest" "$path"
@@ -589,7 +590,16 @@ printf '%s  %s\\n' "$digest" "$path"
         (self.prefilter / "hunt.sh").write_text(wrapper_source)
         (self.prefilter / "hunt.sh").chmod(0o755)
 
-    def write_p3_v3_receipt(self, *, raw_size: int, raw_sha256: str) -> None:
+    def write_p3_v3_receipt(
+        self,
+        *,
+        raw_size: int,
+        raw_sha256: str,
+        cpu_binary_size: int | None = None,
+        cpu_binary_sha256: str | None = None,
+        gpu_binary_size: int | None = None,
+        gpu_binary_sha256: str | None = None,
+    ) -> None:
         """Write an internally coherent canonical v3 qualification receipt."""
         from dataclasses import replace
         from tests import test_q1263_fd_runner as runner_contract
@@ -610,6 +620,22 @@ printf '%s  %s\\n' "$digest" "$path"
                 )
             )
             support = runner_fixture.p3_support(physical_host=p3_host)
+            cpu_binary = (self.challenge / "target/release/pingpong_filter").read_bytes()
+            gpu_binary = (self.prefilter / "gpu_filter/pingpong_gpu").read_bytes()
+            binary_overrides = {
+                "cpu": {
+                    "size": len(cpu_binary) if cpu_binary_size is None else cpu_binary_size,
+                    "sha256": hashlib.sha256(cpu_binary).hexdigest()
+                    if cpu_binary_sha256 is None else cpu_binary_sha256,
+                },
+                "gpu": {
+                    "size": len(gpu_binary) if gpu_binary_size is None else gpu_binary_size,
+                    "sha256": hashlib.sha256(gpu_binary).hexdigest()
+                    if gpu_binary_sha256 is None else gpu_binary_sha256,
+                },
+            }
+            for name, identity in binary_overrides.items():
+                support["runtime_evidence"]["binaries"][name].update(identity)
             qualification = runner_contract.gpu()
             qualification["gpu_uuid"] = p3_host.gpu_uuid
             control_cpu = support["control_cpu_capture"]
@@ -1776,6 +1802,39 @@ class HuntExecutionTests(unittest.TestCase):
             self.assertFalse(any(line.startswith("GPU ") and " --screen" in line for line in calls))
             self.assertFalse(harness.receipt.exists())
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "sealed P4 receipt consumer requires Linux")
+    def test_p4_rejects_fresh_binary_mismatch_before_parity_and_screen(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hunt-p3-binary-provenance-red-") as temporary:
+            harness = SyntheticHunt(Path(temporary))
+            harness.write_p3_v3_receipt(
+                raw_size=len(harness.p3_rows),
+                raw_sha256=hashlib.sha256(harness.p3_rows).hexdigest(),
+                cpu_binary_sha256="d" * 64,
+            )
+            result = harness.run(start="10", count="1")
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("fresh P4 binary provenance", result.stderr)
+            calls = harness.log.read_text().splitlines() if harness.log.exists() else []
+            self.assertFalse(any(line.startswith("CPU ") for line in calls))
+            self.assertFalse(any(line.startswith("GPU ") for line in calls))
+            self.assertFalse(harness.receipt.exists())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "sealed P4 receipt consumer requires Linux")
+    def test_p4_rejects_matching_fresh_rows_with_attested_size_drift_before_screen(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hunt-p3-parity-size-red-") as temporary:
+            harness = SyntheticHunt(Path(temporary))
+            harness.write_p3_v3_receipt(
+                raw_size=len(harness.p3_rows) + 1,
+                raw_sha256=hashlib.sha256(harness.p3_rows).hexdigest(),
+            )
+            result = harness.run(start="10", count="1")
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("fresh P4 256-row parity size and hash", result.stderr)
+            calls = harness.log.read_text().splitlines()
+            self.assertTrue(any(line.startswith("GPU ") and " --selftest" in line for line in calls))
+            self.assertFalse(any(line.startswith("GPU ") and " --screen" in line for line in calls))
+            self.assertFalse(harness.receipt.exists())
+
     def test_signal_during_ready_adoption_kills_the_entire_validated_group(self) -> None:
         with tempfile.TemporaryDirectory(prefix="hunt-adoption-race-red-") as temporary:
             harness = SyntheticHunt(Path(temporary))
@@ -1894,6 +1953,82 @@ esac
             self.assertNotIn("BUILDER", calls)
             self.assertNotIn("EVALUATOR", calls)
             receipt = json.loads(harness.receipt.read_text())
+            self.assertEqual(receipt["schema"], "pingpong-hunt-p4-receipt-v3")
+            p3_payload = harness.p3_receipt.read_bytes()
+            p3_document = json.loads(p3_payload)
+            qualification = receipt["qualification"]
+            self.assertEqual(
+                set(qualification),
+                {
+                    "p3_receipt", "binding_attestation", "p3_physical_host",
+                    "p4_pre_gpu_host", "binary_provenance", "parity", "decision",
+                    "evidence_classification", "is_validator", "submit",
+                },
+            )
+            self.assertEqual(qualification["decision"], "ADMIT_P4_PARITY_ONLY")
+            self.assertEqual(qualification["evidence_classification"], "discovery_only")
+            self.assertFalse(qualification["is_validator"])
+            self.assertEqual(qualification["submit"], "CLOSED")
+            p3_evidence = qualification["p3_receipt"]
+            self.assertEqual(p3_evidence["schema"], "q1263-p3-discovery-receipt-v3")
+            self.assertEqual(p3_evidence["size"], len(p3_payload))
+            self.assertEqual(p3_evidence["sha256"], hashlib.sha256(p3_payload).hexdigest())
+            self.assertEqual(base64.b64decode(p3_evidence["canonical_bytes_base64"]), p3_payload)
+            local_identity = p3_evidence["local_custody_identity"]
+            local_identity_payload = (
+                json.dumps(local_identity, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                + "\n"
+            ).encode("ascii")
+            self.assertEqual(
+                p3_evidence["local_custody_identity_sha256"],
+                hashlib.sha256(local_identity_payload).hexdigest(),
+            )
+            self.assertRegex(
+                p3_evidence["local_custody_identity_file_signature"],
+                r"^(?:0|[1-9][0-9]*)(?::(?:0|[1-9][0-9]*)){7}$",
+            )
+            attestation_evidence = qualification["binding_attestation"]
+            attestation_payload = (
+                json.dumps(
+                    attestation_evidence["document"],
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                )
+                + "\n"
+            ).encode("ascii")
+            self.assertEqual(attestation_evidence["size"], len(attestation_payload))
+            self.assertEqual(attestation_evidence["sha256"], hashlib.sha256(attestation_payload).hexdigest())
+            self.assertRegex(
+                attestation_evidence["file_signature"],
+                r"^(?:0|[1-9][0-9]*)(?::(?:0|[1-9][0-9]*)){7}$",
+            )
+            self.assertEqual(qualification["p3_physical_host"], p3_document["physical_host"])
+            self.assertEqual(
+                qualification["p4_pre_gpu_host"]["provider_instance"],
+                "runpod:test-instance",
+            )
+            p3_binaries = {
+                name: {
+                    "size": p3_document["runtime"]["binaries"][name]["size"],
+                    "sha256": p3_document["runtime"]["binaries"][name]["sha256"],
+                }
+                for name in ("cpu", "gpu")
+            }
+            self.assertEqual(qualification["binary_provenance"]["p3"], p3_binaries)
+            self.assertEqual(qualification["binary_provenance"]["p4"], p3_binaries)
+            self.assertTrue(qualification["binary_provenance"]["exact_match"])
+            parity = qualification["parity"]
+            self.assertEqual(parity["count"], 256)
+            self.assertEqual(parity["rows_size"], len(harness.p3_rows))
+            self.assertEqual(
+                {
+                    parity["p3_cpu_rows_sha256"], parity["p3_gpu_rows_sha256"],
+                    parity["p4_cpu_rows_sha256"], parity["p4_gpu_rows_sha256"],
+                },
+                {hashlib.sha256(harness.p3_rows).hexdigest()},
+            )
+            self.assertTrue(parity["exact_match"])
             self.assertEqual(receipt["range"], {"from": 10, "count": 3, "to": 12})
             self.assertEqual(receipt["survivor_count"], 0)
             self.assertEqual(receipt["trusted_triples"], [])
@@ -3308,9 +3443,41 @@ descriptor = os.open(os.path.dirname(path), os.O_RDONLY); os.fsync(descriptor); 
 path = sys.argv[1]
 with open(path, "ab") as output: output.write(b"review-drift\\n"); output.flush(); os.fsync(output.fileno())
 """,
+            "p3-receipt-replaced": """import os, sys
+path = sys.argv[1]
+payload = open(path, "rb").read()
+stage = path + ".same-bytes-new-inode"
+with open(stage, "xb") as output:
+    os.fchmod(output.fileno(), 0o600); output.write(payload); output.flush(); os.fsync(output.fileno())
+os.replace(stage, path)
+""",
+            "p3-local-identity": """import os, sys
+path = sys.argv[1]
+payload = open(path, "rb").read()
+stage = path + ".same-bytes-new-inode"
+with open(stage, "xb") as output:
+    os.fchmod(output.fileno(), 0o600); output.write(payload); output.flush(); os.fsync(output.fileno())
+os.replace(stage, path)
+""",
             "p4-bind-attestation": """import os, sys
 path = sys.argv[1]
 with open(path, "ab") as output: output.write(b"review-drift\\n"); output.flush(); os.fsync(output.fileno())
+""",
+            "p4-bind-attestation-replaced": """import os, sys
+path = sys.argv[1]
+payload = open(path, "rb").read()
+stage = path + ".same-bytes-new-inode"
+with open(stage, "xb") as output:
+    os.fchmod(output.fileno(), 0o600); output.write(payload); output.flush(); os.fsync(output.fileno())
+os.replace(stage, path)
+""",
+            "p4-bind-attestation-unsealed": """import os, sys
+path = sys.argv[1]
+payload = open(path, "rb").read()
+stage = path + ".self-consistent-unsealed"
+with open(stage, "xb") as output:
+    os.fchmod(output.fileno(), 0o644); output.write(payload); output.flush(); os.fsync(output.fileno())
+os.replace(stage, path)
 """,
             "host-device": """import hashlib, json, os, sys
 device_path, host_path = sys.argv[1:]
@@ -3336,9 +3503,15 @@ for path, document in ((device_path, device), (host_path, host)):
                     arguments = ' "$PROGRESS_DIR/acks/000000000000.ack.json"'
                 elif label == "progress-instances":
                     arguments = ' "$PROGRESS_INSTANCES"'
-                elif label == "p3-receipt":
+                elif label in ("p3-receipt", "p3-receipt-replaced"):
                     arguments = ' "$P3_LOCAL_RECEIPT"'
-                elif label == "p4-bind-attestation":
+                elif label == "p3-local-identity":
+                    arguments = ' "$P3_LOCAL_IDENTITY"'
+                elif label in (
+                    "p4-bind-attestation",
+                    "p4-bind-attestation-replaced",
+                    "p4-bind-attestation-unsealed",
+                ):
                     arguments = ' "$P4_BIND_ATTESTATION"'
                 else:
                     arguments = ' "$W/gpu-device.json" "$W/physical-host.json"'
@@ -4200,6 +4373,41 @@ os.execv({real_python!r}, [{real_python!r}, *args])
                 self.assertFalse(harness.receipt.exists())
                 self.assertEqual(harness.ledger.read_bytes(), b"sealed-ledger\n")
 
+    def test_final_rebind_rejects_in_memory_p3_size_or_opaque_provider_drift(self) -> None:
+        mutations = {
+            "receipt-size": '  P3_RECEIPT_EXPECTED_SIZE=$((P3_RECEIPT_EXPECTED_SIZE + 1))\n',
+            "opaque-provider-instance": '  P3_PROVIDER_INSTANCE=forged:opaque:provider:instance\n',
+        }
+        boundary = "  verify_p3_v3_local_binding p3-final-verify\n"
+        for label, mutation in mutations.items():
+            with self.subTest(label=label), tempfile.TemporaryDirectory(prefix=f"hunt-final-p3-state-{label}-") as temporary:
+                harness = SyntheticHunt(Path(temporary))
+                harness.replace_wrapper_once(boundary, boundary + mutation)
+                result = harness.run(start="10", count="1")
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("P3 v3 final evidence state drifted", result.stderr)
+                self.assertFalse(harness.receipt.exists())
+                self.assertEqual(harness.ledger.read_bytes(), b"sealed-ledger\n")
+
+    def test_full_p4_publication_ignores_removed_transferred_receipt_after_custody(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hunt-final-p3-transferred-gone-") as temporary:
+            harness = SyntheticHunt(Path(temporary))
+            p3_payload = harness.p3_receipt.read_bytes()
+            boundary = "fi\n\nGPU_BUILD_SCRIPT=\"$PREFILTER_BUILD_SOURCE/gpu_filter/build.sh\"\n"
+            mutation = (
+                '"$CORE_PYTHON" -I -c \'import os,sys; os.unlink(sys.argv[1])\' "$P3_RECEIPT"\n'
+            )
+            harness.replace_wrapper_once(boundary, "fi\n" + mutation + '\nGPU_BUILD_SCRIPT="$PREFILTER_BUILD_SOURCE/gpu_filter/build.sh"\n')
+            result = harness.run(start="10", count="1")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertFalse(harness.p3_receipt.exists())
+            receipt = json.loads(harness.receipt.read_text())
+            self.assertEqual(
+                base64.b64decode(receipt["qualification"]["p3_receipt"]["canonical_bytes_base64"]),
+                p3_payload,
+            )
+            self.assertEqual(receipt["submit"], "CLOSED")
+
 
 class HuntStaticContractTests(unittest.TestCase):
     @classmethod
@@ -4767,6 +4975,24 @@ class HuntStaticContractTests(unittest.TestCase):
         self.assertLess(cpu_selftest, cpu_fixture)
         self.assertLess(cpu_fixture, gpu_inspect)
         self.assertLess(gpu_inspect, gpu_screen)
+
+    def test_p4_v3_provenance_gates_have_the_exact_pre_screen_order(self) -> None:
+        p3_bind = self.source.index('"$P3_FD_RUNNER" "$P3_FD_RUNNER_SHA256" p4-consume-p3')
+        fresh_binary_identity = self.source.index('FLT_SIZE=')
+        fresh_binary_gate = self.source.index('fresh P4 binary provenance does not match the P3 v3 attestation')
+        distinct_gpu = self.source.index('P4 physical GPU UUID matches the P3 qualification host')
+        fresh_parity_equal = self.source.index('GPU/CPU parity failed on the exact P3 256-row population')
+        attested_parity_gate = self.source.index('fresh P4 256-row parity size and hash do not match the P3 v3 attestation')
+        fixed_screen = self.source.index(
+            '"$GPU" --checkpoint "$CHECKPOINT_SNAPSHOT" --from "$PROGRESS_CURSOR" '
+            '--to "$chunk_to" --screen'
+        )
+        self.assertLess(p3_bind, fresh_binary_identity)
+        self.assertLess(fresh_binary_identity, fresh_binary_gate)
+        self.assertLess(fresh_binary_gate, distinct_gpu)
+        self.assertLess(distinct_gpu, fresh_parity_equal)
+        self.assertLess(fresh_parity_equal, attested_parity_gate)
+        self.assertLess(attested_parity_gate, fixed_screen)
 
     def test_cleanup_receipt_and_ranking_only_invariants_are_explicit(self) -> None:
         for required in (

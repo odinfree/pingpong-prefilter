@@ -1340,11 +1340,13 @@ SCORE_ANCHOR="$REPO/.pingpong-hunt-managed.$W_ID.score.json"
 RECEIPT_ID_READY="$W/receipt.identity"
 
 hash_file() {
-  digest=$("$CORE_PYTHON" -I -c '
+  local identity file_size digest file_signature signature_colons remainder output_mode
+  output_mode=${2:-digest}
+  identity=$("$CORE_PYTHON" -I -c '
 import hashlib, os, stat, sys
 path = sys.argv[1]
 def signature(info):
-    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    return (info.st_dev, info.st_ino, info.st_nlink, stat.S_IMODE(info.st_mode), info.st_uid, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 try:
     before = os.lstat(path)
     if not stat.S_ISREG(before.st_mode): raise SystemExit(2)
@@ -1364,11 +1366,25 @@ try:
     if not stat.S_ISREG(after.st_mode) or signature(after) != signature(opened): raise SystemExit(2)
 except OSError:
     raise SystemExit(2)
-print(digest.hexdigest())
+print(f"{opened.st_size} {digest.hexdigest()} " + ":".join(str(value) for value in signature(opened)))
 ' "$1")
+  case "$identity" in *' '*' '*) ;; *) die "failed to bind size, SHA-256, and metadata for $1" ;; esac
+  file_size=${identity%% *}
+  remainder=${identity#* }
+  digest=${remainder%% *}
+  file_signature=${remainder#* }
+  case "$file_size" in ''|*[!0-9]*) die "noncanonical size for $1" ;; esac
   case "$digest" in ''|*[!0-9a-f]*) die "failed to hash $1" ;; esac
   [ "${#digest}" -eq 64 ] || die "noncanonical SHA-256 for $1"
-  printf '%s\n' "$digest"
+  case "$file_signature" in ''|*[!0-9:]*) die "noncanonical metadata signature for $1" ;; esac
+  signature_colons=${file_signature//[^:]/}
+  [ "${#signature_colons}" -eq 7 ] || die "noncanonical metadata signature field count for $1"
+  case "$output_mode" in
+    digest) printf '%s\n' "$digest" ;;
+    size-and-sha256) printf '%s %s\n' "$file_size" "$digest" ;;
+    signature-and-sha256) printf '%s %s\n' "$file_signature" "$digest" ;;
+    *) die "unknown hash_file output mode" ;;
+  esac
 }
 
 check_hash() {
@@ -2423,10 +2439,12 @@ verify_source_snapshots() {
 verify_source_snapshots
 
 P3_RECEIPT_SHA256=
+P3_RECEIPT_BOUND_SIZE=
 P3_CPU_ROWS_SHA256=
 P3_GPU_ROWS_SHA256=
 P3_PROVIDER=
 P3_INSTANCE=
+P3_PROVIDER_INSTANCE_BOUND=
 P3_GPU_UUID=
 P3_MACHINE_ID_SHA256=
 P3_HOST_FINGERPRINT_SHA256=
@@ -2471,6 +2489,8 @@ if [ "$QUALIFY_ONLY" -eq 0 ]; then
     capture "$P4_BIND_AUTH_LINE" "$P4_BIND_ATTESTATION" - "$P3_RECEIPT_EXPECTED_SHA256" "$P3_RECEIPT_EXPECTED_SIZE" f961e0f0efb513644334a031163a6ba7c32ff5bd6bd14b7e47e3ac519a33fb04 "$P4_PROVIDER_INSTANCE" "$HOST_MACHINE_ID_SHA256" "$HOST_FINGERPRINT_SHA256" || die "P3 v3 sealed attestation is malformed or unauthorized"
   [ ! -s "$W/p3-v3-attestation.err" ] || die "P3 v3 attestation parsing emitted unexpected diagnostics"
   read -r P3_PROVIDER_INSTANCE P3_GPU_UUID P3_MACHINE_ID_SHA256 P3_HOST_FINGERPRINT_SHA256 P3_CPU_BINARY_SIZE P3_CPU_BINARY_SHA256 P3_GPU_BINARY_SIZE P3_GPU_BINARY_SHA256 P3_PARITY_ROWS_SIZE P3_CPU_ROWS_SHA256 P3_GPU_ROWS_SHA256 P4_BIND_ATTESTATION_SHA256 P4_BIND_ATTESTATION_SIZE < "$W/p3-v3-attestation.out" || die "P3 v3 attestation extraction is incomplete"
+  P3_RECEIPT_BOUND_SIZE=$P3_RECEIPT_EXPECTED_SIZE
+  P3_PROVIDER_INSTANCE_BOUND=$P3_PROVIDER_INSTANCE
   P3_PROVIDER=$P3_PROVIDER_INSTANCE
   P3_INSTANCE=$P3_PROVIDER_INSTANCE
   P3_RECEIPT_SHA256=$P3_RECEIPT_EXPECTED_SHA256
@@ -2798,14 +2818,21 @@ text = open(sys.argv[1], encoding="utf-8", errors="strict").read()
 architectures = set(re.findall(r"sm_([0-9]{2})", text))
 if architectures != {"89"}: raise SystemExit(2)
 ' "$W/gpu-sass.out" || die "private GPU binary is not bound exclusively to sm_89 SASS"
-FLT_SHA256=$(hash_file "$FLT")
+FLT_IDENTITY=$(hash_file "$FLT" size-and-sha256)
+FLT_SIZE=${FLT_IDENTITY%% *}
+FLT_SHA256=${FLT_IDENTITY#* }
 BUILD_SHA256=
 EVAL_SHA256=
 if [ "$QUALIFY_ONLY" -eq 0 ]; then
   BUILD_SHA256=$(hash_file "$BUILD")
   EVAL_SHA256=$(hash_file "$EVAL")
 fi
-GPU_SHA256=$(hash_file "$GPU")
+GPU_IDENTITY=$(hash_file "$GPU" size-and-sha256)
+GPU_SIZE=${GPU_IDENTITY%% *}
+GPU_SHA256=${GPU_IDENTITY#* }
+if [ "$QUALIFY_ONLY" -eq 0 ]; then
+  [ "$FLT_SIZE:$FLT_SHA256:$GPU_SIZE:$GPU_SHA256" = "$P3_CPU_BINARY_SIZE:$P3_CPU_BINARY_SHA256:$P3_GPU_BINARY_SIZE:$P3_GPU_BINARY_SHA256" ] || die "fresh P4 binary provenance does not match the P3 v3 attestation"
+fi
 CARGO_BUILD_STDOUT_SHA256=$(hash_file "$W/cargo-build.out")
 CARGO_BUILD_STDERR_SHA256=$(hash_file "$W/cargo-build.err")
 GPU_BUILD_STDOUT_SHA256=$(hash_file "$W/gpu-build.out")
@@ -3070,11 +3097,15 @@ with open(output_name, "x", encoding="ascii", newline="\n") as output:
 run_tracked "$W/gpu256-helper.out" "$W/gpu256-helper.err" - "${EXACT_ENV[@]}" "$CORE_PYTHON" -I -c "$GPU_POPULATION_CODE" "$GPU" "$CHECKPOINT_SNAPSHOT" "$NONCES_256" "$W/gpu256.raw" || die "GPU exact P3 256-row population failed"
 [ ! -s "$W/gpu256-helper.out" ] && [ ! -s "$W/gpu256-helper.err" ] || die "GPU exact P3 256-row population emitted unexpected diagnostics"
 validate_rows "$NONCES_256" "$W/gpu256.raw" "$W/gpu256.actual" || die "GPU exact P3 256-row output is malformed"
-CPU256_SHA256=$(hash_file "$W/cpu256.actual")
-GPU256_SHA256=$(hash_file "$W/gpu256.actual")
-[ "$CPU256_SHA256" = "$GPU256_SHA256" ] || die "GPU/CPU parity failed on the exact P3 256-row population"
+CPU256_IDENTITY=$(hash_file "$W/cpu256.actual" size-and-sha256)
+CPU256_SIZE=${CPU256_IDENTITY%% *}
+CPU256_SHA256=${CPU256_IDENTITY#* }
+GPU256_IDENTITY=$(hash_file "$W/gpu256.actual" size-and-sha256)
+GPU256_SIZE=${GPU256_IDENTITY%% *}
+GPU256_SHA256=${GPU256_IDENTITY#* }
+[ "$CPU256_SIZE:$CPU256_SHA256" = "$GPU256_SIZE:$GPU256_SHA256" ] || die "GPU/CPU parity failed on the exact P3 256-row population"
 if [ "$QUALIFY_ONLY" -eq 0 ]; then
-  [ "$CPU256_SHA256" = "$P3_CPU_ROWS_SHA256" ] && [ "$GPU256_SHA256" = "$P3_GPU_ROWS_SHA256" ] || die "fresh P4 256-row parity does not match the verified P3 qualification receipt"
+  [ "$CPU256_SIZE:$CPU256_SHA256:$GPU256_SIZE:$GPU256_SHA256" = "$P3_PARITY_ROWS_SIZE:$P3_CPU_ROWS_SHA256:$P3_PARITY_ROWS_SIZE:$P3_GPU_ROWS_SHA256" ] || die "fresh P4 256-row parity size and hash do not match the P3 v3 attestation"
 fi
 printf '%s\n' 'guard: CPU == GPU on the exact P3 256-row population'
 
@@ -4219,8 +4250,22 @@ check_hash "$REPO/src/bin/pingpong_binding.rs" "$BINDING_SHA256" "final installe
 [ -z "$(git_exact -C "$SCRIPT_DIR" status --porcelain --untracked-files=all)" ] || die "prefilter worktree drifted before receipt publication"
 if [ "$QUALIFY_ONLY" -eq 0 ]; then
   verify_p3_v3_local_binding p3-final-verify
+  [ "$P3_RECEIPT_EXPECTED_SIZE:$P3_PROVIDER_INSTANCE" = "$P3_RECEIPT_BOUND_SIZE:$P3_PROVIDER_INSTANCE_BOUND" ] || die "P3 v3 final evidence state drifted after attestation verification"
+  FINAL_FLT_IDENTITY=$(hash_file "$FLT" size-and-sha256)
+  FINAL_GPU_IDENTITY=$(hash_file "$GPU" size-and-sha256)
+  [ "$FINAL_FLT_IDENTITY:$FINAL_GPU_IDENTITY" = "$FLT_SIZE $FLT_SHA256:$GPU_SIZE $GPU_SHA256" ] || die "fresh P4 binary identity drifted before final receipt publication"
+  [ "$FINAL_FLT_IDENTITY:$FINAL_GPU_IDENTITY" = "$P3_CPU_BINARY_SIZE $P3_CPU_BINARY_SHA256:$P3_GPU_BINARY_SIZE $P3_GPU_BINARY_SHA256" ] || die "fresh P4 binary provenance drifted from the P3 v3 attestation before final receipt publication"
+  FINAL_CPU256_IDENTITY=$(hash_file "$W/cpu256.actual" size-and-sha256)
+  FINAL_GPU256_IDENTITY=$(hash_file "$W/gpu256.actual" size-and-sha256)
+  [ "$FINAL_CPU256_IDENTITY:$FINAL_GPU256_IDENTITY" = "$CPU256_SIZE $CPU256_SHA256:$GPU256_SIZE $GPU256_SHA256" ] || die "fresh P4 256-row parity evidence drifted before final receipt publication"
+  [ "$FINAL_CPU256_IDENTITY:$FINAL_GPU256_IDENTITY" = "$P3_PARITY_ROWS_SIZE $P3_CPU_ROWS_SHA256:$P3_PARITY_ROWS_SIZE $P3_GPU_ROWS_SHA256" ] || die "fresh P4 256-row parity evidence drifted from the P3 v3 attestation before final receipt publication"
   P3_FINAL_IDENTITY_NAME="$P3_LOCAL_IDENTITY"
-  P3_FINAL_IDENTITY_SHA256=$(hash_file "$P3_FINAL_IDENTITY_NAME")
+  P3_FINAL_IDENTITY_BINDING=$(hash_file "$P3_FINAL_IDENTITY_NAME" signature-and-sha256)
+  P3_FINAL_IDENTITY_FILE_SIGNATURE=${P3_FINAL_IDENTITY_BINDING%% *}
+  P3_FINAL_IDENTITY_SHA256=${P3_FINAL_IDENTITY_BINDING#* }
+  P4_BIND_ATTESTATION_FINAL_BINDING=$(hash_file "$P4_BIND_ATTESTATION" signature-and-sha256)
+  P4_BIND_ATTESTATION_FILE_SIGNATURE=${P4_BIND_ATTESTATION_FINAL_BINDING%% *}
+  [ "${P4_BIND_ATTESTATION_FINAL_BINDING#* }" = "$P4_BIND_ATTESTATION_SHA256" ] || die "P3 v3 attestation hash drifted before final receipt publication"
 
   verify_progress_lock
   resume_progress
@@ -4238,7 +4283,10 @@ if [ "$QUALIFY_ONLY" -eq 0 ]; then
   verify_progress_lock
 else
   P3_LOCAL_RECEIPT=-
+  P3_RECEIPT_BOUND_SIZE=0
+  P3_PROVIDER_INSTANCE_BOUND=-
   P3_FINAL_IDENTITY_NAME=-
+  P3_FINAL_IDENTITY_FILE_SIGNATURE=0:0:0:0:0:0:0:0
   P3_FINAL_IDENTITY_SHA256=$(printf %064d 0)
   P3_CPU_BINARY_SIZE=0
   P3_CPU_BINARY_SHA256=$(printf %064d 0)
@@ -4246,6 +4294,7 @@ else
   P3_GPU_BINARY_SHA256=$(printf %064d 0)
   P3_PARITY_ROWS_SIZE=0
   P4_BIND_ATTESTATION=-
+  P4_BIND_ATTESTATION_FILE_SIGNATURE=0:0:0:0:0:0:0:0
   P4_BIND_ATTESTATION_SHA256=$(printf %064d 0)
   P4_BIND_ATTESTATION_SIZE=0
 fi
@@ -4255,7 +4304,7 @@ GPU_DEVICE_FINAL_SHA256=$(hash_file "$W/gpu-device.json")
 PHYSICAL_HOST_FINAL_SHA256=$(hash_file "$W/physical-host.json")
 FINISH_EPOCH=$(date +%s)
 RECEIPT_CODE='
-import datetime, hashlib, io, json, os, re, signal, stat, struct, sys, tarfile, tempfile
+import base64, datetime, hashlib, io, json, os, re, signal, stat, struct, sys, tarfile, tempfile
 from zoneinfo import ZoneInfo
 def interrupted(signum, _frame): raise SystemExit(128 + signum)
 for signal_number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
@@ -4268,13 +4317,13 @@ p = {key[2:].replace("-", "_"): value for key, value in pairs}
 required = {
     "path", "identity_name", "mode", "source_commit", "source_tree", "source_parent_commit", "source_parent_tree",
     "candidate_nonce", "authority_namespace", "prefilter_commit", "prefilter_tree",
-    "ops_name", "ops_size", "ops_path", "ops_sha", "checkpoint_name", "checkpoint_path", "checkpoint_sha", "cpu_path", "cpu_sha", "gpu_path", "gpu_sha",
+    "ops_name", "ops_size", "ops_path", "ops_sha", "checkpoint_name", "checkpoint_path", "checkpoint_sha", "cpu_path", "cpu_size", "cpu_sha", "gpu_path", "gpu_size", "gpu_sha",
     "build_path", "build_sha", "eval_path", "eval_sha", "cargo_stdout_sha", "cargo_stderr_sha",
     "gpu_stdout_sha", "gpu_stderr_sha", "gpu_sass_sha", "rust_toolchain", "rust_channel", "rust_toolchain_sha",
     "rust_sysroot", "rust_host", "bounded_path", "cargo_home", "rustup_home", "cuda_visible", "nvidia_visible", "cuda_order",
     "start", "count", "end", "provider", "instance", "spend_cap", "started", "finished",
-    "survivors", "cpu32_sha", "gpu32_sha", "cpu256_sha", "gpu256_sha", "population_path", "population_sha",
-    "trusted_name", "trusted_sha", "survivor_name", "survivor_sha", "p3_path", "p3_custody_path", "p3_sha", "p3_identity_name", "p3_identity_sha", "p3_provider", "p3_cpu_sha", "p3_gpu_sha", "p3_cpu_binary_size", "p3_cpu_binary_sha", "p3_gpu_binary_size", "p3_gpu_binary_sha", "p3_parity_rows_size", "p4_bind_attestation_name", "p4_bind_attestation_sha", "p4_bind_attestation_size", "gpu_device_name", "gpu_device_sha",
+    "survivors", "cpu32_sha", "gpu32_sha", "cpu256_size", "cpu256_sha", "gpu256_size", "gpu256_sha", "population_path", "population_sha",
+    "trusted_name", "trusted_sha", "survivor_name", "survivor_sha", "p3_path", "p3_custody_path", "p3_size", "p3_sha", "p3_identity_name", "p3_identity_file_signature", "p3_identity_sha", "p3_provider", "p3_provider_instance", "p3_cpu_sha", "p3_gpu_sha", "p3_cpu_binary_size", "p3_cpu_binary_sha", "p3_gpu_binary_size", "p3_gpu_binary_sha", "p3_parity_rows_size", "p4_bind_attestation_name", "p4_bind_attestation_file_signature", "p4_bind_attestation_sha", "p4_bind_attestation_size", "gpu_device_name", "gpu_device_sha",
     "gpu_selftest_stdout_sha", "gpu_selftest_stderr_sha",
     "progress_path", "progress_manifest_sha", "progress_tail_sha", "progress_chunk_count", "progress_state_name", "progress_state_sha", "progress_survivors_name", "progress_survivors_sha", "chunk_instances_name", "chunk_instances_sha", "p3_instance", "p3_gpu_uuid", "p3_machine_sha", "p3_host_fingerprint",
     "postrun_sample_count", "postrun_seed_sha", "postrun_nonces_sha", "postrun_cpu_sha", "postrun_gpu_sha",
@@ -4300,14 +4349,20 @@ def unique_object(pairs):
 def reject_constant(_): raise ValueError("nonfinite JSON")
 def canonical(document): return (json.dumps(document, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("ascii")
 def canonical_compact(document): return (json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False) + "\n").encode("ascii")
-def read_bound(path, expected_sha, maximum, *, sealed=False):
+def parse_file_signature(value):
+    fields = value.split(":")
+    if len(fields) != 8 or any(re.fullmatch(r"(?:0|[1-9][0-9]*)", field) is None for field in fields): raise SystemExit(2)
+    return tuple(int(field) for field in fields)
+def read_bound(path, expected_sha, maximum, *, sealed=False, expected_signature=None):
     if type(path) is not str or type(expected_sha) is not str or re.fullmatch(r"[0-9a-f]{64}", expected_sha) is None: raise SystemExit(2)
+    bound_signature = None if expected_signature is None else parse_file_signature(expected_signature)
     def signature(info):
         return (info.st_dev, info.st_ino, info.st_nlink, stat.S_IMODE(info.st_mode), info.st_uid, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
     try:
         before = os.lstat(path)
         if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size < 0 or before.st_size > maximum: raise SystemExit(2)
         if sealed and (stat.S_IMODE(before.st_mode) != 0o600 or before.st_uid != os.geteuid() or before.st_size <= 0): raise SystemExit(2)
+        if bound_signature is not None and signature(before) != bound_signature: raise SystemExit(2)
         flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
         descriptor = os.open(path, flags)
         try:
@@ -4523,6 +4578,7 @@ eval_runtime_overlay["identity_sha256"] = p["eval_overlay_identity_sha"]
 expected_eval_overlay = {"schema": "pingpong-eval-runtime-overlay-v1", "method": "exact-literal-runtime-path-overlay-v1", "path": "src/bin/eval_circuit.rs", "original_sha256": "b35314bc47a5f8eecbf60459e6c76c9b43aa034eeb9b7ec3421655d74f9e890b", "transformed_sha256": "f9b8837c0e251b5531d3b0aa4838748fe64e16577f56ffffbf28412454917ebf", "helper_path": "src/bin/pingpong_eval_runtime.rs", "helper_sha256": "0f984c23d9a3fc8b154fcce8cf69d052f60560f2bf3b2092cd2b1649f4acc743", "arguments": {"results": "--results-path", "score": "--score-path"}, "evidence_classification": "wrapper_overlay_local_confirmation_only", "identity_sha256": "94ef3c4ca8a8a7f49569a15c85b0474d0a77108aa2fd80f04f801be67d97d1b7"}
 if eval_runtime_overlay != expected_eval_overlay: raise SystemExit(2)
 chunk_instances = []
+qualification_evidence = None
 if not mode_p3:
     if not os.path.isabs(p["progress_path"]) or any(len(p[name]) != 64 or any(c not in "0123456789abcdef" for c in p[name]) for name in ("progress_manifest_sha", "progress_tail_sha", "postrun_seed_sha", "postrun_nonces_sha", "postrun_cpu_sha", "postrun_gpu_sha")): raise SystemExit(2)
     if not p["progress_chunk_count"].isdecimal() or int(p["progress_chunk_count"]) <= 0 or not p["postrun_sample_count"].isdecimal() or int(p["postrun_sample_count"]) <= 0: raise SystemExit(2)
@@ -4531,10 +4587,12 @@ if not mode_p3:
     progress_survivors_data = read_bound(p["progress_survivors_name"], p["progress_survivors_sha"], 16 * 1024 * 1024)
     if progress_survivors_data != survivor_data: raise SystemExit(2)
     chunk_instances = strict_json(read_bound(p["chunk_instances_name"], p["chunk_instances_sha"], 16 * 1024 * 1024))
+    if re.fullmatch(r"[1-9][0-9]*", p["p3_size"]) is None: raise SystemExit(2)
     p3_data = read_bound(p["p3_custody_path"], p["p3_sha"], 1024 * 1024, sealed=True)
+    if len(p3_data) != int(p["p3_size"]): raise SystemExit(2)
     p3_document = strict_compact_json(p3_data)
     p3_info = os.lstat(p["p3_custody_path"])
-    p3_identity = strict_compact_json(read_bound(p["p3_identity_name"], p["p3_identity_sha"], 4096, sealed=True))
+    p3_identity = strict_compact_json(read_bound(p["p3_identity_name"], p["p3_identity_sha"], 4096, sealed=True, expected_signature=p["p3_identity_file_signature"]))
     expected_p3_identity = {
         "device": p3_info.st_dev, "inode": p3_info.st_ino, "size": len(p3_data),
         "sha256": p["p3_sha"], "uid": p3_info.st_uid, "mode": stat.S_IMODE(p3_info.st_mode),
@@ -4546,7 +4604,7 @@ if not mode_p3:
     if hashlib.sha256(canonical_compact(p3_document["authority"])).hexdigest() != "f961e0f0efb513644334a031163a6ba7c32ff5bd6bd14b7e47e3ac519a33fb04": raise SystemExit(2)
     p3_physical = p3_document["physical_host"]
     expected_p3_physical = {"provider_instance": p["p3_instance"], "gpu_uuid": p["p3_gpu_uuid"], "machine_id_sha256": p["p3_machine_sha"], "host_fingerprint_sha256": p["p3_host_fingerprint"]}
-    if p["p3_provider"] != p["p3_instance"] or p3_physical != expected_p3_physical: raise SystemExit(2)
+    if p["p3_provider"] != p["p3_provider_instance"] or p["p3_instance"] != p["p3_provider_instance"] or p3_physical != expected_p3_physical: raise SystemExit(2)
     p3_parity = p3_document["parity"]
     if type(p3_parity) is not dict or set(p3_parity) != {"population", "cpu_capture", "gpu_capture", "byte_identical"} or p3_parity["byte_identical"] is not True: raise SystemExit(2)
     if type(p3_parity["population"]) is not dict or p3_parity["population"].get("count") != 256: raise SystemExit(2)
@@ -4559,8 +4617,10 @@ if not mode_p3:
     for binary_name, size_name, sha_name in (("cpu", "p3_cpu_binary_size", "p3_cpu_binary_sha"), ("gpu", "p3_gpu_binary_size", "p3_gpu_binary_sha")):
         binary = p3_runtime["binaries"].get(binary_name)
         if type(binary) is not dict or binary.get("size") != int(p[size_name]) or binary.get("sha256") != p[sha_name]: raise SystemExit(2)
+    for size_name in ("cpu_size", "gpu_size", "cpu256_size", "gpu256_size"):
+        if re.fullmatch(r"[1-9][0-9]*", p[size_name]) is None: raise SystemExit(2)
     if not p["p4_bind_attestation_size"].isdecimal() or int(p["p4_bind_attestation_size"]) <= 0: raise SystemExit(2)
-    p4_bind_data = read_bound(p["p4_bind_attestation_name"], p["p4_bind_attestation_sha"], 8192, sealed=True)
+    p4_bind_data = read_bound(p["p4_bind_attestation_name"], p["p4_bind_attestation_sha"], 8192, sealed=True, expected_signature=p["p4_bind_attestation_file_signature"])
     if len(p4_bind_data) != int(p["p4_bind_attestation_size"]): raise SystemExit(2)
     p4_bind = strict_compact_json(p4_bind_data)
     p4_bind_keys = {"schema", "terminal", "authority_sha256", "p3_receipt", "p3_physical_host", "p4_pre_gpu_host", "p3_binaries", "p3_parity", "decision", "evidence_classification", "is_validator", "submit"}
@@ -4569,6 +4629,50 @@ if not mode_p3:
     expected_p3_binaries = {"cpu": {"size": int(p["p3_cpu_binary_size"]), "sha256": p["p3_cpu_binary_sha"]}, "gpu": {"size": int(p["p3_gpu_binary_size"]), "sha256": p["p3_gpu_binary_sha"]}}
     expected_p3_parity = {"count": 256, "rows_size": int(p["p3_parity_rows_size"]), "cpu_rows_sha256": p["p3_cpu_sha"], "gpu_rows_sha256": p["p3_gpu_sha"]}
     if p4_bind["p3_receipt"] != {"size": len(p3_data), "sha256": p["p3_sha"]} or p4_bind["p3_physical_host"] != expected_p3_physical or p4_bind["p4_pre_gpu_host"] != expected_p4_host or p4_bind["p3_binaries"] != expected_p3_binaries or p4_bind["p3_parity"] != expected_p3_parity: raise SystemExit(2)
+    p4_binaries = {"cpu": {"size": int(p["cpu_size"]), "sha256": p["cpu_sha"]}, "gpu": {"size": int(p["gpu_size"]), "sha256": p["gpu_sha"]}}
+    if p4_binaries != expected_p3_binaries: raise SystemExit(2)
+    p4_parity = {
+        "cpu": {"size": int(p["cpu256_size"]), "sha256": p["cpu256_sha"]},
+        "gpu": {"size": int(p["gpu256_size"]), "sha256": p["gpu256_sha"]},
+    }
+    if p4_parity != {
+        "cpu": {"size": expected_p3_parity["rows_size"], "sha256": expected_p3_parity["cpu_rows_sha256"]},
+        "gpu": {"size": expected_p3_parity["rows_size"], "sha256": expected_p3_parity["gpu_rows_sha256"]},
+    }: raise SystemExit(2)
+    qualification_evidence = {
+        "p3_receipt": {
+            "schema": "q1263-p3-discovery-receipt-v3",
+            "size": len(p3_data),
+            "sha256": p["p3_sha"],
+            "canonical_bytes_base64": base64.b64encode(p3_data).decode("ascii"),
+            "local_custody_identity": p3_identity,
+            "local_custody_identity_file_signature": p["p3_identity_file_signature"],
+            "local_custody_identity_sha256": p["p3_identity_sha"],
+        },
+        "binding_attestation": {
+            "schema": "q1263-p4-p3-binding-attestation-v1",
+            "size": len(p4_bind_data),
+            "sha256": p["p4_bind_attestation_sha"],
+            "file_signature": p["p4_bind_attestation_file_signature"],
+            "document": p4_bind,
+        },
+        "p3_physical_host": expected_p3_physical,
+        "p4_pre_gpu_host": expected_p4_host,
+        "binary_provenance": {"p3": expected_p3_binaries, "p4": p4_binaries, "exact_match": True},
+        "parity": {
+            "count": 256,
+            "rows_size": expected_p3_parity["rows_size"],
+            "p3_cpu_rows_sha256": expected_p3_parity["cpu_rows_sha256"],
+            "p3_gpu_rows_sha256": expected_p3_parity["gpu_rows_sha256"],
+            "p4_cpu_rows_sha256": p4_parity["cpu"]["sha256"],
+            "p4_gpu_rows_sha256": p4_parity["gpu"]["sha256"],
+            "exact_match": True,
+        },
+        "decision": "ADMIT_P4_PARITY_ONLY",
+        "evidence_classification": "discovery_only",
+        "is_validator": False,
+        "submit": "CLOSED",
+    }
     manifest_name = os.path.join(p["progress_path"], "manifest.json")
     chunks_dir = os.path.join(p["progress_path"], "chunks")
     acks_dir = os.path.join(p["progress_path"], "acks")
@@ -4696,7 +4800,7 @@ if not mode_p3:
 cargo_argv = ["cargo", "build", "--release", "--locked", "--offline", "--manifest-path", "Cargo.toml", "--target-dir", "<private-workspace>/cargo-target"]
 cargo_argv += ["--bin", "pingpong_filter"] if mode_p3 else ["--bin", "build_circuit", "--bin", "eval_circuit", "--bin", "pingpong_filter"]
 document = {
-  "schema": "pingpong-hunt-p3-receipt-v2" if mode_p3 else "pingpong-hunt-p4-receipt-v2",
+  "schema": "pingpong-hunt-p3-receipt-v2" if mode_p3 else "pingpong-hunt-p4-receipt-v3",
   "terminal": "P3_DEVICE_PARITY_QUALIFIED" if mode_p3 else ("P4_ACKNOWLEDGED_SCREEN_COMPLETE_NO_SURVIVORS" if not trusted else "P4_WRAPPER_OVERLAY_LOCAL_CONFIRMATIONS_COMPLETE"),
   "source_commit": p["source_commit"], "source_tree": p["source_tree"],
   "source_parent_commit": p["source_parent_commit"], "source_parent_tree": p["source_parent_tree"],
@@ -4768,7 +4872,7 @@ document = {
 if mode_p3: document["decision"] = "ADMIT_P4"
 if not mode_p3:
     document.update({
-        "qualification": {"receipt_path": p["p3_path"], "receipt_sha256": p["p3_sha"], "fresh_parity_matches": True},
+        "qualification": qualification_evidence,
         "survivor_count": int(p["survivors"]), "trusted_triples": trusted,
         "confirmation_evidence_classification": "wrapper_overlay_local_evaluator_confirmation_only",
         "official_evaluator_replay_required_before_candidate_admission": bool(trusted),
@@ -4878,7 +4982,7 @@ run_tracked "$W/receipt.out" "$W/receipt.err" - "${EXACT_ENV[@]}" "$CORE_PYTHON"
   --challenge-source-manifest-sha "$CHALLENGE_SOURCE_MANIFEST_SHA256" --prefilter-source-manifest-sha "$PREFILTER_SOURCE_MANIFEST_SHA256" --physical-host-name "$W/physical-host.json" --physical-host-sha "$PHYSICAL_HOST_FINAL_SHA256" \
   --eval-overlay-name "$W/eval-runtime-overlay.json" --eval-overlay-identity-sha "$EVAL_RUNTIME_OVERLAY_IDENTITY_SHA256" \
   --ops-name "$OPS_NAME" --ops-size "$OPS_SIZE" --ops-path "$OPS_BIN" --ops-sha "$OPS_SHA256" --checkpoint-name "$CHECKPOINT_NAME" --checkpoint-path "$CHECKPOINT" --checkpoint-sha "$CHECKPOINT_SHA256" \
-  --cpu-path private-cargo-target/release/pingpong_filter --cpu-sha "$FLT_SHA256" --gpu-path private-gpu-build/sm_89/pingpong_gpu --gpu-sha "$GPU_SHA256" \
+  --cpu-path private-cargo-target/release/pingpong_filter --cpu-size "$FLT_SIZE" --cpu-sha "$FLT_SHA256" --gpu-path private-gpu-build/sm_89/pingpong_gpu --gpu-size "$GPU_SIZE" --gpu-sha "$GPU_SHA256" \
   --build-path private-cargo-target/release/build_circuit --build-sha "$BUILD_SHA256" --eval-path private-cargo-target/release/eval_circuit --eval-sha "$EVAL_SHA256" \
   --cargo-stdout-sha "$CARGO_BUILD_STDOUT_SHA256" --cargo-stderr-sha "$CARGO_BUILD_STDERR_SHA256" --gpu-stdout-sha "$GPU_BUILD_STDOUT_SHA256" --gpu-stderr-sha "$GPU_BUILD_STDERR_SHA256" --gpu-sass-sha "$GPU_SASS_SHA256" \
   --rust-toolchain "$RUST_TOOLCHAIN" --rust-channel "$RUST_CHANNEL" --rust-toolchain-sha "$RUST_TOOLCHAIN_SHA256" --rust-sysroot "$RUST_SYSROOT" --rust-host "$RUST_HOST" \
@@ -4897,9 +5001,9 @@ run_tracked "$W/receipt.out" "$W/receipt.err" - "${EXACT_ENV[@]}" "$CORE_PYTHON"
   --ar-logical "$AR_COMMAND" --ar-resolved "$AR_RESOLVED" --ar-sha "$AR_TOOL_SHA256" --ar-version-name "$W/ar-version.out" --ar-version-sha "$AR_VERSION_SHA256" \
   --ld-logical "$LD_COMMAND" --ld-resolved "$LD_RESOLVED" --ld-sha "$LD_TOOL_SHA256" --ld-version-name "$W/ld-version.out" --ld-version-sha "$LD_VERSION_SHA256" \
   --start "$FROM" --count "$CNT" --end "$TO" --provider "$PROVIDER" --instance "$INSTANCE" --spend-cap "$SPEND_CAP_USD" --started "$START_EPOCH" --finished "$FINISH_EPOCH" \
-  --survivors "$NS" --cpu32-sha "$CPU32_SHA256" --gpu32-sha "$GPU32_SHA256" --cpu256-sha "$CPU256_SHA256" --gpu256-sha "$GPU256_SHA256" \
+  --survivors "$NS" --cpu32-sha "$CPU32_SHA256" --gpu32-sha "$GPU32_SHA256" --cpu256-size "$CPU256_SIZE" --cpu256-sha "$CPU256_SHA256" --gpu256-size "$GPU256_SIZE" --gpu256-sha "$GPU256_SHA256" \
   --population-path tests/fixtures/7eae186-694-693-p3-nonces-256.txt --population-sha "$P3_NONCES_SHA256" \
-  --trusted-name "$W/trusted.tsv" --trusted-sha "$TRUSTED_FINAL_SHA256" --survivor-name "$W/survivors.txt" --survivor-sha "$SURVIVOR_FINAL_SHA256" --p3-path "$P3_RECEIPT" --p3-custody-path "$P3_LOCAL_RECEIPT" --p3-sha "$P3_RECEIPT_SHA256" --p3-identity-name "$P3_FINAL_IDENTITY_NAME" --p3-identity-sha "$P3_FINAL_IDENTITY_SHA256" --p3-provider "$P3_PROVIDER" --p3-cpu-sha "$P3_CPU_ROWS_SHA256" --p3-gpu-sha "$P3_GPU_ROWS_SHA256" --p3-cpu-binary-size "$P3_CPU_BINARY_SIZE" --p3-cpu-binary-sha "$P3_CPU_BINARY_SHA256" --p3-gpu-binary-size "$P3_GPU_BINARY_SIZE" --p3-gpu-binary-sha "$P3_GPU_BINARY_SHA256" --p3-parity-rows-size "$P3_PARITY_ROWS_SIZE" --p4-bind-attestation-name "$P4_BIND_ATTESTATION" --p4-bind-attestation-sha "$P4_BIND_ATTESTATION_SHA256" --p4-bind-attestation-size "$P4_BIND_ATTESTATION_SIZE" \
+  --trusted-name "$W/trusted.tsv" --trusted-sha "$TRUSTED_FINAL_SHA256" --survivor-name "$W/survivors.txt" --survivor-sha "$SURVIVOR_FINAL_SHA256" --p3-path "$P3_RECEIPT" --p3-custody-path "$P3_LOCAL_RECEIPT" --p3-size "$P3_RECEIPT_BOUND_SIZE" --p3-sha "$P3_RECEIPT_SHA256" --p3-identity-name "$P3_FINAL_IDENTITY_NAME" --p3-identity-file-signature "$P3_FINAL_IDENTITY_FILE_SIGNATURE" --p3-identity-sha "$P3_FINAL_IDENTITY_SHA256" --p3-provider "$P3_PROVIDER" --p3-provider-instance "$P3_PROVIDER_INSTANCE_BOUND" --p3-cpu-sha "$P3_CPU_ROWS_SHA256" --p3-gpu-sha "$P3_GPU_ROWS_SHA256" --p3-cpu-binary-size "$P3_CPU_BINARY_SIZE" --p3-cpu-binary-sha "$P3_CPU_BINARY_SHA256" --p3-gpu-binary-size "$P3_GPU_BINARY_SIZE" --p3-gpu-binary-sha "$P3_GPU_BINARY_SHA256" --p3-parity-rows-size "$P3_PARITY_ROWS_SIZE" --p4-bind-attestation-name "$P4_BIND_ATTESTATION" --p4-bind-attestation-file-signature "$P4_BIND_ATTESTATION_FILE_SIGNATURE" --p4-bind-attestation-sha "$P4_BIND_ATTESTATION_SHA256" --p4-bind-attestation-size "$P4_BIND_ATTESTATION_SIZE" \
   --progress-path "$PROGRESS_DIR" --progress-manifest-sha "$PROGRESS_MANIFEST_SHA256" --progress-tail-sha "$PROGRESS_FINAL_RECEIPT_SHA" --progress-chunk-count "$PROGRESS_CHUNK_COUNT" --progress-state-name "$PROGRESS_STATE" --progress-state-sha "$PROGRESS_FINAL_STATE_SHA256" --progress-survivors-name "$PROGRESS_SURVIVORS" --progress-survivors-sha "$PROGRESS_FINAL_SURVIVORS_SHA256" --chunk-instances-name "$PROGRESS_INSTANCES" --chunk-instances-sha "$PROGRESS_FINAL_INSTANCES_SHA256" --p3-instance "$P3_INSTANCE" --p3-gpu-uuid "$P3_GPU_UUID" --p3-machine-sha "$P3_MACHINE_ID_SHA256" --p3-host-fingerprint "$P3_HOST_FINGERPRINT_SHA256" \
   --postrun-sample-count "$P4_SAMPLE_EFFECTIVE" --postrun-seed-sha "$P4_SAMPLE_SEED_SHA256" --postrun-nonces-sha "$P4_SAMPLE_NONCES_SHA256" --postrun-cpu-sha "$P4_SAMPLE_CPU_SHA256" --postrun-gpu-sha "$P4_SAMPLE_GPU_SHA256" \
   --postrun-bundle-path "$P4_POSTRUN_BUNDLE_PATH" --postrun-bundle-sha "$P4_POSTRUN_BUNDLE_SHA256" \
