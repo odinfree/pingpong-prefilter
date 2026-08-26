@@ -55,8 +55,7 @@ q1263_fd_runner.py p4-consume-p3 \
   --p3-receipt ABSOLUTE_PATH \
   --p3-receipt-sha256 LOWERCASE_SHA256 \
   --p3-receipt-size MINIMAL_POSITIVE_DECIMAL \
-  --p4-provider-instance OPAQUE_IDENTIFIER \
-  --machine-id ABSOLUTE_PATH
+  --p4-provider-instance OPAQUE_IDENTIFIER
 ```
 
 The command performs no build, screen, provider, validation, receipt
@@ -65,6 +64,10 @@ unbound static authority, a noncanonical CLI value, custody drift, receipt
 drift, invalid v3 evidence, or a P3/P4 match on provider instance, machine ID,
 or host fingerprint. GPU distinctness is checked later, after the fresh P4 GPU
 self-test identifies the physical UUID.
+
+The read-only command always reads `/etc/machine-id`; it has no CLI override.
+This prevents an operator from manufacturing pre-GPU host separation merely by
+pointing the consumer at another 32-hex file.
 
 `hunt.sh` adds required normal-hunt arguments:
 
@@ -125,8 +128,11 @@ may split it on `:` or infer a provider name or instance ID from it.
 
 ## Custody and data flow
 
-1. The controller predeclares the transferred receipt SHA-256 and byte size.
-   These two values are the only cross-host continuity identity.
+1. The controller derives the transferred receipt SHA-256 from the exact
+   authenticated P3 terminal handoff produced by the hash-bound P3 runner, then
+   predeclares that SHA-256 and byte size to P4. These two values are the only
+   cross-host continuity identity. A hash supplied only by the transfer source
+   or provider is not controller authority.
 2. On the P4 host, `hunt.sh` opens the transferred path no-follow, requires a
    single-link mode-0600 regular file owned by the effective user, verifies
    SHA-256 and size while copying the bytes into a create-new mode-0600 custody

@@ -17,6 +17,8 @@
 - The new command is read-only: it builds nothing, launches no filter, publishes no receipt, spends nothing, validates no candidate, and submits nothing.
 - Treat `physical_host.provider_instance` as one opaque `_IDENTIFIER`; never call `split(":")`, `partition(":")`, or equivalent on it.
 - Cross-host continuity is exactly controller-predeclared receipt SHA-256 plus byte size. Device/inode identities are local-host custody only.
+- The controller predeclared SHA-256 must come from the authenticated terminal handoff of the exact hash-bound P3 runner, never from provider-supplied transfer metadata alone.
+- The P4 consumer reads only fixed `/etc/machine-id`; it exposes no machine-id path override.
 - No production code change may precede its focused failing test. For behavior already implemented in shared primitives, prove test sensitivity with a deliberately weakened disposable copy.
 - Use `PYTHONDONTWRITEBYTECODE=1` for every test command and leave no cache artifacts.
 
@@ -176,10 +178,9 @@ Add tests that require these exact parser arguments:
 --p3-receipt-sha256
 --p3-receipt-size
 --p4-provider-instance
---machine-id
 ```
 
-Test a valid mode-0600, single-link canonical v3 receipt; wrong digest; wrong size; symlink; hard link; malformed decimal; same provider instance; same machine identity; and a receipt replaced between `FrozenFile.open` and `load_receipt`. Patch `_emit_sealed_terminal_output` in the CLI unit test and assert its sole argument equals compact canonical JSON without a newline. Assert no file is created and the terminal publication/rollback helpers are not called. Add signal-boundary tests immediately before seal, after seal but before the attestation flag, and after the flag: precommit signals fail without success output, while a pending postcommit signal exits zero without requiring receipt-pair release.
+Test a valid mode-0600, single-link canonical v3 receipt; wrong digest; wrong size; symlink; hard link; malformed decimal; same provider instance; same fixed `/etc/machine-id` identity; an attempted `--machine-id` override; and a receipt replaced between `FrozenFile.open` and `load_receipt`. Patch `_emit_sealed_terminal_output` in the CLI unit test and assert its sole argument equals compact canonical JSON without a newline. Assert no file is created and the terminal publication/rollback helpers are not called. Add signal-boundary tests immediately before seal, after seal but before the attestation flag, and after the flag: precommit signals fail without success output, while a pending postcommit signal exits zero without requiring receipt-pair release.
 
 - [ ] **Step 2: Verify RED**
 
@@ -209,7 +210,7 @@ with FrozenFile.open(
         authority=authority,
         p3_envelope=envelope,
         p4_provider_instance=p4_provider_instance,
-        p4_host_identity=capture_host_identity(machine_id_path),
+        p4_host_identity=capture_host_identity("/etc/machine-id"),
     )
     frozen.revalidate()
 return validate_p4_p3_binding_attestation(
