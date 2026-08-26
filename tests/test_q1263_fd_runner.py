@@ -1588,7 +1588,9 @@ class QualificationTests(unittest.TestCase):
             "stderr": {"size": len(stderr), "sha256": hashlib.sha256(stderr).hexdigest()},
         }
 
-    def p3_support(self) -> dict[str, object]:
+    def p3_support(
+        self, *, physical_host: runner.PhysicalHost | None = None
+    ) -> dict[str, object]:
         runtime = {
             "binaries": {
                 name: {
@@ -1638,8 +1640,9 @@ class QualificationTests(unittest.TestCase):
         control_gpu = self.sealed_control_result()
         parity_cpu = self.sealed_p3_result()
         parity_gpu = self.sealed_p3_result()
-        physical_host = host("a")
+        physical_host = physical_host or host("a")
         qualification = gpu()
+        qualification["gpu_uuid"] = physical_host.gpu_uuid
         progress = runner.build_p3_progress_document(
             test_authority(),
             (
@@ -1679,6 +1682,19 @@ class QualificationTests(unittest.TestCase):
             "budget_admission": budget,
             "progress": progress,
         }
+
+    def valid_p3_receipt(self, p3_host: runner.PhysicalHost) -> dict[str, object]:
+        capture = self.sealed_p3_result()
+        qualification = gpu()
+        qualification["gpu_uuid"] = p3_host.gpu_uuid
+        return runner.make_p3_receipt(
+            authority=test_authority(),
+            cpu_capture=capture,
+            gpu_capture=capture,
+            gpu_qualification=qualification,
+            physical_host=p3_host,
+            **self.p3_support(physical_host=p3_host),
+        )
 
     def test_cpu_gpu_byte_mismatch_is_rejected(self) -> None:
         cpu = self.result("cpu", b"100 0\n101 1\n")
@@ -1828,6 +1844,116 @@ class QualificationTests(unittest.TestCase):
         self.assertEqual(receipt["decision"], "ADMIT_FIXED_P4_SCREEN")
         self.assertEqual(receipt["submit"], "CLOSED")
         self.assertEqual(receipt["p3_receipt_sha256"], hashlib.sha256(p3_data).hexdigest())
+
+    def test_p4_binding_attestation_carries_only_validated_v3_evidence(self) -> None:
+        authority = test_authority()
+        receipt = self.valid_p3_receipt(
+            p3_host=host("a", instance="p3:opaque:instance"),
+        )
+        envelope = runner.ReceiptEnvelope.from_document(receipt)
+        attestation = runner.make_p4_p3_binding_attestation(
+            authority=authority,
+            p3_envelope=envelope,
+            p4_provider_instance="p4:opaque:instance",
+            p4_host_identity=runner.HostIdentity(
+                machine_id_sha256="e" * 64,
+                hostname_sha256="f" * 64,
+                host_fingerprint_sha256="0" * 64,
+            ),
+        )
+        self.assertEqual(attestation["schema"], "q1263-p4-p3-binding-attestation-v1")
+        self.assertEqual(
+            attestation["p3_receipt"],
+            {"size": len(envelope.data), "sha256": envelope.sha256},
+        )
+        self.assertEqual(
+            attestation["p3_physical_host"]["provider_instance"], "p3:opaque:instance"
+        )
+        self.assertEqual(attestation["p3_binaries"]["cpu"], {"size": 1, "sha256": SHA_A})
+        self.assertEqual(attestation["p3_parity"]["count"], 256)
+        self.assertEqual(attestation["p3_parity"]["rows_size"], 4096)
+        self.assertEqual(attestation["decision"], "ADMIT_P4_PARITY_ONLY")
+        self.assertEqual(attestation["submit"], "CLOSED")
+        runner.validate_p4_p3_binding_attestation(attestation, expected_authority=authority)
+
+    def test_p4_binding_attestation_rejects_mutation(self) -> None:
+        authority = test_authority()
+        receipt = self.valid_p3_receipt(host("a", instance="p3:opaque:instance"))
+        envelope = runner.ReceiptEnvelope.from_document(receipt)
+        attestation = runner.make_p4_p3_binding_attestation(
+            authority=authority,
+            p3_envelope=envelope,
+            p4_provider_instance="p4:opaque:instance",
+            p4_host_identity=runner.HostIdentity(
+                machine_id_sha256="e" * 64,
+                hostname_sha256="f" * 64,
+                host_fingerprint_sha256="0" * 64,
+            ),
+        )
+        mutations = (
+            (("schema",), "not-the-schema"),
+            (("terminal",), "NOT_P3_RECEIPT_V3_BOUND"),
+            (("authority_sha256",), "not-a-sha256"),
+            (("p3_receipt", "size"), 0),
+            (("p3_receipt", "sha256"), "not-a-sha256"),
+            (("p3_binaries", "cpu", "sha256"), "not-a-sha256"),
+            (("p3_binaries", "gpu", "sha256"), "not-a-sha256"),
+            (("p3_parity", "count"), 1),
+            (("p3_parity", "rows_size"), 0),
+            (("p3_parity", "cpu_rows_sha256"), "not-a-sha256"),
+            (("p3_parity", "gpu_rows_sha256"), SHA_B),
+            (("p3_physical_host", "provider_instance"), "invalid provider"),
+            (("p3_physical_host", "gpu_uuid"), "not-a-gpu-uuid"),
+            (("p3_physical_host", "machine_id_sha256"), "not-a-sha256"),
+            (("p3_physical_host", "host_fingerprint_sha256"), "not-a-sha256"),
+            (("p4_pre_gpu_host", "provider_instance"), "invalid provider"),
+            (("p4_pre_gpu_host", "machine_id_sha256"), "not-a-sha256"),
+            (("p4_pre_gpu_host", "host_fingerprint_sha256"), "not-a-sha256"),
+            (("decision",), "ADMIT_P4"),
+            (("evidence_classification",), "official"),
+            (("is_validator",), True),
+            (("submit",), "OPEN"),
+        )
+        for path, value in mutations:
+            forged = json.loads(json.dumps(attestation))
+            target = forged
+            for key in path[:-1]:
+                target = target[key]
+            target[path[-1]] = value
+            with self.subTest(path=path), self.assertRaises(
+                (runner.ReceiptError, runner.AdmissionError)
+            ):
+                runner.validate_p4_p3_binding_attestation(
+                    forged, expected_authority=authority
+                )
+
+    def test_p4_binding_attestation_preserves_opaque_provider_instance(self) -> None:
+        authority = test_authority()
+        opaque_p3_instance = "p3:opaque:with:many:colons"
+        receipt = self.valid_p3_receipt(host("a", instance=opaque_p3_instance))
+        attestation = runner.make_p4_p3_binding_attestation(
+            authority=authority,
+            p3_envelope=runner.ReceiptEnvelope.from_document(receipt),
+            p4_provider_instance="p4:opaque:with:many:colons",
+            p4_host_identity=runner.HostIdentity(
+                machine_id_sha256="e" * 64,
+                hostname_sha256="f" * 64,
+                host_fingerprint_sha256="0" * 64,
+            ),
+        )
+        round_tripped = runner.ReceiptEnvelope.from_bytes(runner.canonical_json(attestation))
+        self.assertEqual(round_tripped.data, runner.canonical_json(attestation))
+        self.assertEqual(
+            round_tripped.document["p3_physical_host"]["provider_instance"],
+            opaque_p3_instance,
+        )
+        self.assertEqual(
+            round_tripped.document["p4_pre_gpu_host"]["provider_instance"],
+            "p4:opaque:with:many:colons",
+        )
+        runner.validate_p4_p3_binding_attestation(
+            round_tripped.document, expected_authority=authority
+        )
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "P3 lifecycle requires Linux memfd custody")

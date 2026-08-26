@@ -3997,6 +3997,181 @@ class ReceiptEnvelope:
         return cls(document=document, data=data, sha256=hashlib.sha256(data).hexdigest())
 
 
+def make_p4_p3_binding_attestation(
+    *,
+    authority: Mapping[str, object],
+    p3_envelope: ReceiptEnvelope,
+    p4_provider_instance: str,
+    p4_host_identity: HostIdentity,
+) -> dict[str, object]:
+    """Bind validated P3 evidence to a distinct pre-GPU P4 host."""
+
+    if type(p3_envelope) is not ReceiptEnvelope:
+        raise ReceiptError("P3 receipt is not held in a canonical envelope")
+    canonical_envelope = ReceiptEnvelope.from_bytes(p3_envelope.data)
+    if (
+        p3_envelope.document != canonical_envelope.document
+        or p3_envelope.sha256 != canonical_envelope.sha256
+    ):
+        raise ReceiptError("P3 receipt envelope does not match its canonical bytes")
+    if type(p4_host_identity) is not HostIdentity:
+        raise AdmissionError("P4 pre-GPU host identity is not canonical")
+    p3_host = validate_p3_receipt(
+        canonical_envelope.document,
+        expected_authority=authority,
+    )
+    if (
+        type(p4_provider_instance) is not str
+        or _IDENTIFIER.fullmatch(p4_provider_instance) is None
+    ):
+        raise AdmissionError("P4 provider instance is not a bounded opaque identifier")
+    for label, p3_value, p4_value in (
+        ("provider instance", p3_host.provider_instance, p4_provider_instance),
+        ("machine-id", p3_host.machine_id_sha256, p4_host_identity.machine_id_sha256),
+        (
+            "host fingerprint",
+            p3_host.host_fingerprint_sha256,
+            p4_host_identity.host_fingerprint_sha256,
+        ),
+    ):
+        if p3_value == p4_value:
+            raise AdmissionError(f"P4 pre-GPU host is not distinct from P3 on {label}")
+    runtime = canonical_envelope.document["runtime"]
+    parity = canonical_envelope.document["parity"]
+    return {
+        "schema": "q1263-p4-p3-binding-attestation-v1",
+        "terminal": "P3_RECEIPT_V3_BOUND",
+        "authority_sha256": hashlib.sha256(canonical_json(dict(authority))).hexdigest(),
+        "p3_receipt": {
+            "size": len(canonical_envelope.data),
+            "sha256": canonical_envelope.sha256,
+        },
+        "p3_physical_host": p3_host.document(),
+        "p4_pre_gpu_host": {
+            "provider_instance": p4_provider_instance,
+            "machine_id_sha256": p4_host_identity.machine_id_sha256,
+            "host_fingerprint_sha256": p4_host_identity.host_fingerprint_sha256,
+        },
+        "p3_binaries": {
+            name: {
+                "size": runtime["binaries"][name]["size"],
+                "sha256": runtime["binaries"][name]["sha256"],
+            }
+            for name in ("cpu", "gpu")
+        },
+        "p3_parity": {
+            "count": P3_PARITY_COUNT,
+            "rows_size": parity["cpu_capture"]["raw"]["size"],
+            "cpu_rows_sha256": parity["cpu_capture"]["raw"]["sha256"],
+            "gpu_rows_sha256": parity["gpu_capture"]["raw"]["sha256"],
+        },
+        "decision": "ADMIT_P4_PARITY_ONLY",
+        "evidence_classification": "discovery_only",
+        "is_validator": False,
+        "submit": "CLOSED",
+    }
+
+
+def _validate_p4_pre_gpu_host(document: object) -> dict[str, str]:
+    if type(document) is not dict or set(document) != {
+        "provider_instance",
+        "machine_id_sha256",
+        "host_fingerprint_sha256",
+    }:
+        raise ReceiptError("P4 pre-GPU host has a noncanonical shape")
+    provider_instance = document["provider_instance"]
+    if (
+        type(provider_instance) is not str
+        or _IDENTIFIER.fullmatch(provider_instance) is None
+    ):
+        raise ReceiptError("P4 provider instance is not a bounded opaque identifier")
+    _require_sha256(document["machine_id_sha256"], "P4 machine-id SHA-256")
+    _require_sha256(
+        document["host_fingerprint_sha256"], "P4 host fingerprint SHA-256"
+    )
+    return {
+        "provider_instance": provider_instance,
+        "machine_id_sha256": document["machine_id_sha256"],
+        "host_fingerprint_sha256": document["host_fingerprint_sha256"],
+    }
+
+
+def validate_p4_p3_binding_attestation(
+    attestation: object, *, expected_authority: Mapping[str, object]
+) -> dict[str, object]:
+    """Fail closed unless a P4 binding attestation has its exact narrow authority."""
+
+    exact_keys = {
+        "schema",
+        "terminal",
+        "authority_sha256",
+        "p3_receipt",
+        "p3_physical_host",
+        "p4_pre_gpu_host",
+        "p3_binaries",
+        "p3_parity",
+        "decision",
+        "evidence_classification",
+        "is_validator",
+        "submit",
+    }
+    if type(attestation) is not dict or set(attestation) != exact_keys:
+        raise ReceiptError("P4/P3 binding attestation has a noncanonical shape")
+    if (
+        attestation["schema"] != "q1263-p4-p3-binding-attestation-v1"
+        or attestation["terminal"] != "P3_RECEIPT_V3_BOUND"
+        or attestation["decision"] != "ADMIT_P4_PARITY_ONLY"
+        or attestation["evidence_classification"] != "discovery_only"
+        or attestation["is_validator"] is not False
+        or attestation["submit"] != "CLOSED"
+    ):
+        raise ReceiptError("P4/P3 binding attestation attempts to exceed discovery authority")
+    authority = dict(expected_authority)
+    validate_authority_document(authority, expected_authority=authority)
+    expected_authority_sha256 = hashlib.sha256(canonical_json(authority)).hexdigest()
+    if attestation["authority_sha256"] != expected_authority_sha256:
+        raise ReceiptError("P4/P3 binding attestation authority is stale")
+    _validate_digest_record(attestation["p3_receipt"], "P3 receipt")
+    p3_host = PhysicalHost.from_document(attestation["p3_physical_host"])
+    if attestation["p3_physical_host"] != p3_host.document():
+        raise ReceiptError("P3 physical host is noncanonical")
+    p4_host = _validate_p4_pre_gpu_host(attestation["p4_pre_gpu_host"])
+    for label, p3_value, p4_value in (
+        ("provider instance", p3_host.provider_instance, p4_host["provider_instance"]),
+        ("machine-id", p3_host.machine_id_sha256, p4_host["machine_id_sha256"]),
+        (
+            "host fingerprint",
+            p3_host.host_fingerprint_sha256,
+            p4_host["host_fingerprint_sha256"],
+        ),
+    ):
+        if p3_value == p4_value:
+            raise ReceiptError(f"P4 pre-GPU host is not distinct from P3 on {label}")
+    binaries = attestation["p3_binaries"]
+    if type(binaries) is not dict or set(binaries) != {"cpu", "gpu"}:
+        raise ReceiptError("P3 binary attestations have a noncanonical shape")
+    for name in ("cpu", "gpu"):
+        _validate_digest_record(binaries[name], f"P3 {name} binary")
+    parity = attestation["p3_parity"]
+    if type(parity) is not dict or set(parity) != {
+        "count",
+        "rows_size",
+        "cpu_rows_sha256",
+        "gpu_rows_sha256",
+    }:
+        raise ReceiptError("P3 parity attestation has a noncanonical shape")
+    if type(parity["count"]) is not int or parity["count"] != P3_PARITY_COUNT:
+        raise ReceiptError("P3 parity count is stale")
+    _validate_digest_record(
+        {"size": parity["rows_size"], "sha256": parity["cpu_rows_sha256"]},
+        "P3 CPU parity rows",
+    )
+    _require_sha256(parity["gpu_rows_sha256"], "P3 GPU parity rows SHA-256")
+    if parity["cpu_rows_sha256"] != parity["gpu_rows_sha256"]:
+        raise ReceiptError("P3 parity attestation rows are not byte-identical")
+    return attestation
+
+
 def load_receipt(frozen: FrozenFile) -> ReceiptEnvelope:
     data = frozen.read_bytes(maximum_size=1024 * 1024)
     envelope = ReceiptEnvelope.from_bytes(data)
