@@ -3,3 +3,5 @@ target/
 *.lib
 *.exp
 *.bin
+__pycache__/
+*.pyc

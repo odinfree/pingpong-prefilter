@@ -9,7 +9,13 @@ set -e
 cd "$(dirname "$0")"
 ARCH="${ARCH:-sm_89}"
 OUT="${OUT:-pingpong_gpu}"
-NVCC_FLAGS="-arch=$ARCH -O3 -lineinfo -Xptxas -v -Xptxas -O3 -allow-unsupported-compiler ${NVCC_EXTRA:-}"
+if [ "$ARCH" != "sm_89" ]; then
+  echo "build.sh: this sealed r695/W1265 binary requires ARCH=sm_89" >&2
+  exit 1
+fi
+# Emit native Ada SASS only. Embedding compute_89 PTX would allow a parity run
+# to JIT on some other GPU and falsely satisfy the native-SM89 admission gate.
+NVCC_FLAGS="-std=c++17 -gencode arch=compute_89,code=sm_89 -O3 -lineinfo -Xptxas -v -Xptxas -O3 -allow-unsupported-compiler ${NVCC_EXTRA:-}"
 
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*)

@@ -1,10 +1,10 @@
 // ===========================================================================
 // pingpong_gpu -- CUDA classical prefilter for the ping-pong divider circuit.
 //
-// A function-by-function transliteration of the VALIDATED CPU reference
-//   src/bin/pingpong_filter.rs   (md5 f35c70fe1d0859c9124a568b97b0d269)
-// against circuit commit cc82b18.  Every device function below names the Rust
-// line it mirrors; when in doubt, the Rust file is the authority.
+// A function-by-function transliteration of the restored exact CPU reference,
+// source-bound to commit 56e6535a4f7c09c5316cceef58e9d2b226022d27 and tree
+// 8acf4d0bbbf4d0158533f935a48fbf8fc579a17d. The authenticated PPFSCKP2
+// envelope is the runtime authority for source, artifact, widths, and folds.
 //
 // SCOPE: CLASSICAL CHANNELS ONLY.  The chunk-boundary and flag comparators of
 // the circuit fail through the PHASE channel and are invisible to any purely
@@ -25,7 +25,29 @@
 #include <chrono>
 #include <vector>
 #include <string>
+#include "r695_ppfs_checkpoint.hpp"
+#ifdef R695_CUDA_STATIC_HOST
+// Compile the device model as ordinary C++ for source-level/KAT coverage on a
+// host without a CUDA SDK. This does not replace the SM89 device parity gate.
+#define __host__
+#define __device__
+#define __global__
+#define __constant__
+#define __forceinline__ inline
+#define __launch_bounds__(...)
+struct r695_static_dim3 { unsigned int x; };
+static r695_static_dim3 threadIdx = {0};
+static r695_static_dim3 blockIdx = {0};
+static r695_static_dim3 blockDim = {1};
+static r695_static_dim3 gridDim = {1};
+template <typename T> inline T __shfl_up_sync(unsigned int, T value, int, int = 32) { return value; }
+template <typename T> inline T __shfl_down_sync(unsigned int, T value, int, int = 32) { return value; }
+template <typename T> inline T __shfl_sync(unsigned int, T value, int, int = 32) { return value; }
+inline unsigned int __ballot_sync(unsigned int, int predicate) { return predicate ? 1U : 0U; }
+inline int __popc(unsigned int value) { return __builtin_popcount(value); }
+#else
 #include <cuda_runtime.h>
+#endif
 #ifdef _WIN32
 #include <io.h>
 #include <fcntl.h>
@@ -48,7 +70,6 @@ typedef unsigned char      u8;
 #define RATE         136          // SHAKE256 rate
 #define TAIL_OPS     96
 #define ABSORB_BPO   49
-#define CKP_SIZE     5064
 #define MAX_ROUNDS   1024
 #define MAX_BLK      64
 #define FCV          0x1000003d1ULL
@@ -349,7 +370,8 @@ __host__ __device__ void jac_add_affine(Jac *o, const Jac *p, const u64 qx[4], c
 __constant__ u64 c_masks[VALUE_WIDTH + 1][5];
 __constant__ unsigned short c_wid_div[MAX_ROUNDS];
 __constant__ unsigned short c_wid_mul[MAX_ROUNDS];
-__constant__ int c_rounds_div, c_rounds_mul, c_fold_w, c_endpoint_m, c_seed_m;
+__constant__ int c_rounds_div, c_rounds_mul, c_fold_div, c_fold_mul;
+__constant__ int c_endpoint_div_m, c_endpoint_mul_m, c_round1_m, c_seed_m;
 __constant__ u64 c_state0[25];
 __constant__ u64 c_stream[MAX_BLK * 17];
 __constant__ u32 c_patch[TAIL_OPS];   // blk:8 | lane:5 | shift:6 | noncebit:6
@@ -387,6 +409,7 @@ __device__ __forceinline__ void w_xor_bit(u64 a[5], int i, u64 v) {
 // Full 5-limb add.  Carry propagation is strictly upward, so doing the full
 // width and then zeroing words >= NL is bit-identical to Rust's w_add_n::<NL>.
 __device__ __forceinline__ void w_add5(u64 r[5], const u64 a[5], const u64 b[5]) {
+#ifdef __CUDA_ARCH__
     u64 r0,r1,r2,r3,r4;
     asm("add.cc.u64  %0, %5, %10;\n\t"
         "addc.cc.u64 %1, %6, %11;\n\t"
@@ -397,6 +420,17 @@ __device__ __forceinline__ void w_add5(u64 r[5], const u64 a[5], const u64 b[5])
         : "l"(a[0]),"l"(a[1]),"l"(a[2]),"l"(a[3]),"l"(a[4]),
           "l"(b[0]),"l"(b[1]),"l"(b[2]),"l"(b[3]),"l"(b[4]));
     r[0]=r0; r[1]=r1; r[2]=r2; r[3]=r3; r[4]=r4;
+#else
+    u64 carry = 0;
+    for (int i = 0; i < 5; ++i) {
+        u64 sum = a[i] + b[i];
+        u64 carry1 = (sum < a[i]);
+        u64 sum2 = sum + carry;
+        u64 carry2 = (sum2 < sum);
+        r[i] = sum2;
+        carry = carry1 | carry2;
+    }
+#endif
 }
 template<int NL> __device__ __forceinline__ void w_add_n(u64 r[5], const u64 a[5], const u64 b[5]) {
     u64 t[5]; w_add5(t, a, b);
@@ -503,6 +537,69 @@ __device__ __forceinline__ void fused_lift_round0_reverse(u64 v[5], u64 a0, int 
     w_xor_bit(v, N_BITS + 2, not_a1);
 }
 
+// The sealed source has SUB4_PP_FUSE_ROUND1=1.  Its round-one walk is not the
+// generic sigma cell: it performs this exact low-window fold plus a three-bit
+// high-slice increment.  c_round1_m is authenticated as 58 by PPFSCKP2.
+__device__ __forceinline__ void const_trunc(u64 out[4], const u64 acc[4],
+                                            u64 c, int mbits, int sub);
+
+__device__ __forceinline__ void xor_p_into_w(u64 value[5]) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) value[i] ^= c_PMOD[i];
+}
+
+__device__ __forceinline__ void add_one_to_high_slice(u64 value[5], int width,
+                                                       int subtract) {
+    u64 carry_or_borrow = 1;
+    for (int bit = N_BITS - 1; bit < width; ++bit) {
+        u64 old = w_bit(value, bit);
+        w_set_bit(value, bit, old ^ carry_or_borrow);
+        carry_or_borrow &= subtract ? (1ULL ^ old) : old;
+    }
+}
+
+__device__ __forceinline__ u64 fused_round1_forward(u64 u[5], const u64 v[5],
+                                                     int width, int low_width) {
+    u64 sign = w_bit(u, 1) ^ w_bit(v, 1);
+    xor_p_into_w(u);
+    for (int bit = 0; bit < width - 1; ++bit) {
+        w_xor_bit(u, bit, w_bit(v, bit + 1));
+    }
+    w_xor_bit(u, width - 1, w_bit(v, width - 1));
+    if (sign == 1) {
+#pragma unroll
+        for (int i = 0; i < 5; ++i) u[i] ^= c_masks[width][i];
+    }
+    const u64 round1_h = (FCV - 1ULL) >> 1;
+    u64 low[4] = {u[0], u[1], u[2], u[3]};
+    const_trunc(low, low, round1_h, low_width, 1);
+    u[0]=low[0]; u[1]=low[1]; u[2]=low[2]; u[3]=low[3];
+    add_one_to_high_slice(u, width, 0);
+#pragma unroll
+    for (int i = 0; i < 5; ++i) u[i] &= c_masks[width][i];
+    return sign;
+}
+
+__device__ __forceinline__ u64 fused_round1_reverse(u64 u[5], const u64 v[5],
+                                                     u64 sign, int width,
+                                                     int low_width) {
+    add_one_to_high_slice(u, width, 1);
+    const u64 round1_h = (FCV - 1ULL) >> 1;
+    u64 low[4] = {u[0], u[1], u[2], u[3]};
+    const_trunc(low, low, round1_h, low_width, 0);
+    u[0]=low[0]; u[1]=low[1]; u[2]=low[2]; u[3]=low[3];
+    if (sign == 1) {
+#pragma unroll
+        for (int i = 0; i < 5; ++i) u[i] ^= c_masks[width][i];
+    }
+    w_xor_bit(u, width - 1, w_bit(v, width - 1));
+    for (int bit = width - 2; bit >= 0; --bit) {
+        w_xor_bit(u, bit, w_bit(v, bit + 1));
+    }
+    xor_p_into_w(u);
+    return sign ^ w_bit(u, 1) ^ w_bit(v, 1);
+}
+
 // ===========================================================================
 // forward walk                                      (pingpong_filter.rs:766)
 // ===========================================================================
@@ -525,6 +622,7 @@ __device__ __forceinline__ u64 walk_round_n(u64 u[5], u64 v[5], int r, int w) {
     w_and_n<NL>(u, u, mask);
     w_and_n<NL>(v, v, mask);
     if (r == 0) return fused_lift_round0_forward(v);
+    if (r == 1) return fused_round1_forward(u, v, w, c_round1_m);
     if ((r & 1) == 0) return walk_core<NL>(u, v, w);   // even: src=u, tgt=v
     else              return walk_core<NL>(v, u, w);   // odd : src=v, tgt=u
 }
@@ -561,6 +659,7 @@ __device__ __forceinline__ void walk_back_round_n(u64 u[5], u64 v[5], int w_prev
                                                   int r, u64 sign, int w, int fold_w) {
     if (w > w_prev) { sign_extend(u, w_prev, w); sign_extend(v, w_prev, w); }
     if (r == 0) { fused_lift_round0_reverse(v, sign, fold_w); return; }
+    if (r == 1) { fused_round1_reverse(u, v, sign, w, c_round1_m); return; }
     if ((r & 1) == 0) walk_back_core<NL>(u, v, sign, w);
     else              walk_back_core<NL>(v, u, sign, w);
 }
@@ -682,7 +781,7 @@ __device__ __forceinline__ void conditional_mod_negate(u64 out[4], u64 ctrl, con
 __device__ void pingpong_divide(u64 dxr[4], u64 lam[4], const u64 den[4], const u64 num[4],
                                 u32 *tape) {
     const int rounds = c_rounds_div;
-    const int fold_w = c_fold_w, endpoint_m = c_endpoint_m, seed_m = c_seed_m;
+    const int fold_w = c_fold_div, endpoint_m = c_endpoint_div_m, seed_m = c_seed_m;
     u64 u[5] = { c_PMOD[0], c_PMOD[1], c_PMOD[2], c_PMOD[3], 0 };
     u64 v[5] = { den[0], den[1], den[2], den[3], 0 };
     for (int r = 0; r < rounds; ++r) {
@@ -730,7 +829,11 @@ __device__ void pingpong_divide(u64 dxr[4], u64 lam[4], const u64 den[4], const 
 __device__ void pingpong_multiply(u64 xout[4], u64 yout[4], const u64 den[4], const u64 num[4],
                                   u32 *tape) {
     const int rounds = c_rounds_mul;
-    const int fold_w = c_fold_w, endpoint_m = c_endpoint_m, seed_m = c_seed_m;
+    // Coefficient replay has its own 53-bit fold. Source-walk restoration is
+    // shared with divide and therefore retains the authenticated 54-bit fold.
+    const int fold_walk = c_fold_div, fold_replay = c_fold_mul;
+    const int endpoint_div_m = c_endpoint_div_m, endpoint_mul_m = c_endpoint_mul_m;
+    const int seed_m = c_seed_m;
     u64 u[5] = { c_PMOD[0], c_PMOD[1], c_PMOD[2], c_PMOD[3], 0 };
     u64 v[5] = { den[0], den[1], den[2], den[3], 0 };
     for (int r = 0; r < rounds; ++r) {
@@ -746,18 +849,18 @@ __device__ void pingpong_multiply(u64 xout[4], u64 yout[4], const u64 den[4], co
         v[i] = sv ? c_masks[w][i] : ((i == 0) ? 1ULL : 0ULL);
     }
     u64 x[4], y[4];
-    conditional_mod_negate(x, su, num, endpoint_m);
-    conditional_mod_negate(y, sv, num, endpoint_m);
+    conditional_mod_negate(x, su, num, endpoint_div_m);
+    conditional_mod_negate(y, sv, num, endpoint_div_m);
     for (int r = rounds - 1; r >= 0; --r) {
         u64 sign = (tape[r >> 5] >> (r & 31)) & 1u;
         u64 nt[4];
         if ((r & 1) == 0) {                 // even: src = x, tgt = y
-            if (r > 1) smdapf(nt, sign ^ 1ULL, x, y, fold_w);
-            else       mod_double_pm(nt, y, endpoint_m);            // r == 0
+            if (r > 1) smdapf(nt, sign ^ 1ULL, x, y, fold_replay);
+            else       mod_double_pm(nt, y, endpoint_mul_m);        // r == 0
             u4_copy(y, nt);
         } else {                             // odd:  src = y, tgt = x
-            if (r > 1) smdapf(nt, sign ^ 1ULL, y, x, fold_w);
-            else { u64 t[4]; mod_double_pm(t, x, endpoint_m);        // r == 1
+            if (r > 1) smdapf(nt, sign ^ 1ULL, y, x, fold_replay);
+            else { u64 t[4]; mod_double_pm(t, x, endpoint_mul_m);    // r == 1
                    seed_round_one_inverse(nt, sign, y, t, seed_m); }
             u4_copy(x, nt);
         }
@@ -766,7 +869,7 @@ __device__ void pingpong_multiply(u64 xout[4], u64 yout[4], const u64 den[4], co
     for (int r = rounds - 1; r >= 0; --r) {
         int wr = (int)c_wid_mul[r];
         u64 sign = (tape[r >> 5] >> (r & 31)) & 1u;
-        walk_back_round(u, v, wp, r, sign, wr, fold_w);
+        walk_back_round(u, v, wp, r, sign, wr, fold_walk);
         wp = wr;
     }
     if (wp < VALUE_WIDTH) sign_extend(v, wp, VALUE_WIDTH);
@@ -774,26 +877,64 @@ __device__ void pingpong_multiply(u64 xout[4], u64 yout[4], const u64 den[4], co
     u4_copy(yout, y);
 }
 
+// Exact low-53 coordinate-shell folds from the sealed source. These are not
+// interchangeable with field-normalized fe_add/fe_sub: the emitted circuit's
+// classical bit pattern is authoritative even when the values are congruent.
+__device__ __forceinline__ void coord_fold_f_complemented(u64 value[4]) {
+    const u64 mask = (1ULL << 53) - 1ULL;
+    u64 low = value[0] & mask;
+    u64 folded = ((low ^ mask) + FCV) ^ mask;
+    value[0] = (value[0] & ~mask) | (folded & mask);
+}
+
+__device__ __forceinline__ void coord_add_circuit(u64 out[4], const u64 reg[4],
+                                                   const u64 coord[4]) {
+    const u64 mask = (1ULL << 53) - 1ULL;
+    u64 carry = u4_addc(out, reg, coord);
+    if (carry == 1) {
+        u64 low = out[0] & mask;
+        out[0] = (out[0] & ~mask) | ((low + FCV) & mask);
+    }
+}
+
+__device__ __forceinline__ void coord_sub_circuit(u64 out[4], const u64 reg[4],
+                                                   const u64 coord[4]) {
+    u64 neg_reg[4], sum[4];
+    u4_not(neg_reg, reg);
+    u64 carry = u4_addc(sum, neg_reg, coord);
+    u4_not(out, sum);
+    if (carry == 1) coord_fold_f_complemented(out);
+}
+
+__device__ __forceinline__ void coord_rsub_circuit(u64 out[4], const u64 reg[4],
+                                                    const u64 coord[4]) {
+    const u64 one[4] = {1,0,0,0};
+    u64 coord_plus_one[4], neg_reg[4];
+    u4_addc(coord_plus_one, coord, one);
+    u4_not(neg_reg, reg);
+    u64 carry = u4_addc(out, neg_reg, coord_plus_one);
+    if (carry == 0) coord_fold_f_complemented(out);
+}
+
 // point_add_classical                              (pingpong_filter.rs:1158)
 __device__ void point_add_classical(u64 gx[4], u64 gy[4], const u64 tx[4], const u64 ty[4],
                                     const u64 ox[4], const u64 oy[4], u32 *tape) {
     u64 dx[4], dy[4];
-    fe_sub(dx, tx, ox);
-    fe_sub(dy, ty, oy);
+    coord_sub_circuit(dx, tx, ox);
+    coord_sub_circuit(dy, ty, oy);
     u64 dxr[4], lam[4];
     pingpong_divide(dxr, lam, dx, dy, tape);
     u64 ox3[4], t[4];
     fe_add(t, ox, ox); fe_add(ox3, t, ox);
-    u64 x[4], dn[4], lamn[4], ls[4];
-    fe_norm(dn, dxr);
-    fe_add(x, dn, ox3);
+    u64 x[4], lamn[4], ls[4];
+    coord_add_circuit(x, dxr, ox3);
     fe_norm(lamn, lam);
     fe_sqr(ls, lamn);
     fe_sub(x, x, ls);
-    u64 x2[4], y2[4], n2[4];
+    u64 x2[4], y2[4];
     pingpong_multiply(x2, y2, x, lam, tape);
-    fe_norm(n2, y2); fe_sub(gy, n2, oy);
-    fe_norm(n2, x2); fe_sub(gx, ox, n2);
+    coord_sub_circuit(gy, y2, oy);
+    coord_rsub_circuit(gx, x2, ox);
 }
 
 // ===========================================================================
@@ -1075,82 +1216,18 @@ static void build_comb(std::vector<u64> &pts) {
     h_batch_to_affine(jacs, pts);
 }
 
-// Model::new                                        (pingpong_filter.rs:604)
-struct HModel {
-    int rounds_div, rounds_mul, fold_w, endpoint_w, endpoint_m, seed_m;
-    std::vector<unsigned short> wid_div, wid_mul;
-};
-static long env_usize(const char *n, long dflt) {
-    const char *v = getenv(n);
-    if (!v || !*v) return dflt;
-    char *e = 0; long r = strtol(v, &e, 10);
-    return (e && *e == 0) ? r : dflt;
-}
-static int satsub(int a, int b) { return (a > b) ? (a - b) : 0; }
-static int value_width(int round) {
-    const int BREAK_1=40, BREAK_2=304, SLOPE_1=17, SLOPE_2=34, SLOPE_3=40, MARGIN=4;
-    int start = N_BITS + MARGIN, width;
-    if (round < BREAK_1) width = satsub(start, SLOPE_1 * round / 100);
-    else {
-        int at_first = satsub(start, SLOPE_1 * BREAK_1 / 100);
-        if (round < BREAK_2) width = satsub(at_first, SLOPE_2 * (round - BREAK_1) / 100);
-        else {
-            int at_second = satsub(at_first, SLOPE_2 * (BREAK_2 - BREAK_1) / 100);
-            width = satsub(at_second, SLOPE_3 * (round - BREAK_2) / 100);
-        }
-    }
-    if (width < 8) width = 8;
-    if (width > VALUE_WIDTH) width = VALUE_WIDTH;
-    return width;
-}
-static HModel build_model(int verbose) {
-    if (getenv("SUB4_PINGPONG_SEPARATE_LIFT")) {
-        fprintf(stderr, "pingpong_gpu: SUB4_PINGPONG_SEPARATE_LIFT is not modelled; refusing to guess.\n"); exit(2);
-    }
-    if (getenv("SUB4_LEGACY_POINT_ADD")) {
-        fprintf(stderr, "pingpong_gpu: SUB4_LEGACY_POINT_ADD selects the trailmix circuit, not pingpong.\n"); exit(2);
-    }
-    HModel m;
-    m.rounds_div = (int)env_usize("SUB4_PP_ROUNDS", 700);
-    m.rounds_mul = (int)env_usize("SUB4_PP_ROUNDS_MUL", m.rounds_div - 2);
-    m.fold_w     = (int)env_usize("SUB4_PP_REPLAY_FOLD_WINDOW", 54);
-    m.endpoint_w = (int)env_usize("SUB4_PP_ENDPOINT_FOLD_WINDOW", 20);
-    if (m.fold_w < 36 || m.fold_w > 64) {
-        fprintf(stderr, "pingpong_gpu: REPLAY_FOLD_WINDOW %d outside the modelled range\n", m.fold_w); exit(2);
-    }
-    if (m.rounds_div > MAX_ROUNDS || m.rounds_mul > MAX_ROUNDS || m.rounds_div < 3 || m.rounds_mul < 3) {
-        fprintf(stderr, "pingpong_gpu: round count outside the compiled range (max %d)\n", MAX_ROUNDS); exit(2);
-    }
-    const int hsb_f = 32;
-    m.endpoint_m = ((hsb_f + m.endpoint_w) > (N_BITS - 2) ? (N_BITS - 2) : (hsb_f + m.endpoint_w)) + 2;
-    m.seed_m     = ((hsb_f + 32)           > (N_BITS - 2) ? (N_BITS - 2) : (hsb_f + 32))           + 2;
-    int rescale = getenv("SUB4_PP_WIDTH_RESCALE") ? 1 : 0;
-    m.wid_div.resize(m.rounds_div);
-    for (int r = 0; r < m.rounds_div; ++r) {
-        int idx = (!rescale || m.rounds_div <= 1) ? r : (r * (704 - 1) / (m.rounds_div - 1));
-        m.wid_div[r] = (unsigned short)value_width(idx);
-    }
-    m.wid_mul.resize(m.rounds_mul);
-    for (int r = 0; r < m.rounds_mul; ++r) {
-        int idx = (!rescale || m.rounds_div <= 1) ? r : (r * (704 - 1) / (m.rounds_div - 1));
-        m.wid_mul[r] = (unsigned short)value_width(idx);
-    }
-    if (verbose)
-        fprintf(stderr, "model windows: rounds_div=%d rounds_mul=%d replay_fold=%d endpoint_fold=%d "
-                        "(must match pingpong_div.rs)\n",
-                m.rounds_div, m.rounds_mul, m.fold_w, m.endpoint_m - 34);
-    return m;
-}
-
+#ifndef R695_CUDA_STATIC_HOST
 static void usage() {
     fprintf(stderr,
-      "usage: pingpong_gpu --checkpoint <blob> --ops <count> --from <n> --to <n>\n"
+      "usage: pingpong_gpu --checkpoint <PPFSCKP2> --ops <count> --ops-sha256 <hex>\n"
+      "       --from <n> --to <n>\n"
       "       [--device N] [--batch N] [--window N] [--screen] [--selftest] [--verbose]\n"
-      "       [--allow-op-mismatch]\n"
       "stdout: one \"<nonce> <classical_mismatch_count>\" line per nonce, ascending.\n"
       "Default is EXACT mode (full count; diffable against pingpong_filter).\n"
       "--screen enables first-mismatch early exit; count is then 0 (clean) or 1 (dirty).\n"
-      "THIS IS A SCREEN, NOT A VALIDATOR: phase-channel failures are invisible here, so\n"
+      "This sealed build requires an RTX 4090 with native compute capability 8.9.\n"
+      "phase=disabled; PF_PHASE is rejected. THIS IS A SCREEN, NOT A VALIDATOR: phase-channel\n"
+      "failures are invisible here, so\n"
       "every clean nonce still needs a CPU eval_circuit confirm.\n");
     exit(2);
 }
@@ -1168,14 +1245,16 @@ int main(int argc, char **argv) {
     _setmode(_fileno(stdout), _O_BINARY);
 #endif
     const char *ckpath = 0;
+    const char *want_ops_sha256 = 0;
     long long want_ops = -1, from = -1, to = -1;
-    int device = 0, batch = 1024, window = 1024, screen = 0, selftest = 0, verbose = 0, allow_mm = 0;
+    int device = 0, batch = 1024, window = 1024, screen = 0, selftest = 0, verbose = 0;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         #define NEXT() (((i + 1) < argc) ? argv[++i] : (usage(), (char*)0))
         if      (a == "--checkpoint") ckpath = NEXT();
         else if (a == "--ops")     want_ops = atoll(NEXT());
+        else if (a == "--ops-sha256") want_ops_sha256 = NEXT();
         else if (a == "--from")    from = atoll(NEXT());
         else if (a == "--to")      to = atoll(NEXT());
         else if (a == "--device")  device = atoi(NEXT());
@@ -1184,50 +1263,51 @@ int main(int argc, char **argv) {
         else if (a == "--screen")  screen = 1;
         else if (a == "--selftest") selftest = 1;
         else if (a == "--verbose" || a == "-v") verbose = 1;
-        else if (a == "--allow-op-mismatch") allow_mm = 1;
         else usage();
         #undef NEXT
     }
     if (!ckpath) usage();
     if (!selftest && (from < 0 || to < 0 || to < from)) usage();
-    if (want_ops < 0) {
-        fprintf(stderr, "pingpong_gpu: --ops <count> is REQUIRED (it is the circuit fingerprint).\n");
+    if (want_ops < 0 || !want_ops_sha256) {
+        fprintf(stderr, "pingpong_gpu: --ops and --ops-sha256 are REQUIRED circuit fingerprints.\n");
         exit(2);
     }
+    if (getenv("PF_PHASE")) {
+        fprintf(stderr, "pingpong_gpu: phase=disabled; PF_PHASE is not independently admitted.\n");
+        return 4;
+    }
 
-    // ---- checkpoint ----
-    FILE *f = fopen(ckpath, "rb");
-    if (!f) { fprintf(stderr, "pingpong_gpu: cannot open %s\n", ckpath); exit(2); }
-    std::vector<u8> blob(CKP_SIZE + 1);
-    size_t got = fread(blob.data(), 1, CKP_SIZE + 1, f);
-    fclose(f);
-    if (got != (size_t)CKP_SIZE) {
-        fprintf(stderr, "pingpong_gpu: %s is %zu bytes, expected %d\n", ckpath, got, CKP_SIZE); exit(2);
+    // ---- exact authenticated PPFSCKP2 checkpoint ----
+    // Authenticated magic literal: "PPFSCKP2".
+    // The payload carries the materialized WIDTH_SCHEDULE + WIDTH_REPAIR
+    // arrays, dual folds, endpoints, source/tree identities, and op digest.
+    // Device initialization occurs only after every binding check succeeds.
+    r695_ppfs::Checkpoint checkpoint;
+    try {
+        checkpoint = r695_ppfs::load_authenticated(
+            ckpath,
+            static_cast<std::uint64_t>(want_ops),
+            std::string(want_ops_sha256)
+        );
+    } catch (const std::exception &error) {
+        fprintf(stderr, "pingpong_gpu: authenticated checkpoint rejected: %s\n", error.what());
+        return 4;
     }
-    if (memcmp(blob.data(), "PPFSCKP1", 8) != 0) {
-        fprintf(stderr, "pingpong_gpu: bad magic in %s (expected PPFSCKP1)\n", ckpath); exit(2);
-    }
-    u64 n_ops = 0, residual_len = 0;
-    memcpy(&n_ops, blob.data() + 8, 8);
-    memcpy(&residual_len, blob.data() + 16, 8);
+    const u64 n_ops = static_cast<u64>(checkpoint.meta.n_ops);
+    const u64 residual_len = static_cast<u64>(checkpoint.residual_len);
     u64 h_state[25];
-    memcpy(h_state, blob.data() + 24, 200);
-    const u8 *residual = blob.data() + 224;
-    const u8 *tail     = blob.data() + 360;
-    if (residual_len >= RATE) {
-        fprintf(stderr, "pingpong_gpu: residual_len %llu out of range\n", (unsigned long long)residual_len); exit(2);
-    }
-    if ((long long)n_ops != want_ops) {
+#pragma unroll
+    for (int i = 0; i < 25; ++i) h_state[i] = static_cast<u64>(checkpoint.state[i]);
+    if (verbose) {
         fprintf(stderr,
-            "pingpong_gpu: REFUSING TO RUN -- the checkpoint was produced by a circuit with %llu ops "
-            "but --ops says %lld.  Screening a circuit other than the one you grind silently discards "
-            "valid islands.  Regenerate the checkpoint from the circuit you are grinding.\n",
-            (unsigned long long)n_ops, want_ops);
-        if (!allow_mm) return 4;
-        fprintf(stderr, "pingpong_gpu: --allow-op-mismatch given; continuing. RESULTS ARE UNTRUSTED.\n");
+            "checkpoint=authenticated magic=PPFSCKP2 sha256=%s ops=%llu ops_sha256=%s "
+            "source=%s widths=%s phase=disabled\n",
+            checkpoint.checkpoint_sha256.c_str(),
+            (unsigned long long)n_ops,
+            checkpoint.meta.ops_sha256.c_str(),
+            checkpoint.meta.source_commit.c_str(),
+            checkpoint.meta.width_sha256.c_str());
     }
-    if (verbose) fprintf(stderr, "checkpoint: %llu ops, residual_len=%llu\n",
-                         (unsigned long long)n_ops, (unsigned long long)residual_len);
 
     // ---- padded absorb stream + per-nonce patch table ----
     size_t L = (size_t)residual_len + (size_t)TAIL_OPS * ABSORB_BPO;
@@ -1235,8 +1315,11 @@ int main(int argc, char **argv) {
     size_t nblk = full + 1;
     if (nblk > MAX_BLK) { fprintf(stderr, "pingpong_gpu: absorb stream too long (%zu blocks)\n", nblk); exit(2); }
     std::vector<u8> S(nblk * RATE, 0);
-    memcpy(S.data(), residual, (size_t)residual_len);
-    memcpy(S.data() + residual_len, tail, (size_t)TAIL_OPS * ABSORB_BPO);
+    memcpy(S.data(), checkpoint.residual.data(), (size_t)residual_len);
+    for (int k = 0; k < TAIL_OPS; ++k) {
+        memcpy(S.data() + residual_len + (size_t)k * ABSORB_BPO,
+               checkpoint.tail[k].data(), ABSORB_BPO);
+    }
     std::vector<u32> patch(TAIL_OPS);
     for (int k = 0; k < TAIL_OPS; ++k) {
         size_t off = (size_t)residual_len + (size_t)k * ABSORB_BPO + 17;
@@ -1257,10 +1340,28 @@ int main(int argc, char **argv) {
     // ---- device setup ----
     CUCHK(cudaSetDevice(device));
     cudaDeviceProp prop; CUCHK(cudaGetDeviceProperties(&prop, device));
+    if (prop.major != 8 || prop.minor != 9 ||
+        prop.multiProcessorCount != 128 ||
+        std::strstr(prop.name, "RTX 4090") == nullptr) {
+        fprintf(stderr,
+            "pingpong_gpu: device guard rejected name=%s sms=%d sm_%d%d; "
+            "required RTX 4090, 128 SMs, native sm_89\n",
+            prop.name, prop.multiProcessorCount, prop.major, prop.minor);
+        return 4;
+    }
+    fprintf(stderr, "device_guard=pass name=%s sms=%d sm_%d%d\n",
+            prop.name, prop.multiProcessorCount, prop.major, prop.minor);
     if (verbose) fprintf(stderr, "device %d: %s, %d SMs, sm_%d%d\n",
                          device, prop.name, prop.multiProcessorCount, prop.major, prop.minor);
 
-    HModel M = build_model(verbose);
+    const int rounds_div = static_cast<int>(checkpoint.meta.rounds_div);
+    const int rounds_mul = static_cast<int>(checkpoint.meta.rounds_mul);
+    const int fold_div = static_cast<int>(checkpoint.meta.fold_div);
+    const int fold_mul = static_cast<int>(checkpoint.meta.fold_mul);
+    const int endpoint_div_m = static_cast<int>(checkpoint.meta.endpoint_div_m);
+    const int endpoint_mul_m = static_cast<int>(checkpoint.meta.endpoint_mul_m);
+    const int round1_m = static_cast<int>(checkpoint.meta.round1_m);
+    const int seed_m = static_cast<int>(checkpoint.meta.seed_m);
     std::vector<u64> masks((VALUE_WIDTH + 1) * 5, 0);
     for (int w = 0; w <= VALUE_WIDTH; ++w)
         for (int i = 0; i < 5; ++i) {
@@ -1268,19 +1369,22 @@ int main(int argc, char **argv) {
             masks[w*5 + i] = (w >= lo + 64) ? ~0ULL : ((w > lo) ? ((1ULL << (w - lo)) - 1ULL) : 0ULL);
         }
     std::vector<unsigned short> wd(MAX_ROUNDS, 0), wm(MAX_ROUNDS, 0);
-    for (int r = 0; r < M.rounds_div; ++r) wd[r] = M.wid_div[r];
-    for (int r = 0; r < M.rounds_mul; ++r) wm[r] = M.wid_mul[r];
+    for (int r = 0; r < rounds_div; ++r) wd[r] = checkpoint.meta.wid_div[r];
+    for (int r = 0; r < rounds_mul; ++r) wm[r] = checkpoint.meta.wid_mul[r];
 
     CUCHK(cudaMemcpyToSymbol(c_RC,   H_RC,   sizeof(H_RC)));
     CUCHK(cudaMemcpyToSymbol(c_PMOD, H_PMOD, sizeof(H_PMOD)));
     CUCHK(cudaMemcpyToSymbol(c_masks, masks.data(), masks.size() * 8));
     CUCHK(cudaMemcpyToSymbol(c_wid_div, wd.data(), wd.size() * 2));
     CUCHK(cudaMemcpyToSymbol(c_wid_mul, wm.data(), wm.size() * 2));
-    CUCHK(cudaMemcpyToSymbol(c_rounds_div, &M.rounds_div, 4));
-    CUCHK(cudaMemcpyToSymbol(c_rounds_mul, &M.rounds_mul, 4));
-    CUCHK(cudaMemcpyToSymbol(c_fold_w, &M.fold_w, 4));
-    CUCHK(cudaMemcpyToSymbol(c_endpoint_m, &M.endpoint_m, 4));
-    CUCHK(cudaMemcpyToSymbol(c_seed_m, &M.seed_m, 4));
+    CUCHK(cudaMemcpyToSymbol(c_rounds_div, &rounds_div, sizeof(rounds_div)));
+    CUCHK(cudaMemcpyToSymbol(c_rounds_mul, &rounds_mul, sizeof(rounds_mul)));
+    CUCHK(cudaMemcpyToSymbol(c_fold_div, &fold_div, sizeof(fold_div)));
+    CUCHK(cudaMemcpyToSymbol(c_fold_mul, &fold_mul, sizeof(fold_mul)));
+    CUCHK(cudaMemcpyToSymbol(c_endpoint_div_m, &endpoint_div_m, sizeof(endpoint_div_m)));
+    CUCHK(cudaMemcpyToSymbol(c_endpoint_mul_m, &endpoint_mul_m, sizeof(endpoint_mul_m)));
+    CUCHK(cudaMemcpyToSymbol(c_round1_m, &round1_m, sizeof(round1_m)));
+    CUCHK(cudaMemcpyToSymbol(c_seed_m, &seed_m, sizeof(seed_m)));
     CUCHK(cudaMemcpyToSymbol(c_state0, h_state, sizeof(h_state)));
     CUCHK(cudaMemcpyToSymbol(c_stream, stream.data(), stream.size() * 8));
     CUCHK(cudaMemcpyToSymbol(c_patch, patch.data(), patch.size() * 4));
@@ -1331,9 +1435,10 @@ int main(int argc, char **argv) {
         return (okx && oky) ? 0 : 1;
     }
 
-    if ((unsigned long long)to >= (1ULL << 48))
-        fprintf(stderr, "pingpong_gpu: WARNING -- the nonce tail absorbs only bits 0..47; "
-                        "nonces >= 2^48 alias to nonce mod 2^48.\n");
+    if ((unsigned long long)to >= (1ULL << 48)) {
+        fprintf(stderr, "pingpong_gpu: REFUSING nonce >= 2^48; the sealed tail has exactly 48 bits.\n");
+        return 4;
+    }
     if (window <= 0 || (window & 31) || window > NUM_TESTS) {
         fprintf(stderr, "pingpong_gpu: --window must be a positive multiple of 32, <= %d\n", NUM_TESTS); exit(2);
     }
@@ -1392,3 +1497,4 @@ int main(int argc, char **argv) {
                          total, dt, (double)total / (dt > 0 ? dt : 1e-9));
     return 0;
 }
+#endif // R695_CUDA_STATIC_HOST
