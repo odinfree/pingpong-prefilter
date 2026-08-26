@@ -51,7 +51,7 @@ the original receipt's local inode identity for boundary rechecks.
 Add a read-only runner subcommand:
 
 ```text
-q1263_fd_runner.py bind-p3-for-p4 \
+q1263_fd_runner.py p4-consume-p3 \
   --p3-receipt ABSOLUTE_PATH \
   --p3-receipt-sha256 LOWERCASE_SHA256 \
   --p3-receipt-size MINIMAL_POSITIVE_DECIMAL \
@@ -139,7 +139,10 @@ may split it on `:` or infer a provider name or instance ID from it.
    progress chain, runtime, GPU, control, parity, and discovery-only fields.
 5. The runner computes the current machine/hostname identity itself and rejects
    equality with the P3 provider instance, machine ID, or host fingerprint. It
-   emits the attestation through FD 196 and seals that memfd before exit.
+   emits the attestation through FD 196 and seals that memfd before exit. The
+   wrapper stores it in dedicated `P4_BIND_AUTH_*` state. It must not reuse
+   `RECEIPT_AUTH_LINE`, `RECEIPT_ID_READY`, receipt adoption, or receipt rollback
+   state, because those names authorize the P3 producer's terminal publication.
 6. The wrapper strictly parses the canonical attestation, writes a mode-0600
    create-new local identity record, and rechecks the source receipt's exact
    device/inode, SHA-256, and size.
