@@ -226,6 +226,84 @@ class AuthorityTests(unittest.TestCase):
             self.assertIn(expected, stderr.getvalue())
             custody_open.assert_not_called()
 
+    def test_p4_consume_parser_requires_predeclared_receipt_identity(self) -> None:
+        parser = runner._parser()
+        command = [
+            "p4-consume-p3",
+            "--p3-receipt",
+            "/receipt.json",
+            "--p3-receipt-sha256",
+            SHA_A,
+            "--p3-receipt-size",
+            "1",
+            "--p4-provider-instance",
+            "p4:opaque:instance",
+        ]
+        arguments = parser.parse_args(command)
+        self.assertEqual(arguments.command, "p4-consume-p3")
+        for option in (
+            "--p3-receipt",
+            "--p3-receipt-sha256",
+            "--p3-receipt-size",
+            "--p4-provider-instance",
+        ):
+            missing = command.copy()
+            index = missing.index(option)
+            del missing[index : index + 2]
+            with self.subTest(option=option), self.assertRaises(SystemExit):
+                parser.parse_args(missing)
+        with self.assertRaises(SystemExit):
+            parser.parse_args(
+                [
+                    "p4-consume-p3",
+                    "--p3-receipt",
+                    "/receipt.json",
+                    "--p3-receipt-sha256",
+                    SHA_A,
+                    "--p3-receipt-size",
+                    "1",
+                    "--p4-provider-instance",
+                    "p4:opaque:instance",
+                    "--machine-id",
+                    "/machine-id",
+                ]
+            )
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "signal handoff requires Linux")
+    def test_p4_consume_signal_boundaries_require_only_attestation_commit(self) -> None:
+        module_path = str(ROOT / "tools")
+        cases = (
+            ("before-seal", False, False, runner.HARD_NACK_EXIT),
+            ("after-seal", True, False, runner.HARD_NACK_EXIT),
+            ("after-commit", True, True, 0),
+        )
+        for boundary, output_sealed, committed, expected_status in cases:
+            with self.subTest(boundary=boundary):
+                code = (
+                    "import os,signal,sys;"
+                    f"sys.path.insert(0,{module_path!r});"
+                    "import q1263_fd_runner as runner\n"
+                    "runner.bound_authority_document=lambda: runner._authority_document_unchecked()\n"
+                    "def fake(*_args):\n"
+                    f" runner._TERMINAL_OUTPUT_SEALED={output_sealed!r}\n"
+                    f" runner._TERMINAL_ATTESTATION_COMMITTED={committed!r}\n"
+                    " os.kill(os.getpid(),signal.SIGTERM)\n"
+                    "runner._run_p4_consume_p3_cli=fake\n"
+                    "raise SystemExit(runner.main(['p4-consume-p3','--p3-receipt','/r','--p3-receipt-sha256','a'*64,'--p3-receipt-size','1','--p4-provider-instance','p4:opaque:instance']))\n"
+                )
+                completed = subprocess.run(
+                    [sys.executable, "-I", "-c", code],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(
+                    completed.returncode,
+                    expected_status,
+                    completed.stdout + completed.stderr,
+                )
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "terminal handoff is Linux-only")
     def test_main_exits_zero_only_for_complete_sealed_terminal_handoff(self) -> None:
         module_path = str(ROOT / "tools")
@@ -512,9 +590,224 @@ class CustodyTests(unittest.TestCase):
         self.payload = self.root / "payload.bin"
         self.payload.write_bytes(b"sealed payload\n")
         self.digest = hashlib.sha256(self.payload.read_bytes()).hexdigest()
+        self.receipt_index = 0
 
     def tearDown(self) -> None:
         self.temporary.cleanup()
+
+    def valid_p3_receipt(self, p3_host: runner.PhysicalHost) -> dict[str, object]:
+        fixture = QualificationTests(methodName="runTest")
+        fixture.setUp()
+        try:
+            return fixture.valid_p3_receipt(p3_host)
+        finally:
+            fixture.tearDown()
+
+    def write_p3_receipt(
+        self, *, p3_host: runner.PhysicalHost | None = None
+    ) -> tuple[Path, bytes, str]:
+        receipt = self.valid_p3_receipt(p3_host or host("a", instance="p3:opaque:instance"))
+        data = runner.canonical_json(receipt)
+        path = self.root / f"p3-receipt-{self.receipt_index}.json"
+        self.receipt_index += 1
+        path.write_bytes(data)
+        path.chmod(0o600)
+        return path, data, hashlib.sha256(data).hexdigest()
+
+    def test_p4_consume_rejects_receipt_custody_drift(self) -> None:
+        path, data, digest = self.write_p3_receipt()
+        p4_identity = runner.HostIdentity(
+            machine_id_sha256="e" * 64,
+            hostname_sha256="f" * 64,
+            host_fingerprint_sha256="0" * 64,
+        )
+        valid = lambda receipt_path=path, expected_sha256=digest, expected_size=len(data): (
+            runner.consume_p3_for_p4(
+                authority=test_authority(),
+                p3_receipt_path=receipt_path,
+                p3_receipt_sha256=expected_sha256,
+                p3_receipt_size=expected_size,
+                p4_provider_instance="p4:opaque:instance",
+            )
+        )
+        with mock.patch.object(runner, "capture_host_identity", return_value=p4_identity) as capture:
+            attestation = valid()
+        self.assertEqual(attestation["p3_receipt"], {"size": len(data), "sha256": digest})
+        capture.assert_called_once_with("/etc/machine-id")
+
+        for expected_sha256, expected_size in ((SHA_A, len(data)), (digest, len(data) + 1)):
+            with self.subTest(expected_sha256=expected_sha256, expected_size=expected_size):
+                with mock.patch.object(runner, "capture_host_identity", return_value=p4_identity), self.assertRaises(
+                    runner.CustodyError
+                ):
+                    valid(expected_sha256=expected_sha256, expected_size=expected_size)
+
+        alias = self.root / "p3-receipt-alias.json"
+        alias.symlink_to(path)
+        with mock.patch.object(runner, "capture_host_identity", return_value=p4_identity), self.assertRaises(
+            runner.CustodyError
+        ):
+            valid(receipt_path=alias)
+
+        hard_link = self.root / "p3-receipt-hardlink.json"
+        os.link(path, hard_link)
+        with mock.patch.object(runner, "capture_host_identity", return_value=p4_identity), self.assertRaises(
+            runner.CustodyError
+        ):
+            valid()
+        hard_link.unlink()
+
+        same_provider_path, same_provider_data, same_provider_digest = self.write_p3_receipt(
+            p3_host=host("a", instance="p4:opaque:instance")
+        )
+        with mock.patch.object(runner, "capture_host_identity", return_value=p4_identity), self.assertRaises(
+            runner.AdmissionError
+        ):
+            valid(
+                receipt_path=same_provider_path,
+                expected_sha256=same_provider_digest,
+                expected_size=len(same_provider_data),
+            )
+
+        same_machine_path, same_machine_data, same_machine_digest = self.write_p3_receipt(
+            p3_host=host("e", instance="p3:opaque:other")
+        )
+        with mock.patch.object(runner, "capture_host_identity", return_value=p4_identity), self.assertRaises(
+            runner.AdmissionError
+        ):
+            valid(
+                receipt_path=same_machine_path,
+                expected_sha256=same_machine_digest,
+                expected_size=len(same_machine_data),
+            )
+
+        original_load = runner.load_receipt
+        replacement = self.root / "replacement.json"
+        replacement.write_bytes(b"{}")
+        replacement.chmod(0o600)
+
+        def replace_path_after_open(frozen: runner.FrozenFile) -> runner.ReceiptEnvelope:
+            held = self.root / "held-p3-receipt.json"
+            path.rename(held)
+            os.replace(replacement, path)
+            return original_load(frozen)
+
+        with mock.patch.object(runner, "capture_host_identity", return_value=p4_identity), mock.patch.object(
+            runner, "load_receipt", side_effect=replace_path_after_open
+        ):
+            replaced = valid()
+        self.assertEqual(replaced["p3_receipt"], {"size": len(data), "sha256": digest})
+
+    def test_p4_consume_is_read_only_and_emits_one_attestation(self) -> None:
+        path, data, digest = self.write_p3_receipt()
+        arguments = runner._parser().parse_args(
+            [
+                "p4-consume-p3",
+                "--p3-receipt",
+                str(path),
+                "--p3-receipt-sha256",
+                digest,
+                "--p3-receipt-size",
+                str(len(data)),
+                "--p4-provider-instance",
+                "p4:opaque:instance",
+            ]
+        )
+        p4_identity = runner.HostIdentity(
+            machine_id_sha256="e" * 64,
+            hostname_sha256="f" * 64,
+            host_fingerprint_sha256="0" * 64,
+        )
+        before = sorted(entry.name for entry in self.root.iterdir())
+        lines: list[str] = []
+
+        def emit(line: str) -> None:
+            lines.append(line)
+            runner._TERMINAL_OUTPUT_SEALED = True
+
+        with mock.patch.object(runner, "capture_host_identity", return_value=p4_identity), mock.patch.object(
+            runner, "_emit_sealed_terminal_output", side_effect=emit
+        ), mock.patch.object(runner, "publish_terminal_receipt_pair") as publish, mock.patch.object(
+            runner, "rollback_terminal_receipt_pair"
+        ) as rollback:
+            attestation = runner._run_p4_consume_p3_cli(arguments, test_authority())
+        self.assertEqual(sorted(entry.name for entry in self.root.iterdir()), before)
+        publish.assert_not_called()
+        rollback.assert_not_called()
+        self.assertEqual(
+            lines,
+            [runner.canonical_json(attestation).decode("ascii").removesuffix("\n")],
+        )
+        self.assertNotIn("\n", lines[0])
+
+        for raw in ("0", "01", "+1", "1.0", "not-a-decimal"):
+            with self.subTest(raw=raw):
+                malformed = runner._parser().parse_args(
+                    [
+                        "p4-consume-p3",
+                        "--p3-receipt",
+                        str(path),
+                        "--p3-receipt-sha256",
+                        digest,
+                        "--p3-receipt-size",
+                        raw,
+                        "--p4-provider-instance",
+                        "p4:opaque:instance",
+                    ]
+                )
+                with self.assertRaisesRegex(runner.AdmissionError, "minimal positive decimal"):
+                    runner._run_p4_consume_p3_cli(malformed, test_authority())
+
+        if sys.platform.startswith("linux"):
+            descriptor = os.memfd_create(
+                "q1263-p4-consume-terminal-test",
+                os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING,
+            )
+            os.fchmod(descriptor, 0o600)
+            code = (
+                "import sys;"
+                f"sys.path.insert(0,{str(ROOT / 'tools')!r});"
+                "import q1263_fd_runner as runner\n"
+                "runner.bound_authority_document=lambda: runner._authority_document_unchecked()\n"
+                "runner.capture_host_identity=lambda _path: runner.HostIdentity('e'*64,'f'*64,'0'*64)\n"
+                "raise SystemExit(runner.main(sys.argv[1:]))\n"
+            )
+            try:
+                completed = subprocess.run(
+                    [
+                        sys.executable,
+                        "-I",
+                        "-c",
+                        code,
+                        "p4-consume-p3",
+                        "--p3-receipt",
+                        str(path),
+                        "--p3-receipt-sha256",
+                        digest,
+                        "--p3-receipt-size",
+                        str(len(data)),
+                        "--p4-provider-instance",
+                        "p4:opaque:instance",
+                    ],
+                    stdout=descriptor,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                payload = os.pread(descriptor, 4097, 0)
+                document = json.loads(payload)
+                self.assertEqual(payload, runner.canonical_json(document))
+                runner.validate_p4_p3_binding_attestation(
+                    document,
+                    expected_authority=test_authority(),
+                )
+                self.assertEqual(
+                    fcntl.fcntl(descriptor, fcntl.F_GET_SEALS),
+                    runner._required_memfd_seals(),
+                )
+            finally:
+                os.close(descriptor)
 
     def test_rejects_symlink_and_wrong_hash(self) -> None:
         alias = self.root / "alias.bin"

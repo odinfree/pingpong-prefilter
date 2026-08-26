@@ -1831,7 +1831,17 @@ _PREVIOUS_SIGNAL_HANDLERS: dict[int, object] = {}
 _HANDLING_SHUTDOWN_SIGNAL = False
 _TERMINAL_OUTPUT_SEALED = False
 _TERMINAL_PAIR_RELEASED = False
+_TERMINAL_ATTESTATION_COMMITTED = False
 _TERMINAL_SUCCESS_EXIT_ARMED = False
+_TERMINAL_SUCCESS_COMMAND = ""
+
+
+def _terminal_handoff_committed() -> bool:
+    if _TERMINAL_SUCCESS_COMMAND == "p3":
+        return _TERMINAL_OUTPUT_SEALED and _TERMINAL_PAIR_RELEASED
+    if _TERMINAL_SUCCESS_COMMAND == "p4-consume-p3":
+        return _TERMINAL_OUTPUT_SEALED and _TERMINAL_ATTESTATION_COMMITTED
+    return False
 
 
 @dataclass(frozen=True)
@@ -1900,11 +1910,7 @@ def _shutdown_signal_handler(signum: int, _frame: object) -> None:
     _HANDLING_SHUTDOWN_SIGNAL = True
     try:
         _cancel_all_registered_children()
-        if (
-            _TERMINAL_SUCCESS_EXIT_ARMED
-            and _TERMINAL_OUTPUT_SEALED
-            and _TERMINAL_PAIR_RELEASED
-        ):
+        if _TERMINAL_SUCCESS_EXIT_ARMED and _terminal_handoff_committed():
             os._exit(0)
     finally:
         _HANDLING_SHUTDOWN_SIGNAL = False
@@ -4179,6 +4185,37 @@ def load_receipt(frozen: FrozenFile) -> ReceiptEnvelope:
     return envelope
 
 
+def consume_p3_for_p4(
+    *,
+    authority: Mapping[str, object],
+    p3_receipt_path: os.PathLike[str] | str,
+    p3_receipt_sha256: str,
+    p3_receipt_size: int,
+    p4_provider_instance: str,
+) -> dict[str, object]:
+    """Read and bind one controller-predeclared P3 v3 receipt for local P4."""
+
+    if type(p3_receipt_size) is not int or p3_receipt_size <= 0:
+        raise AdmissionError("P3 receipt size must be a positive integer")
+    with FrozenFile.open(
+        p3_receipt_path,
+        expected_sha256=p3_receipt_sha256,
+        expected_size=p3_receipt_size,
+    ) as frozen:
+        envelope = load_receipt(frozen)
+        attestation = make_p4_p3_binding_attestation(
+            authority=authority,
+            p3_envelope=envelope,
+            p4_provider_instance=p4_provider_instance,
+            p4_host_identity=capture_host_identity("/etc/machine-id"),
+        )
+        frozen.revalidate()
+    return validate_p4_p3_binding_attestation(
+        attestation,
+        expected_authority=authority,
+    )
+
+
 def _frozen_identity(frozen: FrozenFile) -> dict[str, object]:
     frozen.revalidate()
     if not frozen.is_sealed_memfd or frozen.required_seals != _required_memfd_seals():
@@ -5127,6 +5164,12 @@ def _parser() -> argparse.ArgumentParser:
         "provider-instance",
     ):
         p4.add_argument(f"--{name}")
+
+    p4_consume_p3 = subparsers.add_parser("p4-consume-p3")
+    p4_consume_p3.add_argument("--p3-receipt", required=True)
+    p4_consume_p3.add_argument("--p3-receipt-sha256", required=True)
+    p4_consume_p3.add_argument("--p3-receipt-size", required=True)
+    p4_consume_p3.add_argument("--p4-provider-instance", required=True)
     return parser
 
 
@@ -5146,13 +5189,21 @@ def _cli_seconds(raw: str, label: str) -> float:
     return value
 
 
+def _cli_positive_decimal(raw: str, label: str) -> int:
+    if type(raw) is not str or re.fullmatch(r"[1-9][0-9]*", raw) is None:
+        raise AdmissionError(f"{label} must be a minimal positive decimal")
+    return int(raw)
+
+
 def _run_p3_cli(
     arguments: argparse.Namespace,
     authority: Mapping[str, object],
 ) -> tuple[ReceiptEnvelope, str]:
     global _TERMINAL_OUTPUT_SEALED, _TERMINAL_PAIR_RELEASED
+    global _TERMINAL_ATTESTATION_COMMITTED
     _TERMINAL_OUTPUT_SEALED = False
     _TERMINAL_PAIR_RELEASED = False
+    _TERMINAL_ATTESTATION_COMMITTED = False
     cpu_binary = _required_cli(arguments, "cpu_binary")
     cpu_sha256 = _required_cli(arguments, "cpu_sha256")
     gpu_binary = _required_cli(arguments, "gpu_binary")
@@ -5291,9 +5342,47 @@ def _run_p3_cli(
                 _restore_signal_mask(terminal_mask)
 
 
+def _run_p4_consume_p3_cli(
+    arguments: argparse.Namespace,
+    authority: Mapping[str, object],
+) -> dict[str, object]:
+    global _TERMINAL_OUTPUT_SEALED, _TERMINAL_ATTESTATION_COMMITTED
+    global _TERMINAL_PAIR_RELEASED
+    _TERMINAL_OUTPUT_SEALED = False
+    _TERMINAL_ATTESTATION_COMMITTED = False
+    _TERMINAL_PAIR_RELEASED = False
+    p3_receipt = _required_cli(arguments, "p3_receipt")
+    p3_receipt_sha256 = _required_cli(arguments, "p3_receipt_sha256")
+    p3_receipt_size = _cli_positive_decimal(
+        _required_cli(arguments, "p3_receipt_size"),
+        "P3 receipt size",
+    )
+    p4_provider_instance = _required_cli(arguments, "p4_provider_instance")
+    with OwnedChildSignalGuard():
+        previous_mask = _block_shutdown_signals()
+        try:
+            attestation = consume_p3_for_p4(
+                authority=authority,
+                p3_receipt_path=p3_receipt,
+                p3_receipt_sha256=p3_receipt_sha256,
+                p3_receipt_size=p3_receipt_size,
+                p4_provider_instance=p4_provider_instance,
+            )
+            _emit_sealed_terminal_output(
+                canonical_json(attestation).decode("ascii").removesuffix("\n")
+            )
+            _TERMINAL_ATTESTATION_COMMITTED = True
+        finally:
+            _restore_signal_mask(previous_mask)
+    if not _TERMINAL_OUTPUT_SEALED or not _TERMINAL_ATTESTATION_COMMITTED:
+        raise CustodyError("P4/P3 binding terminal handoff did not commit exactly")
+    return attestation
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     global _TERMINAL_OUTPUT_SEALED, _TERMINAL_PAIR_RELEASED
-    global _TERMINAL_SUCCESS_EXIT_ARMED
+    global _TERMINAL_ATTESTATION_COMMITTED, _TERMINAL_SUCCESS_EXIT_ARMED
+    global _TERMINAL_SUCCESS_COMMAND
     arguments = _parser().parse_args(argv)
     if not sys.platform.startswith("linux"):
         print("HARD_NACK_PLATFORM: Q1263 FD runner is Linux-only", file=sys.stderr)
@@ -5303,34 +5392,44 @@ def main(argv: Sequence[str] | None = None) -> int:
     except AuthorityUnbound as error:
         print(f"HARD_NACK_UNBOUND_AUTHORITY: {error}", file=sys.stderr)
         return HARD_NACK_EXIT
-    if arguments.command == "p4":
+    if arguments.command == "p4-consume-p3":
+        run_cli = _run_p4_consume_p3_cli
+        failure = "P4/P3 binding terminal handoff did not commit exactly"
+    elif arguments.command == "p4":
         print(
             "HARD_NACK_PHASE_CLOSED: P4 requires a separately admitted distinct-host gate",
             file=sys.stderr,
         )
         return HARD_NACK_EXIT
+    else:
+        run_cli = _run_p3_cli
+        failure = "terminal receipt handoff did not commit exactly"
     _TERMINAL_OUTPUT_SEALED = False
     _TERMINAL_PAIR_RELEASED = False
+    _TERMINAL_ATTESTATION_COMMITTED = False
+    _TERMINAL_SUCCESS_COMMAND = arguments.command
     _TERMINAL_SUCCESS_EXIT_ARMED = True
     try:
         with OwnedChildSignalGuard():
             try:
-                _run_p3_cli(arguments, authority)
-                if not _TERMINAL_OUTPUT_SEALED or not _TERMINAL_PAIR_RELEASED:
-                    raise CustodyError("terminal receipt handoff did not commit exactly")
+                run_cli(arguments, authority)
+                if not _terminal_handoff_committed():
+                    raise CustodyError(failure)
                 # Exit inside both the success-aware interrupt scope and the
                 # signal guard.  No post-commit signal may turn this exact
                 # durable handoff into a nonzero parent result.
                 os._exit(0)
             except RunnerInterrupted:
-                if _TERMINAL_OUTPUT_SEALED and _TERMINAL_PAIR_RELEASED:
+                if _terminal_handoff_committed():
                     os._exit(0)
                 raise
     except (RunnerError, OSError, ValueError) as error:
-        print(f"HARD_NACK_P3: {error}", file=sys.stderr)
+        terminal = "HARD_NACK_P4_P3_BIND" if arguments.command == "p4-consume-p3" else "HARD_NACK_P3"
+        print(f"{terminal}: {error}", file=sys.stderr)
         return HARD_NACK_EXIT
     finally:
         _TERMINAL_SUCCESS_EXIT_ARMED = False
+        _TERMINAL_SUCCESS_COMMAND = ""
     raise AssertionError("terminal success must exit without interpreter teardown")
 
 
