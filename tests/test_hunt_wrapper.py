@@ -3377,6 +3377,92 @@ os.chmod(path, 0o600)
                 self.assertFalse(harness.receipt.exists())
                 self.assertEqual(harness.ledger.read_bytes(), b"sealed-ledger\n")
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "FIFO open behavior requires Linux")
+    def test_hash_file_regular_to_fifo_races_fail_bounded_before_final_publication(self) -> None:
+        targets = {
+            "p4-bind-attestation": "p3-v3.attestation.json",
+            "p3-local-identity": "p3-v3.local.identity.json",
+        }
+        for label, suffix in targets.items():
+            with self.subTest(label=label), tempfile.TemporaryDirectory(prefix=f"hunt-hash-file-fifo-{label}-") as temporary:
+                harness = SyntheticHunt(Path(temporary))
+                marker = harness.root / "hash-file-open.ready"
+                release = harness.root / "hash-file-open.release"
+                wrapper = harness.prefilter / "hunt.sh"
+                source = wrapper.read_text()
+                hash_start = source.index("hash_file() {")
+                hash_end = source.index("\n}\n\ncheck_hash() {", hash_start)
+                hash_function = source[hash_start:hash_end]
+                before_match = re.search(
+                    r"(?m)^(?P<indent> *)before = os\.lstat\(path\)$",
+                    hash_function,
+                )
+                self.assertIsNotNone(before_match, "missing generic hash_file lstat boundary")
+                indent = before_match.group("indent")
+                pause = (
+                    f"{before_match.group(0)}\n"
+                    f"{indent}if path.endswith({json.dumps(suffix)}):\n"
+                    f'{indent}    with open({json.dumps(str(marker))}, "x", encoding="ascii") as output: output.write(path)\n'
+                    f"{indent}    import time\n"
+                    f"{indent}    while not os.path.exists({json.dumps(str(release))}): time.sleep(0.01)"
+                )
+                hash_function = (
+                    hash_function[:before_match.start()]
+                    + pause
+                    + hash_function[before_match.end():]
+                )
+                wrapper.write_text(source[:hash_start] + hash_function + source[hash_end:])
+                wrapper.chmod(0o755)
+
+                command, env = harness.invocation(start="10", count="1")
+                controller = harness.start_ack_controller()
+                process = subprocess.Popen(
+                    command,
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                target = None
+                try:
+                    deadline = time.monotonic() + 30
+                    while not marker.exists() and process.poll() is None and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    if not marker.exists():
+                        stdout, stderr = process.communicate(timeout=5)
+                        self.fail("wrapper never reached the final hash_file open boundary\n" + stdout + stderr)
+                    target = Path(marker.read_text(encoding="ascii"))
+                    self.assertTrue(target.is_file(), f"hash_file target is not a regular file: {target}")
+                    self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+                    os.replace(target, target.with_name(target.name + ".held-regular"))
+                    os.mkfifo(target, 0o600)
+                    target.chmod(0o600)
+                    release.write_text("release\n")
+                    try:
+                        stdout, stderr = process.communicate(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        writer = os.open(target, os.O_WRONLY | os.O_NONBLOCK)
+                        os.close(writer)
+                        stdout, stderr = process.communicate(timeout=8)
+                        self.fail(f"generic hash_file blocked on the swapped {label} FIFO\n" + stdout + stderr)
+                finally:
+                    stop_ack_controller(controller)
+                    if process.poll() is None:
+                        release.write_text("release\n")
+                        if target is not None:
+                            try:
+                                writer = os.open(target, os.O_WRONLY | os.O_NONBLOCK)
+                            except OSError:
+                                writer = -1
+                            if writer >= 0:
+                                os.close(writer)
+                        process.terminate()
+                        process.communicate(timeout=8)
+                self.assertEqual(process.returncode, 2, stdout + stderr)
+                self.assertNotIn("Traceback", stderr)
+                self.assertFalse(harness.receipt.exists())
+                self.assertEqual(harness.ledger.read_bytes(), b"sealed-ledger\n")
+
     def test_final_receipt_rejects_atomic_postrun_replacement_after_shell_precheck(self) -> None:
         with tempfile.TemporaryDirectory(prefix="hunt-postrun-final-swap-") as temporary:
             harness = SyntheticHunt(Path(temporary))
@@ -4372,6 +4458,31 @@ class HuntStaticContractTests(unittest.TestCase):
                     self.assertIn("stat.S_ISREG(info.st_mode)", code)
                 else:
                     self.assertIn("stat.S_ISREG(opened.st_mode)", before_read)
+
+    def test_generic_hash_file_is_nonblocking_and_rebinds_regular_metadata(self) -> None:
+        hash_start = self.source.index("hash_file() {")
+        hash_end = self.source.index("\n}\n\ncheck_hash() {", hash_start)
+        hash_function = self.source[hash_start:hash_end]
+        for required in (
+            "O_CLOEXEC",
+            "O_NONBLOCK",
+            "O_NOFOLLOW",
+            "except OSError:",
+        ):
+            with self.subTest(required=required):
+                self.assertIn(required, hash_function)
+        opened = hash_function.index("opened = os.fstat(descriptor)")
+        first_read = hash_function.index("os.read(descriptor", opened)
+        self.assertIn("stat.S_ISREG(opened.st_mode)", hash_function[opened:first_read])
+        for field in ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns"):
+            with self.subTest(field=field):
+                self.assertIn(field, hash_function)
+        self.assertGreaterEqual(hash_function.count("signature("), 6)
+        self.assertLess(hash_function.index("os.lstat(path)"), hash_function.index("os.open(path"))
+        self.assertLess(hash_function.index("os.fstat(descriptor)"), first_read)
+        self.assertGreater(hash_function.rindex("os.lstat(path)"), first_read)
+        self.assertIn("hashlib.sha256()", hash_function)
+        self.assertIn("digest.hexdigest()", hash_function)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "special-file open behavior requires Linux")
     def test_p4_v3_binder_rejects_special_source_custody_and_identity_files(self) -> None:

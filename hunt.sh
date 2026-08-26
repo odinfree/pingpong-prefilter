@@ -1343,20 +1343,27 @@ hash_file() {
   digest=$("$CORE_PYTHON" -I -c '
 import hashlib, os, stat, sys
 path = sys.argv[1]
-before = os.lstat(path)
-if not stat.S_ISREG(before.st_mode): raise SystemExit(2)
-descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+def signature(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 try:
-    opened = os.fstat(descriptor)
-    if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino): raise SystemExit(2)
-    digest = hashlib.sha256()
-    while True:
-        chunk = os.read(descriptor, 1024 * 1024)
-        if not chunk: break
-        digest.update(chunk)
-finally: os.close(descriptor)
-after = os.lstat(path)
-if (after.st_dev, after.st_ino, after.st_size) != (opened.st_dev, opened.st_ino, opened.st_size): raise SystemExit(2)
+    before = os.lstat(path)
+    if not stat.S_ISREG(before.st_mode): raise SystemExit(2)
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags)
+    try:
+        opened = os.fstat(descriptor)
+        if not stat.S_ISREG(opened.st_mode) or signature(opened) != signature(before): raise SystemExit(2)
+        digest = hashlib.sha256()
+        while True:
+            chunk = os.read(descriptor, 1024 * 1024)
+            if not chunk: break
+            digest.update(chunk)
+        if signature(os.fstat(descriptor)) != signature(opened): raise SystemExit(2)
+    finally: os.close(descriptor)
+    after = os.lstat(path)
+    if not stat.S_ISREG(after.st_mode) or signature(after) != signature(opened): raise SystemExit(2)
+except OSError:
+    raise SystemExit(2)
 print(digest.hexdigest())
 ' "$1")
   case "$digest" in ''|*[!0-9a-f]*) die "failed to hash $1" ;; esac
