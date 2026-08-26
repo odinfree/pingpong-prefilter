@@ -308,12 +308,16 @@ import hashlib, json, os, re, stat, sys
 mode = sys.argv[1] if len(sys.argv) else ""
 if mode == "capture" and len(sys.argv) == 7:
     _, _, receipt_name, expected_sha256, expected_size_text, custody_name, identity_name = sys.argv
-elif mode == "verify" and len(sys.argv) == 6:
-    _, _, receipt_name, expected_sha256, expected_size_text, identity_name = sys.argv
+    expected_identity_signature_text = expected_identity_sha256 = None
+elif mode == "verify" and len(sys.argv) == 8:
+    (_, _, receipt_name, expected_sha256, expected_size_text, identity_name,
+     expected_identity_signature_text, expected_identity_sha256) = sys.argv
     custody_name = None
 else:
     raise SystemExit(2)
 if re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None or re.fullmatch(r"[1-9][0-9]*", expected_size_text) is None:
+    raise SystemExit(2)
+if mode == "verify" and (re.fullmatch(r"(?:0|[1-9][0-9]*)(?::(?:0|[1-9][0-9]*)){7}", expected_identity_signature_text) is None or re.fullmatch(r"[0-9a-f]{64}", expected_identity_sha256) is None):
     raise SystemExit(2)
 expected_size = int(expected_size_text)
 if expected_size <= 0 or expected_size > 1024 * 1024:
@@ -322,6 +326,8 @@ flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
 
 def signature(info):
     return (info.st_dev, info.st_ino, info.st_nlink, stat.S_IMODE(info.st_mode), info.st_uid, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+expected_identity_signature = None if expected_identity_signature_text is None else tuple(int(value) for value in expected_identity_signature_text.split(":"))
 
 def require_regular(info):
     if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600 or info.st_uid != os.geteuid() or info.st_size != expected_size):
@@ -356,20 +362,24 @@ def read_checked(path):
     except OSError:
         raise SystemExit(2)
 
-def read_identity(path):
+def read_identity(path, *, bound_signature=None, bound_sha256=None):
     try:
         before = os.lstat(path)
         descriptor = os.open(path, flags)
         try:
             opened = os.fstat(descriptor)
-            if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or stat.S_IMODE(opened.st_mode) != 0o600 or opened.st_uid != os.geteuid() or opened.st_size <= 0 or opened.st_size > 4096 or signature(before) != signature(opened)):
+            opened_signature = signature(opened)
+            if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or stat.S_IMODE(opened.st_mode) != 0o600 or opened.st_uid != os.geteuid() or opened.st_size <= 0 or opened.st_size > 4096 or signature(before) != opened_signature or (bound_signature is not None and opened_signature != bound_signature)):
                 raise SystemExit(2)
             data = os.pread(descriptor, opened.st_size + 1, 0)
-            if len(data) != opened.st_size or signature(os.fstat(descriptor)) != signature(opened) or signature(os.lstat(path)) != signature(opened):
+            if len(data) != opened.st_size or signature(os.fstat(descriptor)) != opened_signature or signature(os.lstat(path)) != opened_signature:
                 raise SystemExit(2)
         finally:
             os.close(descriptor)
     except OSError:
+        raise SystemExit(2)
+    identity_sha256 = hashlib.sha256(data).hexdigest()
+    if bound_sha256 is not None and identity_sha256 != bound_sha256:
         raise SystemExit(2)
     try:
         document = json.loads(data.decode("ascii"))
@@ -378,7 +388,7 @@ def read_identity(path):
         raise SystemExit(2)
     if data != canonical or type(document) is not dict or set(document) != {"device", "inode", "size", "sha256", "uid", "mode", "mtime_ns", "ctime_ns"}:
         raise SystemExit(2)
-    return document
+    return document, opened_signature, identity_sha256
 
 def unlink_created_path(path, descriptor):
     opened = os.fstat(descriptor)
@@ -397,6 +407,8 @@ if mode == "capture":
     source_info, data = read_checked(receipt_name)
     out_fd = -1
     identity_fd = -1
+    identity_signature = None
+    identity_sha256 = None
     try:
         out_fd = os.open(custody_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0), 0o600)
         os.fchmod(out_fd, 0o600)
@@ -425,6 +437,11 @@ if mode == "capture":
                 raise SystemExit(2)
             identity_view = identity_view[written:]
         os.fsync(identity_fd)
+        identity_info = os.fstat(identity_fd)
+        identity_signature = signature(identity_info)
+        identity_sha256 = hashlib.sha256(identity_data).hexdigest()
+        if (not stat.S_ISREG(identity_info.st_mode) or identity_info.st_nlink != 1 or stat.S_IMODE(identity_info.st_mode) != 0o600 or identity_info.st_uid != os.geteuid() or identity_info.st_size != len(identity_data) or signature(os.lstat(identity_name)) != identity_signature):
+            raise SystemExit(2)
     except BaseException:
         for name, descriptor in ((identity_name, identity_fd), (custody_name, out_fd)):
             if descriptor >= 0:
@@ -441,10 +458,11 @@ if mode == "capture":
         if out_fd >= 0:
             os.close(out_fd)
     read_checked(custody_name)
-    read_identity(identity_name)
+    read_identity(identity_name, bound_signature=identity_signature, bound_sha256=identity_sha256)
+    print(":".join(str(value) for value in identity_signature), identity_sha256)
 else:
     custody_info, _ = read_checked(receipt_name)
-    document = read_identity(identity_name)
+    document, _, _ = read_identity(identity_name, bound_signature=expected_identity_signature, bound_sha256=expected_identity_sha256)
     expected = {"device": custody_info.st_dev, "inode": custody_info.st_ino, "size": custody_info.st_size, "sha256": expected_sha256, "uid": custody_info.st_uid, "mode": stat.S_IMODE(custody_info.st_mode), "mtime_ns": custody_info.st_mtime_ns, "ctime_ns": custody_info.st_ctime_ns}
     if document != expected:
         raise SystemExit(2)
@@ -805,6 +823,8 @@ P4_BIND_AUTH_LINE=
 P4_BIND_ATTESTATION=
 P4_BIND_ATTESTATION_SHA256=
 P3_LOCAL_IDENTITY=
+P3_LOCAL_IDENTITY_FILE_SIGNATURE=
+P3_LOCAL_IDENTITY_SHA256=
 
 STATE_CODE='
 import hashlib, json, os, stat, sys
@@ -2468,7 +2488,15 @@ if [ "$QUALIFY_ONLY" -eq 0 ]; then
   P4_PROVIDER_INSTANCE="$PROVIDER:$INSTANCE"
   P3_LOCAL_RECEIPT="$W/p3-v3.receipt.json"
   P3_LOCAL_IDENTITY="$W/p3-v3.local.identity.json"
-  "$CORE_PYTHON" -I -c "$P4_P3_RECEIPT_BIND_CODE" capture "$P3_RECEIPT" "$P3_RECEIPT_EXPECTED_SHA256" "$P3_RECEIPT_EXPECTED_SIZE" "$P3_LOCAL_RECEIPT" "$P3_LOCAL_IDENTITY" || die "P3 transferred receipt failed local inode custody capture"
+  P3_LOCAL_IDENTITY_BINDING=$("$CORE_PYTHON" -I -c "$P4_P3_RECEIPT_BIND_CODE" capture "$P3_RECEIPT" "$P3_RECEIPT_EXPECTED_SHA256" "$P3_RECEIPT_EXPECTED_SIZE" "$P3_LOCAL_RECEIPT" "$P3_LOCAL_IDENTITY") || die "P3 transferred receipt failed local inode custody capture"
+  P3_LOCAL_IDENTITY_FILE_SIGNATURE=${P3_LOCAL_IDENTITY_BINDING%% *}
+  P3_LOCAL_IDENTITY_SHA256=${P3_LOCAL_IDENTITY_BINDING#* }
+  case "$P3_LOCAL_IDENTITY_FILE_SIGNATURE" in ''|*[!0-9:]*) die "P3 local identity capture returned a noncanonical metadata signature" ;; esac
+  identity_signature_colons=${P3_LOCAL_IDENTITY_FILE_SIGNATURE//[^:]/}
+  [ "${#identity_signature_colons}" -eq 7 ] || die "P3 local identity capture returned the wrong metadata field count"
+  case "$P3_LOCAL_IDENTITY_SHA256" in ''|*[!0-9a-f]*) die "P3 local identity capture returned a noncanonical SHA-256" ;; esac
+  [ "${#P3_LOCAL_IDENTITY_SHA256}" -eq 64 ] || die "P3 local identity capture returned a noncanonical SHA-256"
+  [ "$P3_LOCAL_IDENTITY_BINDING" = "$P3_LOCAL_IDENTITY_FILE_SIGNATURE $P3_LOCAL_IDENTITY_SHA256" ] || die "P3 local identity capture returned trailing evidence"
   P3_FD_RUNNER="$SCRIPT_DIR/tools/q1263_fd_runner.py"
   [ -f "$P3_FD_RUNNER" ] && [ ! -L "$P3_FD_RUNNER" ] || die "P3 v3 descriptor runner entry is unavailable"
   [ "$RECEIPT_AUTH_MEMFD_FD" = 196 ] || die "P3 v3 authenticated-output memfd is unavailable"
@@ -2494,9 +2522,9 @@ if [ "$QUALIFY_ONLY" -eq 0 ]; then
   P3_PROVIDER=$P3_PROVIDER_INSTANCE
   P3_INSTANCE=$P3_PROVIDER_INSTANCE
   P3_RECEIPT_SHA256=$P3_RECEIPT_EXPECTED_SHA256
-  "$CORE_PYTHON" -I -c "$P4_P3_RECEIPT_BIND_CODE" verify "$P3_LOCAL_RECEIPT" "$P3_RECEIPT_EXPECTED_SHA256" "$P3_RECEIPT_EXPECTED_SIZE" "$P3_LOCAL_IDENTITY" || die "P3 local receipt custody drifted after attestation capture"
+  "$CORE_PYTHON" -I -c "$P4_P3_RECEIPT_BIND_CODE" verify "$P3_LOCAL_RECEIPT" "$P3_RECEIPT_EXPECTED_SHA256" "$P3_RECEIPT_EXPECTED_SIZE" "$P3_LOCAL_IDENTITY" "$P3_LOCAL_IDENTITY_FILE_SIGNATURE" "$P3_LOCAL_IDENTITY_SHA256" || die "P3 local receipt custody drifted after attestation capture"
   verify_p3_v3_local_binding() {
-    "$CORE_PYTHON" -I -c "$P4_P3_RECEIPT_BIND_CODE" verify "$P3_LOCAL_RECEIPT" "$P3_RECEIPT_EXPECTED_SHA256" "$P3_RECEIPT_EXPECTED_SIZE" "$P3_LOCAL_IDENTITY" || die "P3 local receipt custody drifted at $1"
+    "$CORE_PYTHON" -I -c "$P4_P3_RECEIPT_BIND_CODE" verify "$P3_LOCAL_RECEIPT" "$P3_RECEIPT_EXPECTED_SHA256" "$P3_RECEIPT_EXPECTED_SIZE" "$P3_LOCAL_IDENTITY" "$P3_LOCAL_IDENTITY_FILE_SIGNATURE" "$P3_LOCAL_IDENTITY_SHA256" || die "P3 local receipt custody drifted at $1"
     [ "$(hash_file "$P4_BIND_ATTESTATION")" = "$P4_BIND_ATTESTATION_SHA256" ] || die "P3 v3 attestation hash drifted at $1"
     run_tracked "$W/$1.out" "$W/$1.err" - "${EXACT_ENV[@]}" "$CORE_PYTHON" -I -c "$P4_BIND_ATTESTATION_CODE" \
       verify "$P4_BIND_ATTESTATION" - "$P4_BIND_ATTESTATION_SHA256" "$P3_RECEIPT_EXPECTED_SHA256" "$P3_RECEIPT_EXPECTED_SIZE" f961e0f0efb513644334a031163a6ba7c32ff5bd6bd14b7e47e3ac519a33fb04 "$P4_PROVIDER_INSTANCE" "$HOST_MACHINE_ID_SHA256" "$HOST_FINGERPRINT_SHA256" || die "P3 v3 attestation verification failed at $1"
@@ -4260,9 +4288,9 @@ if [ "$QUALIFY_ONLY" -eq 0 ]; then
   [ "$FINAL_CPU256_IDENTITY:$FINAL_GPU256_IDENTITY" = "$CPU256_SIZE $CPU256_SHA256:$GPU256_SIZE $GPU256_SHA256" ] || die "fresh P4 256-row parity evidence drifted before final receipt publication"
   [ "$FINAL_CPU256_IDENTITY:$FINAL_GPU256_IDENTITY" = "$P3_PARITY_ROWS_SIZE $P3_CPU_ROWS_SHA256:$P3_PARITY_ROWS_SIZE $P3_GPU_ROWS_SHA256" ] || die "fresh P4 256-row parity evidence drifted from the P3 v3 attestation before final receipt publication"
   P3_FINAL_IDENTITY_NAME="$P3_LOCAL_IDENTITY"
-  P3_FINAL_IDENTITY_BINDING=$(hash_file "$P3_FINAL_IDENTITY_NAME" signature-and-sha256)
-  P3_FINAL_IDENTITY_FILE_SIGNATURE=${P3_FINAL_IDENTITY_BINDING%% *}
-  P3_FINAL_IDENTITY_SHA256=${P3_FINAL_IDENTITY_BINDING#* }
+  P3_FINAL_IDENTITY_FILE_SIGNATURE=$P3_LOCAL_IDENTITY_FILE_SIGNATURE
+  P3_FINAL_IDENTITY_SHA256=$P3_LOCAL_IDENTITY_SHA256
+  [ "$(hash_file "$P3_FINAL_IDENTITY_NAME" signature-and-sha256)" = "$P3_FINAL_IDENTITY_FILE_SIGNATURE $P3_FINAL_IDENTITY_SHA256" ] || die "P3 local receipt custody drifted before final receipt publication"
   P4_BIND_ATTESTATION_FINAL_BINDING=$(hash_file "$P4_BIND_ATTESTATION" signature-and-sha256)
   P4_BIND_ATTESTATION_FILE_SIGNATURE=${P4_BIND_ATTESTATION_FINAL_BINDING%% *}
   [ "${P4_BIND_ATTESTATION_FINAL_BINDING#* }" = "$P4_BIND_ATTESTATION_SHA256" ] || die "P3 v3 attestation hash drifted before final receipt publication"

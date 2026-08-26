@@ -4389,6 +4389,64 @@ os.execv({real_python!r}, [{real_python!r}, *args])
                 self.assertFalse(harness.receipt.exists())
                 self.assertEqual(harness.ledger.read_bytes(), b"sealed-ledger\n")
 
+    def assert_p3_local_custody_double_swap_is_rejected(
+        self, *, boundary: str, inject_after_boundary: bool, label: str
+    ) -> None:
+        mutator_source = """import hashlib,json,os,stat,sys
+receipt,identity,marker=sys.argv[1:]
+old=os.lstat(receipt)
+payload=open(receipt,"rb").read()
+stage=receipt+".same-bytes-new-inode"
+with open(stage,"xb") as output:
+    os.fchmod(output.fileno(),0o600); output.write(payload); output.flush(); os.fsync(output.fileno())
+os.replace(stage,receipt)
+new=os.lstat(receipt)
+document={"device":new.st_dev,"inode":new.st_ino,"size":new.st_size,"sha256":hashlib.sha256(payload).hexdigest(),"uid":new.st_uid,"mode":stat.S_IMODE(new.st_mode),"mtime_ns":new.st_mtime_ns,"ctime_ns":new.st_ctime_ns}
+identity_stage=identity+".self-consistent-new-inode"
+with open(identity_stage,"x",encoding="ascii",newline="\\n") as output:
+    os.fchmod(output.fileno(),0o600); json.dump(document,output,sort_keys=True,separators=(",",":"),ensure_ascii=True,allow_nan=False); output.write("\\n"); output.flush(); os.fsync(output.fileno())
+os.replace(identity_stage,identity)
+with open(marker,"x",encoding="ascii") as output: output.write(f"{old.st_ino} {new.st_ino}\\n")
+"""
+        with tempfile.TemporaryDirectory(prefix=f"hunt-p3-double-swap-{label}-") as temporary:
+            harness = SyntheticHunt(Path(temporary))
+            mutator = harness.root / "double-swap.py"
+            mutator.write_text(mutator_source)
+            marker = harness.root / "double-swap.inodes"
+            mutation = (
+                '  "$CORE_PYTHON" -I '
+                + json.dumps(str(mutator))
+                + ' "$P3_LOCAL_RECEIPT" "$P3_LOCAL_IDENTITY" '
+                + json.dumps(str(marker))
+                + "\n"
+            )
+            replacement = boundary + mutation if inject_after_boundary else mutation + boundary
+            harness.replace_wrapper_once(boundary, replacement)
+            result = harness.run(start="10", count="1")
+            self.assertTrue(marker.exists(), result.stdout + result.stderr)
+            old_inode, new_inode = marker.read_text().split()
+            self.assertNotEqual(old_inode, new_inode)
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("P3 local receipt custody drifted", result.stderr)
+            self.assertFalse(harness.receipt.exists())
+            self.assertEqual(harness.ledger.read_bytes(), b"sealed-ledger\n")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "sealed P4 receipt consumer requires Linux")
+    def test_early_p3_local_custody_double_swap_is_rejected(self) -> None:
+        self.assert_p3_local_custody_double_swap_is_rejected(
+            boundary="  verify_p3_v3_local_binding() {\n",
+            inject_after_boundary=False,
+            label="early",
+        )
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "sealed P4 receipt consumer requires Linux")
+    def test_final_p3_local_custody_double_swap_is_rejected(self) -> None:
+        self.assert_p3_local_custody_double_swap_is_rejected(
+            boundary="  verify_p3_v3_local_binding p3-final-verify\n",
+            inject_after_boundary=True,
+            label="final",
+        )
+
     def test_full_p4_publication_ignores_removed_transferred_receipt_after_custody(self) -> None:
         with tempfile.TemporaryDirectory(prefix="hunt-final-p3-transferred-gone-") as temporary:
             harness = SyntheticHunt(Path(temporary))
@@ -4436,6 +4494,8 @@ class HuntStaticContractTests(unittest.TestCase):
             "P4_BIND_ATTESTATION=",
             "P4_BIND_ATTESTATION_SHA256=",
             "P3_LOCAL_IDENTITY=",
+            "P3_LOCAL_IDENTITY_FILE_SIGNATURE=",
+            "P3_LOCAL_IDENTITY_SHA256=",
             "P4_P3_RECEIPT_BIND_CODE=",
             "capture_p4_bind_auth_output()",
             "verify_p3_v3_local_binding()",
@@ -4461,6 +4521,31 @@ class HuntStaticContractTests(unittest.TestCase):
         self.assertNotRegex(
             self.source,
             r"(?:RECEIPT_AUTH_LINE|RECEIPT_ID_READY|RECEIPT_PUBLISHED)=.*P4_BIND_ATTESTATION",
+        )
+        initial_identity_binding = binding_route.index(
+            'P3_LOCAL_IDENTITY_BINDING=$("$CORE_PYTHON" -I -c "$P4_P3_RECEIPT_BIND_CODE" capture'
+        )
+        runner_consumer = binding_route.index(
+            '"$P3_FD_RUNNER" "$P3_FD_RUNNER_SHA256" p4-consume-p3'
+        )
+        self.assertLess(initial_identity_binding, runner_consumer)
+        self.assertEqual(
+            binding_route.count(
+                '"$P3_LOCAL_IDENTITY" "$P3_LOCAL_IDENTITY_FILE_SIGNATURE" "$P3_LOCAL_IDENTITY_SHA256"'
+            ),
+            2,
+        )
+        self.assertIn(
+            "P3_FINAL_IDENTITY_FILE_SIGNATURE=$P3_LOCAL_IDENTITY_FILE_SIGNATURE",
+            self.source,
+        )
+        self.assertIn(
+            "P3_FINAL_IDENTITY_SHA256=$P3_LOCAL_IDENTITY_SHA256",
+            self.source,
+        )
+        self.assertNotIn(
+            'P3_FINAL_IDENTITY_BINDING=$(hash_file "$P3_FINAL_IDENTITY_NAME" signature-and-sha256)',
+            self.source,
         )
         final_p3_start = self.source.index(
             "    p3_data = read_bound(p[\"p3_custody_path\"]",
@@ -4529,6 +4614,25 @@ class HuntStaticContractTests(unittest.TestCase):
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
             self.assertEqual(captured.returncode, 0, captured.stdout + captured.stderr)
+            identity_info = identity.stat()
+            identity_signature = ":".join(
+                str(value)
+                for value in (
+                    identity_info.st_dev,
+                    identity_info.st_ino,
+                    identity_info.st_nlink,
+                    stat.S_IMODE(identity_info.st_mode),
+                    identity_info.st_uid,
+                    identity_info.st_size,
+                    identity_info.st_mtime_ns,
+                    identity_info.st_ctime_ns,
+                )
+            )
+            identity_sha256 = hashlib.sha256(identity.read_bytes()).hexdigest()
+            self.assertEqual(
+                captured.stdout,
+                f"{identity_signature} {identity_sha256}\n",
+            )
             self.assertEqual(custody.read_bytes(), payload)
             self.assertEqual(stat.S_IMODE(custody.stat().st_mode), 0o600)
             self.assertEqual(stat.S_IMODE(identity.stat().st_mode), 0o600)
@@ -4539,11 +4643,52 @@ class HuntStaticContractTests(unittest.TestCase):
             verified = subprocess.run(
                 [
                     sys.executable, "-I", "-c", bind_code, "verify", str(custody),
-                    digest, str(len(payload)), str(identity),
+                    digest, str(len(payload)), str(identity), identity_signature,
+                    identity_sha256,
                 ],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
             self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
+
+            custody_payload = custody.read_bytes()
+            custody_stage = directory / "p3-v3.same-bytes-new-inode.json"
+            custody_stage.write_bytes(custody_payload)
+            custody_stage.chmod(0o600)
+            os.replace(custody_stage, custody)
+            custody_info = custody.stat()
+            replacement_identity = {
+                "device": custody_info.st_dev,
+                "inode": custody_info.st_ino,
+                "size": custody_info.st_size,
+                "sha256": digest,
+                "uid": custody_info.st_uid,
+                "mode": stat.S_IMODE(custody_info.st_mode),
+                "mtime_ns": custody_info.st_mtime_ns,
+                "ctime_ns": custody_info.st_ctime_ns,
+            }
+            identity_stage = directory / "p3.local.self-consistent-new-inode.json"
+            identity_stage.write_text(
+                json.dumps(
+                    replacement_identity,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=True,
+                    allow_nan=False,
+                )
+                + "\n",
+                encoding="ascii",
+            )
+            identity_stage.chmod(0o600)
+            os.replace(identity_stage, identity)
+            rejected = subprocess.run(
+                [
+                    sys.executable, "-I", "-c", bind_code, "verify", str(custody),
+                    digest, str(len(payload)), str(identity), identity_signature,
+                    identity_sha256,
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            self.assertEqual(rejected.returncode, 2, rejected.stdout + rejected.stderr)
 
     def test_p4_v3_custody_cleanup_preserves_a_replaced_owned_path(self) -> None:
         match = re.search(
@@ -4722,10 +4867,12 @@ class HuntStaticContractTests(unittest.TestCase):
                 timeout=5,
             )
             self.assertEqual(captured.returncode, 0, captured.stdout + captured.stderr)
+            identity_signature, identity_sha256 = captured.stdout.strip().split()
             verified = subprocess.run(
                 [
                     sys.executable, "-I", "-c", bind_code, "verify", str(custody),
-                    digest, str(len(payload)), str(identity),
+                    digest, str(len(payload)), str(identity), identity_signature,
+                    identity_sha256,
                 ],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -4758,13 +4905,15 @@ class HuntStaticContractTests(unittest.TestCase):
                                 rejected_custody = rejected_identity = None
                                 command = [
                                     sys.executable, "-I", "-c", bind_code, "verify", str(special),
-                                    digest, str(len(payload)), str(identity),
+                                    digest, str(len(payload)), str(identity), identity_signature,
+                                    identity_sha256,
                                 ]
                             else:
                                 rejected_custody = rejected_identity = None
                                 command = [
                                     sys.executable, "-I", "-c", bind_code, "verify", str(custody),
-                                    digest, str(len(payload)), str(special),
+                                    digest, str(len(payload)), str(special), identity_signature,
+                                    identity_sha256,
                                 ]
                             try:
                                 rejected = subprocess.run(
