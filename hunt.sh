@@ -553,12 +553,12 @@ except UnicodeDecodeError: raise SystemExit(2)
 if not line or "\r" in line: raise SystemExit(2)
 sys.stdout.write(line)
 '
-P3_FD_RUNNER_SHA256=2a667de4b7f14a097d978e5e1bfc6dd0c9555f30880056ce2829e447bf04521b
+P3_FD_RUNNER_SHA256=00c7a31c1ba509a36c752ef5f1af1a73ffde3bdb9ea9355d2b16cae152fd1b4f
 P3_RUNNER_BOOTSTRAP_CODE='
 import fcntl, hashlib, os, stat, sys
 source, expected_sha256, *arguments = sys.argv[1:]
 if not os.path.isabs(source) or len(expected_sha256) != 64 or any(character not in "0123456789abcdef" for character in expected_sha256): raise SystemExit(78)
-flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
 before = os.lstat(source)
 source_fd = os.open(source, flags)
 sealed_fd = -1

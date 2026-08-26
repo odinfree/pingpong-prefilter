@@ -738,7 +738,12 @@ class FrozenFile:
     ) -> "FrozenFile":
         if not _is_sha256(expected_sha256):
             raise CustodyError("expected SHA-256 must be a lowercase digest")
-        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
         try:
             descriptor = os.open(os.fspath(path), flags)
         except OSError as error:

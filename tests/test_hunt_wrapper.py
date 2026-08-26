@@ -6282,6 +6282,40 @@ class HuntStaticContractTests(unittest.TestCase):
                     process.kill()
                     process.wait(timeout=5)
 
+    def test_runner_bootstrap_source_open_is_nonblocking_and_precedes_reads(self) -> None:
+        match = re.search(
+            r"P3_RUNNER_BOOTSTRAP_CODE='\n(.*?)\n'\n# This checkpoint",
+            self.source,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(match)
+        bootstrap = match.group(1)
+        self.assertIn("O_NONBLOCK", bootstrap)
+        opened = bootstrap.index("opened = os.fstat(source_fd)")
+        first_read = bootstrap.index("os.pread(source_fd", opened)
+        self.assertIn("stat.S_ISREG(opened.st_mode)", bootstrap[opened:first_read])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "FIFO open behavior requires Linux")
+    def test_runner_bootstrap_rejects_fifo_without_blocking(self) -> None:
+        match = re.search(
+            r"P3_RUNNER_BOOTSTRAP_CODE='\n(.*?)\n'\n# This checkpoint",
+            self.source,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(match)
+        bootstrap = match.group(1)
+        with tempfile.TemporaryDirectory(prefix="q1263-bootstrap-fifo-") as temporary:
+            fifo = Path(temporary) / "runner.py"
+            os.mkfifo(fifo, 0o600)
+            completed = subprocess.run(
+                [sys.executable, "-I", "-c", bootstrap, str(fifo), "a" * 64],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=3,
+            )
+        self.assertEqual(completed.returncode, 78, completed.stdout + completed.stderr)
+
     def test_live_ops_size_is_single_sourced_into_p3_verification_and_receipts(self) -> None:
         runner_source = (ROOT / "tools/q1263_fd_runner.py").read_text()
         active_sources = {

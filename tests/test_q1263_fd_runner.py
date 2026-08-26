@@ -877,6 +877,48 @@ class CustodyTests(unittest.TestCase):
         with self.assertRaisesRegex(runner.CustodyError, "single-link"):
             runner.FrozenFile.open(self.payload, expected_sha256=self.digest)
 
+    def test_custody_source_open_requests_nonblocking_no_follow_flags(self) -> None:
+        real_open = os.open
+        observed_flags: list[int] = []
+
+        def capture_open(path: os.PathLike[str] | str, flags: int, *args: object) -> int:
+            observed_flags.append(flags)
+            return real_open(path, flags, *args)
+
+        with mock.patch.object(runner.os, "open", side_effect=capture_open):
+            frozen = runner.FrozenFile.open(self.payload, expected_sha256=self.digest)
+        try:
+            self.assertTrue(observed_flags)
+            source_flags = observed_flags[0]
+            self.assertEqual(source_flags & os.O_NONBLOCK, os.O_NONBLOCK)
+            if hasattr(os, "O_NOFOLLOW"):
+                self.assertEqual(source_flags & os.O_NOFOLLOW, os.O_NOFOLLOW)
+        finally:
+            frozen.close()
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "FIFO open behavior requires Linux")
+    def test_custody_source_fifo_is_rejected_without_blocking(self) -> None:
+        fifo = self.root / "payload.fifo"
+        os.mkfifo(fifo, 0o600)
+        code = (
+            "import sys;"
+            f"sys.path.insert(0,{str(ROOT / 'tools')!r});"
+            "import q1263_fd_runner as runner\n"
+            "try:\n"
+            " runner.FrozenFile.open(sys.argv[1],expected_sha256='a'*64)\n"
+            "except runner.CustodyError:\n"
+            " raise SystemExit(0)\n"
+            "raise SystemExit(1)\n"
+        )
+        completed = subprocess.run(
+            [sys.executable, "-I", "-c", code, str(fifo)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=3,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+
     def test_retained_descriptor_resists_path_swap(self) -> None:
         frozen = runner.FrozenFile.open(self.payload, expected_sha256=self.digest)
         try:
