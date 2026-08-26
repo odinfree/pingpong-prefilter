@@ -125,6 +125,7 @@ class SyntheticHunt:
         (self.prefilter / "tests/fixtures").mkdir(parents=True)
         (self.prefilter / "gpu_filter").mkdir(parents=True)
         (self.prefilter / "overlays").mkdir(parents=True)
+        (self.prefilter / "tools").mkdir(parents=True)
         (self.challenge / "target/release").mkdir(parents=True)
         (self.challenge / "src/bin").mkdir(parents=True)
         self.fakebin.mkdir()
@@ -133,9 +134,17 @@ class SyntheticHunt:
         self.rustup_home.mkdir()
         self.progress.mkdir(mode=0o700)
         self.progress.chmod(0o700)
-        self.machine_id.write_text("11111111111111111111111111111111\n")
+        live_machine_id = Path("/etc/machine-id")
+        if sys.platform.startswith("linux") and live_machine_id.is_file():
+            self.machine_id.write_bytes(live_machine_id.read_bytes())
+        else:
+            self.machine_id.write_text("11111111111111111111111111111111\n")
         (self.root / "synthetic-rust-sysroot").mkdir()
         shutil.copy2(HUNT, self.prefilter / "hunt.sh")
+        shutil.copy2(
+            ROOT / "tools/q1263_fd_runner.py",
+            self.prefilter / "tools/q1263_fd_runner.py",
+        )
         shutil.copy2(
             ROOT / "overlays/pingpong_eval_runtime.rs",
             self.prefilter / "overlays/pingpong_eval_runtime.rs",
@@ -229,173 +238,6 @@ fn main() {
             for nonce in sorted(p3_values)
         ).encode("ascii")
         p3_rows_sha = hashlib.sha256(p3_rows).hexdigest()
-        synthetic_sha = "a" * 64
-        p3_machine_id = "22222222222222222222222222222222"
-        p3_hostname = "qualification-host"
-        p3_machine_sha = hashlib.sha256(b"Q1263-machine-id-v1\0" + p3_machine_id.encode("ascii")).hexdigest()
-        p3_hostname_sha = hashlib.sha256(b"Q1263-hostname-v1\0" + p3_hostname.encode("ascii")).hexdigest()
-        p3_host_fingerprint = hashlib.sha256(
-            b"Q1263-physical-host-v1\0" + p3_machine_id.encode("ascii") + b"\0" + p3_hostname.encode("ascii")
-        ).hexdigest()
-        tool_versions = {
-            "rustup": "rustup 1.28.2 (synthetic)",
-            "cargo": "cargo 1.93.0 (synthetic component)",
-            "rustc": "rustc 1.93.0 (synthetic component)\nbinary: rustc\nhost: x86_64-unknown-linux-gnu",
-            "nvcc": "Cuda compilation tools, release 12.8, synthetic",
-            "cuobjdump": "cuobjdump release 12.8, synthetic",
-            "host_compiler": "g++ (synthetic host compiler) 13.2.0",
-            "cc": "cc (synthetic native compiler) 13.2.0",
-            "ar": "GNU ar (synthetic) 2.41",
-            "ld": "GNU ld (synthetic) 2.41",
-        }
-        tool_filenames = {"host_compiler": "g++", **{name: name for name in tool_versions if name != "host_compiler"}}
-        toolchains = {
-            name: {
-                "logical_path": str(self.fakebin / tool_filenames[name]),
-                "resolved_path": str(self.fakebin / tool_filenames[name]),
-                "sha256": synthetic_sha,
-                "version": version,
-            }
-            for name, version in tool_versions.items()
-        }
-        rustc_path = str(self.fakebin / "rustc")
-        cc_path = str(self.fakebin / "cc")
-        cxx_path = str(self.fakebin / "g++")
-        ar_path = str(self.fakebin / "ar")
-        p3_document = {
-            "schema": "pingpong-hunt-p3-receipt-v2",
-            "terminal": "P3_DEVICE_PARITY_QUALIFIED",
-            "decision": "ADMIT_P4",
-            "source_commit": SOURCE_COMMIT,
-            "source_tree": SOURCE_TREE,
-            "source_parent_commit": SOURCE_PARENT_COMMIT,
-            "source_parent_tree": SOURCE_PARENT_TREE,
-            "candidate_nonce": CANDIDATE_NONCE,
-            "authority_namespace": AUTHORITY_NAMESPACE,
-            "prefilter_commit": PREFILTER_COMMIT,
-            "prefilter_tree": PREFILTER_TREE,
-            "provider": "runpod",
-            "instance": "qualification-instance",
-            "authorized_spend_cap_usd": "0",
-            "physical_host": {
-                "method": "q1263-linux-machine-id-hostname-sha256-v1",
-                "gpu_uuid": "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
-                "machine_id_sha256": p3_machine_sha,
-                "hostname_sha256": p3_hostname_sha,
-                "fingerprint_sha256": p3_host_fingerprint,
-            },
-            "geometry": {"rounds_div": 694, "rounds_mul": 693, "qubits": QUBITS},
-            "arithmetic": {"fold_div": 54, "fold_mul": 53, "endpoint_div": 54, "endpoint_mul": 53, "round1": 58, "seed": 66},
-            "ops": {
-                "name": OPS_NAME,
-                "path": str(self.ops),
-                "sha256": SYNTHETIC_OPS_SHA256,
-                "size": OPS_SIZE,
-                "count": 12_550_038,
-            },
-            "checkpoint": {
-                "name": CHECKPOINT_NAME,
-                "path": str(self.checkpoint),
-                "sha256": SYNTHETIC_CHECKPOINT_SHA256,
-                "size": 8_086,
-                "schema": "PPFSCKP2",
-            },
-            "binaries": {
-                "pingpong_filter": {"path": "private-cargo-target/release/pingpong_filter", "sha256": synthetic_sha, "origin": "fresh_private_cargo_build"},
-                "pingpong_gpu": {"path": "private-gpu-build/sm_89/pingpong_gpu", "sha256": synthetic_sha, "origin": "fresh_private_cuda_build", "architecture": "sm_89"},
-            },
-            "runtime_build": {
-                "rust_toolchain": "1.93.0-x86_64-unknown-linux-gnu",
-                "rust_channel": "1.93.0",
-                "rust_toolchain_file_sha256": hashlib.sha256((self.challenge / "rust-toolchain").read_bytes()).hexdigest(),
-                "rustc_sysroot": str(self.root / "synthetic-rust-sysroot"),
-                "rust_host": "x86_64-unknown-linux-gnu",
-                "environment": {
-                    "PATH": "/bin:/usr/bin",
-                    "HOME": "<private-workspace>/home",
-                    "CARGO_HOME": str(self.cargo_home),
-                    "RUSTUP_HOME": str(self.rustup_home),
-                    "CUDA_VISIBLE_DEVICES": "unset",
-                    "NVIDIA_VISIBLE_DEVICES": "unset",
-                    "CUDA_DEVICE_ORDER": "unset",
-                },
-                "core_helpers": {
-                    name: {
-                        "logical_path": logical,
-                        "resolved_path": logical,
-                        "sha256": synthetic_sha,
-                    }
-                    for name, logical in {
-                        "bash": "/bin/bash",
-                        "env": "/usr/bin/env",
-                        "python3": "/usr/bin/python3",
-                        "git": str(self.fakebin / "git"),
-                    }.items()
-                },
-                "toolchains": toolchains,
-                "cargo": {
-                    "cwd": "<private-challenge-source>",
-                    "argv": ["cargo", "build", "--release", "--locked", "--offline", "--manifest-path", "Cargo.toml", "--target-dir", "<private-workspace>/cargo-target", "--bin", "pingpong_filter"],
-                    "environment": {
-                        "RUSTC": rustc_path,
-                        "CC": cc_path,
-                        "CXX": cxx_path,
-                        "AR": ar_path,
-                        "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER": cc_path,
-                        "CARGO_ENCODED_RUSTFLAGS": "--remap-path-prefix=<private-workspace>=/pingpong/private-workspace",
-                    },
-                    "stdout_sha256": synthetic_sha,
-                    "stderr_sha256": synthetic_sha,
-                },
-                "cuda": {
-                    "argv": ["/bin/bash", "--noprofile", "--norc", "<private-prefilter-source>/gpu_filter/build.sh"],
-                    "environment": {"ARCH": "sm_89", "OUT": "<private-workspace>/bin/pingpong_gpu", "HOST_COMPILER": cxx_path, "NVCC_BIN": str(self.fakebin / "nvcc"), "NVCC_EXTRA": "unset", "NVCC_PREPEND_FLAGS": "unset", "NVCC_APPEND_FLAGS": "unset", "NVCC_CCBIN": "unset"},
-                    "stdout_sha256": synthetic_sha,
-                    "stderr_sha256": synthetic_sha,
-                    "sass": {"architecture": "sm_89", "cuobjdump_list_elf_sha256": synthetic_sha},
-                },
-            },
-            "range": None,
-            "screen_performed": False,
-            "screen_is_validator": False,
-            "qualification_is_validator": False,
-            "evidence_classification": "discovery_only_local_diagnostic",
-            "candidate_admission_authority": False,
-            "official_untouched_9024_replay_required": True,
-            "independent_reproduction_required": True,
-            "cpu_canary_sha256": synthetic_sha,
-            "gpu_canary_sha256": synthetic_sha,
-            "parity_population": {
-                "path": "tests/fixtures/7eae186-694-693-p3-nonces-256.txt",
-                "count": 256,
-                "sha256": P3_NONCES_SHA256,
-                "cpu_rows_sha256": p3_rows_sha,
-                "gpu_rows_sha256": p3_rows_sha,
-            },
-            "gpu_qualification": {
-                "device": {"index": 0, "name": "NVIDIA GeForce RTX 4090", "sms": 128, "architecture": "sm_89", "gpu_uuid": "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"},
-                "selftest": "gx_gy_ok",
-                "selftest_stdout_sha256": synthetic_sha,
-                "selftest_stderr_sha256": synthetic_sha,
-                "sass_architecture": "sm_89",
-            },
-            "started_utc": "2026-01-01T00:00:00Z",
-            "finished_utc": "2026-01-01T00:00:01Z",
-            "started_zurich": "2026-01-01T01:00:00+01:00",
-            "finished_zurich": "2026-01-01T01:00:01+01:00",
-            "utc_calendar_date": "2026-01-01",
-            "zurich_calendar_date": "2026-01-01",
-            "utc_calendar_dates": ["2026-01-01"],
-            "zurich_calendar_dates": ["2026-01-01"],
-            "elapsed_seconds": 1,
-            "submit": "CLOSED",
-            "no_submit_ack": "yes",
-            "receipt_publication": "same_directory_create_new",
-        }
-        self.p3_receipt.write_text(
-            json.dumps(p3_document, sort_keys=True, indent=2, allow_nan=False) + "\n"
-        )
-        self.p3_receipt.chmod(0o600)
         cpu_source = f"""#!/usr/bin/env python3
 import hashlib, os, pathlib, stat, struct, sys
 log = pathlib.Path({str(self.log)!r})
@@ -631,112 +473,10 @@ esac
             ],
         )
 
-        challenge_overlay_hashes = {
-            relative: hashlib.sha256((self.challenge / relative).read_bytes()).hexdigest()
-            for relative in (
-                "Cargo.toml",
-                "Cargo.lock",
-                "src/bin/pingpong_filter.rs",
-                "src/bin/pingpong_binding.rs",
-            )
-        }
-        challenge_overlay_hashes.update({
-            "src/bin/eval_circuit.rs": self.eval_runtime_overlay_sha,
-            "src/bin/pingpong_eval_runtime.rs": self.eval_runtime_helper_sha,
-        })
-
-        def snapshot_manifest_sha(
-            kind: str,
-            commit: str,
-            tree: str,
-            archive_path: Path,
-            files: list[tuple[str, Path, str, str]],
-            overlays: dict[str, str],
-            runtime_path_overlay,
-        ) -> str:
-            rows = []
-            for relative, source, mode, provenance in files:
-                data = source.read_bytes()
-                rows.append(
-                    {
-                        "path": relative,
-                        "mode": mode,
-                        "size": len(data),
-                        "sha256": hashlib.sha256(data).hexdigest(),
-                        "provenance": provenance,
-                    }
-                )
-            rows.sort(key=lambda row: row["path"])
-            document = {
-                "schema": "pingpong-private-source-snapshot-v2",
-                "method": "exact-git-tree-plus-authorized-overlays-v2",
-                "kind": kind,
-                "commit": commit,
-                "tree": tree,
-                "archive_sha256": hashlib.sha256(archive_path.read_bytes()).hexdigest(),
-                "overlays": dict(sorted(overlays.items())),
-                "runtime_path_overlay": runtime_path_overlay,
-                "file_count": len(rows),
-                "total_size": sum(row["size"] for row in rows),
-                "files": rows,
-            }
-            payload = (json.dumps(document, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("ascii")
-            return hashlib.sha256(payload).hexdigest()
-
-        challenge_manifest_sha = snapshot_manifest_sha(
-            "challenge",
-            SOURCE_COMMIT,
-            SOURCE_TREE,
-            challenge_archive,
-            [
-                ("Cargo.lock", self.challenge / "Cargo.lock", "0400", "installer-overlay"),
-                ("Cargo.toml", self.challenge / "Cargo.toml", "0400", "installer-overlay"),
-                ("rust-toolchain", self.challenge / "rust-toolchain", "0400", "exact-git-tree"),
-                ("src/bin/pingpong_binding.rs", self.challenge / "src/bin/pingpong_binding.rs", "0400", "installer-overlay"),
-                ("src/bin/pingpong_filter.rs", self.challenge / "src/bin/pingpong_filter.rs", "0400", "installer-overlay"),
-                ("src/bin/eval_circuit.rs", self.synthetic_eval_overlay, "0400", "runtime-path-overlay"),
-                ("src/bin/pingpong_eval_runtime.rs", self.prefilter / "overlays/pingpong_eval_runtime.rs", "0400", "runtime-path-overlay"),
-            ],
-            challenge_overlay_hashes,
-            self.eval_runtime_overlay_document,
+        self.write_p3_v3_receipt(
+            raw_size=len(p3_rows),
+            raw_sha256=p3_rows_sha,
         )
-        prefilter_manifest_sha = snapshot_manifest_sha(
-            "prefilter",
-            PREFILTER_COMMIT,
-            PREFILTER_TREE,
-            prefilter_archive,
-            [
-                ("gpu_filter/build.sh", self.prefilter / "gpu_filter/build.sh", "0500", "exact-git-tree"),
-                ("gpu_filter/pingpong_filter.cu", self.prefilter / "gpu_filter/pingpong_filter.cu", "0400", "exact-git-tree"),
-            ],
-            {},
-            None,
-        )
-        p3_document["runtime_build"]["eval_runtime_overlay"] = {
-            **self.eval_runtime_overlay_document,
-            "identity_sha256": self.eval_runtime_overlay_identity_sha,
-        }
-        p3_document["runtime_build"]["source_snapshots"] = {
-            "method": "exact-git-tree-plus-authorized-overlays-v2",
-            "challenge": {
-                "commit": SOURCE_COMMIT,
-                "tree": SOURCE_TREE,
-                "manifest_sha256": challenge_manifest_sha,
-                "overlays": challenge_overlay_hashes,
-                "runtime_path_overlay": self.eval_runtime_overlay_document,
-            },
-            "prefilter": {
-                "commit": PREFILTER_COMMIT,
-                "tree": PREFILTER_TREE,
-                "manifest_sha256": prefilter_manifest_sha,
-                "overlays": {},
-                "runtime_path_overlay": None,
-            },
-        }
-        self.p3_receipt.write_text(
-            json.dumps(p3_document, sort_keys=True, indent=2, allow_nan=False) + "\n"
-        )
-        self.p3_receipt.chmod(0o600)
 
         git_source = f"""#!/usr/bin/env python3
 import hashlib, pathlib, sys, tarfile
@@ -848,6 +588,79 @@ printf '%s  %s\\n' "$digest" "$path"
         (self.prefilter / "hunt.sh").write_text(wrapper_source)
         (self.prefilter / "hunt.sh").chmod(0o755)
 
+    def write_p3_v3_receipt(self, *, raw_size: int, raw_sha256: str) -> None:
+        """Write an internally coherent canonical v3 qualification receipt."""
+        from dataclasses import replace
+        from tests import test_q1263_fd_runner as runner_contract
+
+        runner_fixture = runner_contract.QualificationTests(methodName="runTest")
+        runner_fixture.setUp()
+        try:
+            runner = runner_contract.runner
+            authority = runner_contract.test_authority()
+            p3_host = runner_contract.host(
+                "a", instance="p3:qualification-instance"
+            )
+            capture = runner.with_expected_capture_receipt(
+                replace(
+                    runner_fixture.sealed_p3_result(),
+                    raw_size=raw_size,
+                    raw_sha256=raw_sha256,
+                )
+            )
+            support = runner_fixture.p3_support(physical_host=p3_host)
+            qualification = runner_contract.gpu()
+            qualification["gpu_uuid"] = p3_host.gpu_uuid
+            control_cpu = support["control_cpu_capture"]
+            control_gpu = support["control_gpu_capture"]
+            support["progress"] = runner.build_p3_progress_document(
+                authority,
+                (
+                    (
+                        "ADMISSION_COMPLETE",
+                        {"budget": support["budget_admission"]},
+                    ),
+                    (
+                        "RUNTIME_QUALIFIED",
+                        {
+                            "runtime_sha256": hashlib.sha256(
+                                runner.canonical_json(support["runtime_evidence"])
+                            ).hexdigest(),
+                            "physical_host": p3_host.document(),
+                            "gpu_qualification": qualification,
+                        },
+                    ),
+                    (
+                        "CONTROL_32_COMPLETE",
+                        {
+                            "cpu_capture_receipt_sha256": control_cpu.receipt_sha256,
+                            "gpu_capture_receipt_sha256": control_gpu.receipt_sha256,
+                            "rows_sha256": control_cpu.raw_sha256,
+                        },
+                    ),
+                    (
+                        "PARITY_256_COMPLETE",
+                        {
+                            "cpu_capture_receipt_sha256": capture.receipt_sha256,
+                            "gpu_capture_receipt_sha256": capture.receipt_sha256,
+                            "rows_sha256": capture.raw_sha256,
+                        },
+                    ),
+                ),
+            )
+            document = runner.make_p3_receipt(
+                authority=authority,
+                cpu_capture=capture,
+                gpu_capture=capture,
+                gpu_qualification=qualification,
+                physical_host=p3_host,
+                **support,
+            )
+            self.p3_receipt.write_bytes(runner.canonical_json(document))
+        finally:
+            runner_fixture.tearDown()
+        self.p3_receipt.chmod(0o600)
+
     def replace_wrapper_once(self, needle: str, replacement: str) -> None:
         """Install an explicit source-only seam in this synthetic wrapper copy."""
         wrapper = self.prefilter / "hunt.sh"
@@ -877,6 +690,9 @@ printf '%s  %s\\n' "$digest" "$path"
                 info.uname = info.gname = ""
                 archive.addfile(info, io.BytesIO(data))
         if update_p3_receipt:
+            receipt = json.loads(self.p3_receipt.read_text())
+            if receipt.get("schema") == "q1263-p3-discovery-receipt-v3":
+                return
             rows = []
             for relative, source, mode in inputs:
                 if not source.is_file():
@@ -905,7 +721,6 @@ printf '%s  %s\\n' "$digest" "$path"
             manifest_sha = hashlib.sha256(
                 (json.dumps(manifest, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("ascii")
             ).hexdigest()
-            receipt = json.loads(self.p3_receipt.read_text())
             receipt["runtime_build"]["source_snapshots"]["prefilter"]["manifest_sha256"] = manifest_sha
             self.p3_receipt.write_text(json.dumps(receipt, sort_keys=True, indent=2, allow_nan=False) + "\n")
             self.p3_receipt.chmod(0o600)
@@ -925,6 +740,7 @@ printf '%s  %s\\n' "$digest" "$path"
         }
         if extra_env:
             env.update(extra_env)
+        p3_receipt_payload = self.p3_receipt.read_bytes()
         command = [
             "bash",
             str(self.prefilter / "hunt.sh"),
@@ -940,6 +756,10 @@ printf '%s  %s\\n' "$digest" "$path"
                 count,
                 "--p3-receipt",
                 str(self.p3_receipt),
+                "--p3-receipt-sha256",
+                hashlib.sha256(p3_receipt_payload).hexdigest(),
+                "--p3-receipt-size",
+                str(len(p3_receipt_payload)),
                 "--progress-dir",
                 str(self.progress),
                 "--rustup", str(self.fakebin / "rustup"),
@@ -1193,6 +1013,8 @@ class HuntArgumentTests(unittest.TestCase):
                     + [
                         "--from", "75477988409344", "--count", "100000000",
                         "--p3-receipt", str(directory / "p3.json"),
+                        "--p3-receipt-sha256", "a" * 64,
+                        "--p3-receipt-size", "1",
                         "--progress-dir", str(directory),
                         "--spend-cap-usd", "25.01",
                     ],
@@ -1223,6 +1045,8 @@ class HuntArgumentTests(unittest.TestCase):
                 "--ops-bin", str(directory / "ops.bin"),
                 "--checkpoint", str(directory / "exact.ckp"),
                 "--p3-receipt", str(directory / "p3.json"),
+                "--p3-receipt-sha256", "a" * 64,
+                "--p3-receipt-size", "1",
                 "--progress-dir", str(directory),
                 "--provider", "runpod", "--instance", "p4-instance",
                 "--spend-cap-usd", "0", "--receipt", str(directory / "receipt.json"),
@@ -1258,6 +1082,8 @@ class HuntArgumentTests(unittest.TestCase):
                 "--checkpoint", str(directory / "exact.ckp"),
                 "--from", "75477988409344", "--count", "100000000",
                 "--p3-receipt", str(directory / "p3.json"),
+                "--p3-receipt-sha256", hashlib.sha256(b"synthetic").hexdigest(),
+                "--p3-receipt-size", str(len(b"synthetic")),
                 "--progress-dir", str(progress),
                 "--rustup", "/usr/bin/true", "--cargo-home", str(directory),
                 "--rustup-home", str(directory), "--nvcc", "/usr/bin/true",
@@ -1659,15 +1485,21 @@ class HuntExecutionTests(unittest.TestCase):
             digest = hashlib.sha256(payload).hexdigest()
             size = str(len(payload))
 
+            def without(option: str) -> list[str]:
+                modified = list(command)
+                index = modified.index(option)
+                del modified[index:index + 2]
+                return modified
+
             missing_sha = subprocess.run(
-                command + ["--p3-receipt-size", size],
+                without("--p3-receipt-sha256"),
                 env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
             self.assertEqual(missing_sha.returncode, 2, missing_sha.stdout + missing_sha.stderr)
             self.assertIn("--p3-receipt-sha256", missing_sha.stderr)
 
             missing_size = subprocess.run(
-                command + ["--p3-receipt-sha256", digest],
+                without("--p3-receipt-size"),
                 env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
             self.assertEqual(missing_size.returncode, 2, missing_size.stdout + missing_size.stderr)
@@ -1678,11 +1510,11 @@ class HuntExecutionTests(unittest.TestCase):
                 ("nonminimal-size", digest, "0" + size),
             ):
                 with self.subTest(label=label):
+                    malformed = list(command)
+                    malformed[malformed.index("--p3-receipt-sha256") + 1] = supplied_sha
+                    malformed[malformed.index("--p3-receipt-size") + 1] = supplied_size
                     result = subprocess.run(
-                        command + [
-                            "--p3-receipt-sha256", supplied_sha,
-                            "--p3-receipt-size", supplied_size,
-                        ],
+                        malformed,
                         env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                     )
                     self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
@@ -1701,25 +1533,74 @@ class HuntExecutionTests(unittest.TestCase):
             )
             self.assertIn("--qualify-only accepts no", rejected_qualify.stderr)
 
+    def test_p4_v3_source_replacement_during_custody_capture_fails_before_screen(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hunt-p3-v3-integrated-race-") as temporary:
+            harness = SyntheticHunt(Path(temporary))
+            ready = harness.root / "custody-copy.ready"
+            release = harness.root / "custody-copy.release"
+            pause = (
+                "        os.fsync(out_fd)\n"
+                f"        open({json.dumps(str(ready))}, \"x\").close()\n"
+                "        import time\n"
+                f"        while not os.path.exists({json.dumps(str(release))}): time.sleep(0.01)\n"
+            )
+            harness.replace_wrapper_once("        os.fsync(out_fd)\n", pause)
+            command, env = harness.invocation(start="10", count="1")
+            process = subprocess.Popen(
+                command,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 15
+                while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                if not ready.exists():
+                    stdout, stderr = process.communicate(timeout=5)
+                    self.assertTrue(
+                        ready.exists(),
+                        "wrapper never entered P4 custody-copy race window\n" + stdout + stderr,
+                    )
+                payload = harness.p3_receipt.read_bytes()
+                replacement = harness.root / "same-bytes-new-inode.json"
+                replacement.write_bytes(payload)
+                replacement.chmod(0o600)
+                os.replace(replacement, harness.p3_receipt)
+                release.write_text("release\n")
+                stdout, stderr = process.communicate(timeout=15)
+            finally:
+                if process.poll() is None:
+                    release.write_text("release\n")
+                    process.kill()
+                    process.communicate(timeout=5)
+            self.assertEqual(process.returncode, 2, stdout + stderr)
+            self.assertIn("failed local inode custody capture", stderr)
+            calls = harness.log.read_text().splitlines() if harness.log.exists() else []
+            self.assertFalse(any(line.startswith("GPU ") and " --screen" in line for line in calls))
+            self.assertFalse(harness.receipt.exists())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "sealed P4 receipt consumer requires Linux")
     def test_p3_receipt_rejects_unknown_noncanonical_and_nested_binding_drift(self) -> None:
         mutations = {
             "unknown_key": lambda document: document.__setitem__("unexpected", True),
-            "bool_count": lambda document: document["parity_population"].__setitem__("count", True),
-            "device_arch": lambda document: document["gpu_qualification"]["device"].__setitem__("architecture", "sm_80"),
-            "sass_arch": lambda document: document["runtime_build"]["cuda"]["sass"].__setitem__("architecture", "sm_80"),
-            "tool_sha": lambda document: document["runtime_build"]["toolchains"]["rustc"].__setitem__("sha256", "bad"),
+            "bool_count": lambda document: document["parity"]["population"].__setitem__("count", True),
+            "device_arch": lambda document: document["gpu_qualification"].__setitem__("architecture", "sm_80"),
+            "sass_arch": lambda document: document["runtime"].__setitem__("sass_architectures", ["sm_80"]),
+            "binary_sha": lambda document: document["runtime"]["binaries"]["cpu"].__setitem__("sha256", "bad"),
             "decision": lambda document: document.__setitem__("decision", "HOLD"),
-            "validator_claim": lambda document: document.__setitem__("qualification_is_validator", True),
-            "canary_disagreement": lambda document: document.__setitem__("gpu_canary_sha256", "b" * 64),
-            "same_p4_instance": lambda document: document.__setitem__("instance", "test-instance"),
-            "p3_overspend": lambda document: document.__setitem__("authorized_spend_cap_usd", "5.01"),
-            "nonexact_gpu_name": lambda document: document["gpu_qualification"]["device"].__setitem__("name", "NVIDIA GeForce RTX 4090 Ti"),
-            "wrong_sm_count": lambda document: document["gpu_qualification"]["device"].__setitem__("sms", 127),
-            "utc_reverse_chronology": lambda document: document.__setitem__("finished_utc", "2025-12-31T23:59:59Z"),
-            "zurich_offset_drift": lambda document: document.__setitem__("finished_zurich", "2026-01-01T01:00:01+02:00"),
-            "calendar_array_drift": lambda document: document.__setitem__("utc_calendar_dates", ["2025-12-31"]),
-            "elapsed_drift": lambda document: document.__setitem__("elapsed_seconds", 2),
-            "source_snapshot_drift": lambda document: document["runtime_build"]["source_snapshots"]["challenge"].__setitem__("manifest_sha256", "b" * 64),
+            "validator_claim": lambda document: document.__setitem__("is_validator", True),
+            "control_disagreement": lambda document: document["control"]["gpu_capture"]["raw"].__setitem__("sha256", "b" * 64),
+            "same_p4_instance": lambda document: document["physical_host"].__setitem__("provider_instance", "runpod:test-instance"),
+            "p3_overspend": lambda document: document["budget"].__setitem__("spent_usd", "500"),
+            "nonexact_gpu_name": lambda document: document["gpu_qualification"].__setitem__("name", "NVIDIA GeForce RTX 4090 Ti"),
+            "wrong_sm_count": lambda document: document["gpu_qualification"].__setitem__("sms", 127),
+            "deadline_before_now": lambda document: document["budget"].__setitem__("deadline_epoch", 999),
+            "zurich_timezone_drift": lambda document: document["budget"].__setitem__("calendar_timezone", "UTC"),
+            "calendar_date_drift": lambda document: document["budget"].__setitem__("calendar_date", "1970-01-02"),
+            "effective_end_drift": lambda document: document["budget"].__setitem__("effective_end_epoch", 1199),
+            "authority_source_drift": lambda document: document["authority"]["source"].__setitem__("commit", "b" * 40),
             "physical_host_unknown": lambda document: document["physical_host"].__setitem__("unreviewed", True),
         }
         for label, mutate in mutations.items():
@@ -1727,12 +1608,15 @@ class HuntExecutionTests(unittest.TestCase):
                 harness = SyntheticHunt(Path(temporary))
                 document = json.loads(harness.p3_receipt.read_text())
                 mutate(document)
-                harness.p3_receipt.write_text(json.dumps(document, sort_keys=True, indent=2) + "\n")
+                harness.p3_receipt.write_bytes(
+                    (json.dumps(document, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode("ascii")
+                )
                 harness.p3_receipt.chmod(0o600)
                 result = harness.run(start="10", count="1")
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-                self.assertIn("strict qualification", result.stderr)
-                self.assertFalse(harness.log.exists())
+                self.assertIn("HARD_NACK_P4_P3_BIND", result.stderr)
+                calls = harness.log.read_text().splitlines() if harness.log.exists() else []
+                self.assertFalse(any(line.startswith("GPU ") and " --screen" in line for line in calls))
                 self.assertFalse(harness.receipt.exists())
 
         with tempfile.TemporaryDirectory(prefix="hunt-p3-canonical-red-") as temporary:
@@ -1742,31 +1626,35 @@ class HuntExecutionTests(unittest.TestCase):
             harness.p3_receipt.chmod(0o600)
             result = harness.run(start="10", count="1")
             self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-            self.assertIn("strict qualification", result.stderr)
+            self.assertIn("HARD_NACK_P4_P3_BIND", result.stderr)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "sealed P4 receipt consumer requires Linux")
     def test_different_labels_cannot_reuse_the_same_physical_p3_host(self) -> None:
         with tempfile.TemporaryDirectory(prefix="hunt-p3-same-physical-") as temporary:
             harness = SyntheticHunt(Path(temporary))
-            document = json.loads(harness.p3_receipt.read_text())
+            from tests import test_q1263_fd_runner as runner_contract
+
             machine_id = harness.machine_id.read_text().strip().lower()
             hostname = os.uname().nodename
-            current = {
-                "method": "q1263-linux-machine-id-hostname-sha256-v1",
-                "gpu_uuid": "GPU-11111111-2222-3333-4444-555555555555",
-                "machine_id_sha256": hashlib.sha256(b"Q1263-machine-id-v1\0" + machine_id.encode("ascii")).hexdigest(),
-                "hostname_sha256": hashlib.sha256(b"Q1263-hostname-v1\0" + hostname.encode("ascii")).hexdigest(),
-                "fingerprint_sha256": hashlib.sha256(b"Q1263-physical-host-v1\0" + machine_id.encode("ascii") + b"\0" + hostname.encode("ascii")).hexdigest(),
-            }
-            document["provider"] = "vast"
-            document["instance"] = "spoofed-different-p3-label"
-            document["physical_host"] = current
-            document["gpu_qualification"]["device"]["gpu_uuid"] = current["gpu_uuid"]
-            harness.p3_receipt.write_text(json.dumps(document, sort_keys=True, indent=2) + "\n")
+            current = runner_contract.runner.PhysicalHost(
+                provider_instance="vast:spoofed-different-p3-label",
+                gpu_uuid="GPU-11111111-2222-3333-4444-555555555555",
+                machine_id_sha256=hashlib.sha256(b"Q1263-machine-id-v1\0" + machine_id.encode("ascii")).hexdigest(),
+                host_fingerprint_sha256=hashlib.sha256(b"Q1263-physical-host-v1\0" + machine_id.encode("ascii") + b"\0" + hostname.encode("ascii")).hexdigest(),
+            )
+            fixture = runner_contract.QualificationTests(methodName="runTest")
+            fixture.setUp()
+            try:
+                document = fixture.valid_p3_receipt(current)
+                harness.p3_receipt.write_bytes(runner_contract.runner.canonical_json(document))
+            finally:
+                fixture.tearDown()
             harness.p3_receipt.chmod(0o600)
             result = harness.run(start="10", count="1")
             self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-            self.assertIn("strict qualification", result.stderr)
-            self.assertFalse(harness.log.exists())
+            self.assertIn("HARD_NACK_P4_P3_BIND", result.stderr)
+            calls = harness.log.read_text().splitlines() if harness.log.exists() else []
+            self.assertFalse(any(line.startswith("GPU ") and " --screen" in line for line in calls))
             self.assertFalse(harness.receipt.exists())
 
     def test_machine_identity_requires_canonical_nonplaceholder_bytes(self) -> None:
@@ -1786,14 +1674,11 @@ class HuntExecutionTests(unittest.TestCase):
                 self.assertFalse(harness.log.exists())
                 self.assertFalse(harness.receipt.exists())
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "sealed P4 receipt consumer requires Linux")
     def test_p4_repeats_256_parity_and_rejects_a_valid_but_nonmatching_p3_hash(self) -> None:
         with tempfile.TemporaryDirectory(prefix="hunt-p3-parity-replay-red-") as temporary:
             harness = SyntheticHunt(Path(temporary))
-            document = json.loads(harness.p3_receipt.read_text())
-            document["parity_population"]["cpu_rows_sha256"] = "b" * 64
-            document["parity_population"]["gpu_rows_sha256"] = "b" * 64
-            harness.p3_receipt.write_text(json.dumps(document, sort_keys=True, indent=2) + "\n")
-            harness.p3_receipt.chmod(0o600)
+            harness.write_p3_v3_receipt(raw_size=4096, raw_sha256="c" * 64)
             result = harness.run(start="10", count="1")
             self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
             self.assertIn("fresh P4 256-row parity", result.stderr)
@@ -3334,6 +3219,10 @@ descriptor = os.open(os.path.dirname(path), os.O_RDONLY); os.fsync(descriptor); 
 path = sys.argv[1]
 with open(path, "ab") as output: output.write(b"review-drift\\n"); output.flush(); os.fsync(output.fileno())
 """,
+            "p4-bind-attestation": """import os, sys
+path = sys.argv[1]
+with open(path, "ab") as output: output.write(b"review-drift\\n"); output.flush(); os.fsync(output.fileno())
+""",
             "host-device": """import hashlib, json, os, sys
 device_path, host_path = sys.argv[1:]
 with open(device_path, encoding="ascii") as source: device = json.load(source)
@@ -3359,7 +3248,9 @@ for path, document in ((device_path, device), (host_path, host)):
                 elif label == "progress-instances":
                     arguments = ' "$PROGRESS_INSTANCES"'
                 elif label == "p3-receipt":
-                    arguments = ' "$P3_RECEIPT"'
+                    arguments = ' "$P3_LOCAL_RECEIPT"'
+                elif label == "p4-bind-attestation":
+                    arguments = ' "$P4_BIND_ATTESTATION"'
                 else:
                     arguments = ' "$W/gpu-device.json" "$W/physical-host.json"'
                 receipt_needle = "RECEIPT_MODE=p4\n"
@@ -4081,9 +3972,9 @@ os.execv({real_python!r}, [{real_python!r}, *args])
 
     def test_final_gate_reopens_p3_full_ack_chain_and_postrun_evidence(self) -> None:
         mutations = {
-            "p3_receipt_deleted": (
-                '  "$CORE_PYTHON" -I -c \'import os,sys; os.unlink(sys.argv[1])\' "$P3_RECEIPT"\n',
-                "--p3-receipt failed strict qualification verification",
+            "p3_custody_deleted": (
+                '  "$CORE_PYTHON" -I -c \'import os,sys; os.unlink(sys.argv[1])\' "$P3_LOCAL_RECEIPT"\n',
+                "P3 local receipt custody drifted at p3-final-verify",
             ),
             "last_ack_deleted": (
                 '  "$CORE_PYTHON" -I -c \'import os,sys; os.unlink(sys.argv[1])\' "$PROGRESS_DIR/acks/000000000000.ack.json"\n',
@@ -4142,12 +4033,51 @@ class HuntStaticContractTests(unittest.TestCase):
         ):
             with self.subTest(required=required):
                 self.assertIn(required, self.source)
+        binding_start = self.source.index(
+            'if [ "$QUALIFY_ONLY" -eq 0 ]; then',
+            self.source.index("P4_POSTRUN_BUNDLE_SHA256="),
+        )
+        binding_end = self.source.index("\nfi\n\nGPU_BUILD_SCRIPT=", binding_start)
+        binding_route = self.source[binding_start:binding_end]
         self.assertNotIn("P3_VERIFY_CODE=", self.source)
+        self.assertNotIn("P3_RETIRED_V2_VALIDATOR_CODE=", self.source)
+        self.assertNotIn("retired_p3_v2_verifier", self.source)
+        self.assertNotIn("from zoneinfo import ZoneInfo", binding_route)
+        self.assertEqual(
+            re.findall(r"(?m)^  ([a-z][a-z0-9_]*)\(\) \{", binding_route),
+            ["verify_p3_v3_local_binding"],
+        )
+        self.assertNotRegex(binding_route, r"(?m)^  [A-Z][A-Z0-9_]+_CODE='")
         self.assertNotIn('verify_p3_receipt p3-final-verify', self.source)
         self.assertNotRegex(
             self.source,
             r"(?:RECEIPT_AUTH_LINE|RECEIPT_ID_READY|RECEIPT_PUBLISHED)=.*P4_BIND_ATTESTATION",
         )
+        final_p3_start = self.source.index(
+            "    p3_data = read_bound(p[\"p3_custody_path\"]",
+            self.source.index("RECEIPT_CODE='"),
+        )
+        final_p3_end = self.source.index(
+            "    manifest_name = os.path.join(p[\"progress_path\"]",
+            final_p3_start,
+        )
+        final_p3_verifier = self.source[final_p3_start:final_p3_end]
+        for retired_body_fragment in (
+            "pingpong-hunt-p3-receipt-v2",
+            "parity_population",
+            'p3_document.get("source_commit")',
+            'expected_p3_identity = " ".join',
+        ):
+            with self.subTest(retired_body_fragment=retired_body_fragment):
+                self.assertNotIn(retired_body_fragment, final_p3_verifier)
+        for required_v3_fragment in (
+            "q1263-p3-discovery-receipt-v3",
+            "q1263-p4-p3-binding-attestation-v1",
+            "strict_compact_json(p3_data)",
+            'p4_bind["p3_receipt"]',
+        ):
+            with self.subTest(required_v3_fragment=required_v3_fragment):
+                self.assertIn(required_v3_fragment, final_p3_verifier)
 
     def test_p4_v3_local_custody_copy_survives_transferred_path_removal(self) -> None:
         match = re.search(
@@ -4205,6 +4135,79 @@ class HuntStaticContractTests(unittest.TestCase):
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
             self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
+
+    def test_p4_v3_custody_cleanup_preserves_a_replaced_owned_path(self) -> None:
+        match = re.search(
+            r"P4_P3_RECEIPT_BIND_CODE='\n(.*?)\n'\nP4_BIND_ATTESTATION_CODE=",
+            self.source,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(match, "missing dedicated P4 local custody binder")
+        with tempfile.TemporaryDirectory(prefix="hunt-p3-v3-cleanup-race-") as temporary:
+            directory = Path(temporary)
+            transferred = directory / "transferred-v3.json"
+            custody = directory / "p3-v3.receipt.json"
+            identity = directory / "p3.local.identity.json"
+            held = directory / "held-created-custody.json"
+            replacement = directory / "replacement-custody.json"
+            source_replacement = directory / "replacement-source.json"
+            ready = directory / "copy.ready"
+            release = directory / "copy.release"
+            payload = b'{"sealed":"p3-v3"}\n'
+            replacement_payload = b"replacement-owned-by-caller\n"
+            transferred.write_bytes(payload)
+            transferred.chmod(0o600)
+            replacement.write_bytes(replacement_payload)
+            replacement.chmod(0o600)
+            source_replacement.write_bytes(payload)
+            source_replacement.chmod(0o600)
+            digest = hashlib.sha256(payload).hexdigest()
+            pause = (
+                "        os.fsync(out_fd)\n"
+                f"        open({str(ready)!r}, 'x').close()\n"
+                "        import time\n"
+                f"        while not os.path.exists({str(release)!r}): time.sleep(0.01)\n"
+            )
+            bind_code = match.group(1).replace(
+                "        os.fsync(out_fd)\n",
+                pause,
+                1,
+            )
+            process = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    bind_code,
+                    "capture",
+                    str(transferred),
+                    digest,
+                    str(len(payload)),
+                    str(custody),
+                    str(identity),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 10
+                while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(ready.exists(), "custody capture never reached its committed-copy race window")
+                os.replace(custody, held)
+                os.replace(replacement, custody)
+                os.replace(source_replacement, transferred)
+                release.write_text("release\n")
+                stdout, stderr = process.communicate(timeout=10)
+            finally:
+                if process.poll() is None:
+                    release.write_text("release\n")
+                    process.kill()
+                    process.communicate(timeout=5)
+            self.assertEqual(process.returncode, 2, stdout + stderr)
+            self.assertEqual(custody.read_bytes(), replacement_payload)
+            self.assertFalse(identity.exists())
 
     def test_exact_cpu_guards_precede_gpu_inspection_and_screening(self) -> None:
         cpu_inspect = self.source.index(
@@ -4532,6 +4535,193 @@ class HuntStaticContractTests(unittest.TestCase):
             )
             self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
             self.assertEqual(receipt.read_bytes(), replacement_payload)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "authenticated memfd requires Linux")
+    def test_p4_v3_sealed_memfd_capture_isolated_from_p3_adoption(self) -> None:
+        auth_code = re.search(
+            r"P3_AUTH_MEMFD_CODE='\n(.*?)\n'\nP3_FD_RUNNER_SHA256=",
+            self.source,
+            re.DOTALL,
+        )
+        attestation_code = re.search(
+            r"P4_BIND_ATTESTATION_CODE='\n(.*?)\n'\nP3_AUTH_MEMFD_CODE=",
+            self.source,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(auth_code)
+        self.assertIsNotNone(attestation_code)
+        capture_start = self.source.index("capture_p4_bind_auth_output() {")
+        capture_end = self.source.index("\n\nreceipt_identity_evidence_present()", capture_start)
+        capture_function = self.source[capture_start:capture_end]
+        binding_start = self.source.index(
+            'if [ "$QUALIFY_ONLY" -eq 0 ]; then',
+            self.source.index("P4_POSTRUN_BUNDLE_SHA256="),
+        )
+        binding_end = self.source.index("\nfi\n\nGPU_BUILD_SCRIPT=", binding_start)
+        binding_route = self.source[binding_start:binding_end]
+        self.assertIn('--p3-receipt "$P3_LOCAL_RECEIPT"', binding_route)
+        self.assertNotIn('--p3-receipt "$P3_RECEIPT"', binding_route)
+        self.assertLess(
+            self.source.index('"$P4_P3_RECEIPT_BIND_CODE" capture', binding_start),
+            self.source.index('"$GPU" --checkpoint "$CHECKPOINT_SNAPSHOT" --from "$PROGRESS_CURSOR"'),
+        )
+
+        receipt_payload = b'{"sealed":"p3-v3"}\n'
+        receipt_digest = hashlib.sha256(receipt_payload).hexdigest()
+        p4_machine_sha = "d" * 64
+        p4_host_sha = "e" * 64
+        p4_provider_instance = "runpod:p4-test"
+        from tests import test_q1263_fd_runner as runner_contract
+
+        canonical_p3_host = runner_contract.runner.PhysicalHost(
+            provider_instance="runpod:p3-test",
+            gpu_uuid="GPU-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            machine_id_sha256="a" * 64,
+            host_fingerprint_sha256="c" * 64,
+        ).document()
+        runner_sha256 = hashlib.sha256(
+            (ROOT / "tools/q1263_fd_runner.py").read_bytes()
+        ).hexdigest()
+        self.assertIn(f"P3_FD_RUNNER_SHA256={runner_sha256}", self.source)
+        self.assertEqual(
+            set(canonical_p3_host),
+            {
+                "provider_instance",
+                "gpu_uuid",
+                "machine_id_sha256",
+                "host_fingerprint_sha256",
+            },
+        )
+        attestation = {
+            "schema": "q1263-p4-p3-binding-attestation-v1",
+            "terminal": "P3_RECEIPT_V3_BOUND",
+            "authority_sha256": "f961e0f0efb513644334a031163a6ba7c32ff5bd6bd14b7e47e3ac519a33fb04",
+            "p3_receipt": {"size": len(receipt_payload), "sha256": receipt_digest},
+            "p3_physical_host": canonical_p3_host,
+            "p4_pre_gpu_host": {
+                "provider_instance": p4_provider_instance,
+                "machine_id_sha256": p4_machine_sha,
+                "host_fingerprint_sha256": p4_host_sha,
+            },
+            "p3_binaries": {
+                "cpu": {"size": 1, "sha256": "a" * 64},
+                "gpu": {"size": 1, "sha256": "b" * 64},
+            },
+            "p3_parity": {
+                "count": 256,
+                "rows_size": 4096,
+                "cpu_rows_sha256": "c" * 64,
+                "gpu_rows_sha256": "c" * 64,
+            },
+            "decision": "ADMIT_P4_PARITY_ONLY",
+            "evidence_classification": "discovery_only",
+            "is_validator": False,
+            "submit": "CLOSED",
+        }
+        attestation_line = json.dumps(
+            attestation,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        )
+        with tempfile.TemporaryDirectory(prefix="q1263-p4-bind-memfd-") as temporary:
+            directory = Path(temporary)
+            attestation_path = directory / "p3-v3.attestation.json"
+            parse_output = directory / "parse.out"
+            local_identity = directory / "p3-v3.local.identity.json"
+            harness = (
+                "set -eu\n"
+                f"CORE_PYTHON={shlex.quote(sys.executable)}\n"
+                "CLEANUP_ACTIVE=1\n"
+                "RECEIPT_AUTH_MEMFD_FD=196\n"
+                "P4_BIND_AUTH_LINE=\n"
+                f"P4_BIND_ATTESTATION={shlex.quote(str(attestation_path))}\n"
+                "P4_BIND_ATTESTATION_SHA256=\n"
+                f"P3_LOCAL_IDENTITY={shlex.quote(str(local_identity))}\n"
+                "RECEIPT_AUTH_LINE=\nRECEIPT_ID=\nRECEIPT_ID_READY=\nRECEIPT_PUBLISHED=0\n"
+                + capture_function
+                + "\n"
+                + "capture_p4_bind_auth_output\n"
+                + "[ -z \"$RECEIPT_AUTH_MEMFD_FD\" ]\n"
+                + "if \"$CORE_PYTHON\" -I -c 'import os; os.fstat(196)' 2>/dev/null; then exit 91; fi\n"
+                + f'"$CORE_PYTHON" -I -c "$P4_BIND_ATTESTATION_CODE" capture "$P4_BIND_AUTH_LINE" "$P4_BIND_ATTESTATION" - {receipt_digest} {len(receipt_payload)} f961e0f0efb513644334a031163a6ba7c32ff5bd6bd14b7e47e3ac519a33fb04 {p4_provider_instance} {p4_machine_sha} {p4_host_sha} > {shlex.quote(str(parse_output))}\n'
+                + f"set -- $(cat {shlex.quote(str(parse_output))})\n"
+                + "[ \"$#\" -eq 13 ]\n"
+                + "P4_BIND_ATTESTATION_SHA256=${12}\n"
+                + "P4_BIND_ATTESTATION_SIZE=${13}\n"
+                + "[ -z \"$RECEIPT_AUTH_LINE$RECEIPT_ID$RECEIPT_ID_READY\" ]\n"
+                + "[ \"$RECEIPT_PUBLISHED\" -eq 0 ]\n"
+                + "[ ! -e \"$P3_LOCAL_IDENTITY\" ]\n"
+                + "printf 'hash=%s\\nsize=%s\\np3_state=empty\\nline=%s\\n' \"$P4_BIND_ATTESTATION_SHA256\" \"$P4_BIND_ATTESTATION_SIZE\" \"$P4_BIND_AUTH_LINE\"\n"
+            )
+            launcher = (
+                "import fcntl,os,sys\n"
+                "fd=os.memfd_create('q1263-p4-bind-auth-output',os.MFD_CLOEXEC|os.MFD_ALLOW_SEALING)\n"
+                "os.fchmod(fd,0o600)\n"
+                "os.write(fd,(sys.argv[2]+'\\n').encode('ascii'))\n"
+                "required=fcntl.F_SEAL_WRITE|fcntl.F_SEAL_GROW|fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_SEAL\n"
+                "fcntl.fcntl(fd,fcntl.F_ADD_SEALS,required)\n"
+                "os.dup2(fd,196,inheritable=True)\n"
+                "if fd != 196: os.close(fd)\n"
+                "os.execve('/bin/bash',['/bin/bash','--noprofile','--norc','-c',sys.argv[1]],dict(os.environ))\n"
+            )
+            completed = subprocess.run(
+                [sys.executable, "-I", "-c", launcher, harness, attestation_line],
+                env={
+                    "PATH": "/bin:/usr/bin",
+                    "P3_AUTH_MEMFD_CODE": auth_code.group(1),
+                    "P4_BIND_ATTESTATION_CODE": attestation_code.group(1),
+                },
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+            captured = attestation_path.read_bytes()
+            self.assertEqual(captured, (attestation_line + "\n").encode("ascii"))
+            self.assertEqual(stat.S_IMODE(attestation_path.stat().st_mode), 0o600)
+            captured_sha = hashlib.sha256(captured).hexdigest()
+            self.assertIn(f"hash={captured_sha}\n", completed.stdout)
+            self.assertIn(f"size={len(captured)}\n", completed.stdout)
+            self.assertIn("p3_state=empty\n", completed.stdout)
+            self.assertIn(f"line={attestation_line}\n", completed.stdout)
+
+            legacy_attestation = json.loads(attestation_line)
+            legacy_attestation["p3_physical_host"]["hostname_sha256"] = "f" * 64
+            legacy_line = json.dumps(
+                legacy_attestation,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=True,
+                allow_nan=False,
+            )
+            legacy_path = directory / "legacy-host-field.attestation.json"
+            rejected = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    attestation_code.group(1),
+                    "capture",
+                    legacy_line,
+                    str(legacy_path),
+                    "-",
+                    receipt_digest,
+                    str(len(receipt_payload)),
+                    "f961e0f0efb513644334a031163a6ba7c32ff5bd6bd14b7e47e3ac519a33fb04",
+                    p4_provider_instance,
+                    p4_machine_sha,
+                    p4_host_sha,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(rejected.returncode, 2, rejected.stdout + rejected.stderr)
+            self.assertFalse(legacy_path.exists())
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "authenticated memfd requires Linux")
     def test_tracked_auth_memfd_seals_stdout_against_same_inode_writer(self) -> None:
@@ -5551,10 +5741,12 @@ class HuntStaticContractTests(unittest.TestCase):
                     process.wait(timeout=5)
 
     def test_live_ops_size_is_single_sourced_into_p3_verification_and_receipts(self) -> None:
+        runner_source = (ROOT / "tools/q1263_fd_runner.py").read_text()
         active_sources = {
             "hunt.sh": self.source,
             "tests/test_hunt_wrapper.py": (ROOT / "tests/test_hunt_wrapper.py").read_text(),
             "README.md": (ROOT / "README.md").read_text(),
+            "tools/q1263_fd_runner.py": runner_source,
         }
         stale_spellings = (
             "45761" + "654",
@@ -5566,8 +5758,14 @@ class HuntStaticContractTests(unittest.TestCase):
                 with self.subTest(name=name, stale=stale):
                     self.assertNotIn(stale, source)
         self.assertIn("OPS_SIZE=45761652", self.source)
+        self.assertIn("OPS_SIZE = 45_761_652", runner_source)
+        runner_sha256 = hashlib.sha256(runner_source.encode("utf-8")).hexdigest()
         self.assertIn(
-            '"$AUTHORITY_NAMESPACE" "$OPS_NAME" "$OPS_SIZE" "$CHECKPOINT_NAME"',
+            f"P3_FD_RUNNER_SHA256={runner_sha256}",
+            self.source,
+        )
+        self.assertIn(
+            '"$P3_FD_RUNNER" "$P3_FD_RUNNER_SHA256" p4-consume-p3',
             self.source,
         )
         self.assertIn(
