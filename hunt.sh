@@ -318,7 +318,7 @@ if re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None or re.fullmatch(r"[1-9
 expected_size = int(expected_size_text)
 if expected_size <= 0 or expected_size > 1024 * 1024:
     raise SystemExit(2)
-flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
 
 def signature(info):
     return (info.st_dev, info.st_ino, info.st_nlink, stat.S_IMODE(info.st_mode), info.st_uid, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
@@ -328,43 +328,49 @@ def require_regular(info):
         raise SystemExit(2)
 
 def read_checked(path):
-    before = os.lstat(path)
-    descriptor = os.open(path, flags)
     try:
-        opened = os.fstat(descriptor)
-        require_regular(opened)
-        if signature(before) != signature(opened):
-            raise SystemExit(2)
-        digest = hashlib.sha256()
-        chunks = []
-        offset = 0
-        while offset < expected_size:
-            chunk = os.pread(descriptor, min(1024 * 1024, expected_size - offset), offset)
-            if not chunk:
+        before = os.lstat(path)
+        descriptor = os.open(path, flags)
+        try:
+            opened = os.fstat(descriptor)
+            require_regular(opened)
+            if signature(before) != signature(opened):
                 raise SystemExit(2)
-            digest.update(chunk)
-            chunks.append(chunk)
-            offset += len(chunk)
-        if os.pread(descriptor, 1, offset) or digest.hexdigest() != expected_sha256:
-            raise SystemExit(2)
-        if signature(os.fstat(descriptor)) != signature(opened) or signature(os.lstat(path)) != signature(opened):
-            raise SystemExit(2)
-        return opened, b"".join(chunks)
-    finally:
-        os.close(descriptor)
+            digest = hashlib.sha256()
+            chunks = []
+            offset = 0
+            while offset < expected_size:
+                chunk = os.pread(descriptor, min(1024 * 1024, expected_size - offset), offset)
+                if not chunk:
+                    raise SystemExit(2)
+                digest.update(chunk)
+                chunks.append(chunk)
+                offset += len(chunk)
+            if os.pread(descriptor, 1, offset) or digest.hexdigest() != expected_sha256:
+                raise SystemExit(2)
+            if signature(os.fstat(descriptor)) != signature(opened) or signature(os.lstat(path)) != signature(opened):
+                raise SystemExit(2)
+            return opened, b"".join(chunks)
+        finally:
+            os.close(descriptor)
+    except OSError:
+        raise SystemExit(2)
 
 def read_identity(path):
-    before = os.lstat(path)
-    descriptor = os.open(path, flags)
     try:
-        opened = os.fstat(descriptor)
-        if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or stat.S_IMODE(opened.st_mode) != 0o600 or opened.st_uid != os.geteuid() or opened.st_size <= 0 or opened.st_size > 4096 or signature(before) != signature(opened)):
-            raise SystemExit(2)
-        data = os.pread(descriptor, opened.st_size + 1, 0)
-        if len(data) != opened.st_size or signature(os.fstat(descriptor)) != signature(opened) or signature(os.lstat(path)) != signature(opened):
-            raise SystemExit(2)
-    finally:
-        os.close(descriptor)
+        before = os.lstat(path)
+        descriptor = os.open(path, flags)
+        try:
+            opened = os.fstat(descriptor)
+            if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or stat.S_IMODE(opened.st_mode) != 0o600 or opened.st_uid != os.geteuid() or opened.st_size <= 0 or opened.st_size > 4096 or signature(before) != signature(opened)):
+                raise SystemExit(2)
+            data = os.pread(descriptor, opened.st_size + 1, 0)
+            if len(data) != opened.st_size or signature(os.fstat(descriptor)) != signature(opened) or signature(os.lstat(path)) != signature(opened):
+                raise SystemExit(2)
+        finally:
+            os.close(descriptor)
+    except OSError:
+        raise SystemExit(2)
     try:
         document = json.loads(data.decode("ascii"))
         canonical = json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii") + b"\n"
@@ -457,17 +463,21 @@ if mode == "capture":
     if expected_attestation_sha256 != "-" or not data or len(data) > 8192: raise SystemExit(2)
 else:
     if re.fullmatch(r"[0-9a-f]{64}", expected_attestation_sha256) is None: raise SystemExit(2)
-    before = os.lstat(input_name)
-    descriptor = os.open(input_name, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0))
     try:
-        opened = os.fstat(descriptor)
-        if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or stat.S_IMODE(opened.st_mode) != 0o600 or opened.st_uid != os.geteuid() or opened.st_size <= 0 or opened.st_size > 8192 or (before.st_dev, before.st_ino, before.st_nlink, stat.S_IMODE(before.st_mode), before.st_uid, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (opened.st_dev, opened.st_ino, opened.st_nlink, stat.S_IMODE(opened.st_mode), opened.st_uid, opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns)):
-            raise SystemExit(2)
-        data = os.pread(descriptor, opened.st_size + 1, 0)
-        if len(data) != opened.st_size or hashlib.sha256(data).hexdigest() != expected_attestation_sha256 or (os.fstat(descriptor).st_dev, os.fstat(descriptor).st_ino, os.fstat(descriptor).st_nlink, stat.S_IMODE(os.fstat(descriptor).st_mode), os.fstat(descriptor).st_uid, os.fstat(descriptor).st_size, os.fstat(descriptor).st_mtime_ns, os.fstat(descriptor).st_ctime_ns) != (opened.st_dev, opened.st_ino, opened.st_nlink, stat.S_IMODE(opened.st_mode), opened.st_uid, opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns): raise SystemExit(2)
-    finally: os.close(descriptor)
-    after = os.lstat(input_name)
-    if (after.st_dev, after.st_ino, after.st_nlink, stat.S_IMODE(after.st_mode), after.st_uid, after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (opened.st_dev, opened.st_ino, opened.st_nlink, stat.S_IMODE(opened.st_mode), opened.st_uid, opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns): raise SystemExit(2)
+        before = os.lstat(input_name)
+        descriptor = os.open(input_name, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            opened = os.fstat(descriptor)
+            if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or stat.S_IMODE(opened.st_mode) != 0o600 or opened.st_uid != os.geteuid() or opened.st_size <= 0 or opened.st_size > 8192 or (before.st_dev, before.st_ino, before.st_nlink, stat.S_IMODE(before.st_mode), before.st_uid, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (opened.st_dev, opened.st_ino, opened.st_nlink, stat.S_IMODE(opened.st_mode), opened.st_uid, opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns)):
+                raise SystemExit(2)
+            data = os.pread(descriptor, opened.st_size + 1, 0)
+            current = os.fstat(descriptor)
+            if len(data) != opened.st_size or hashlib.sha256(data).hexdigest() != expected_attestation_sha256 or (current.st_dev, current.st_ino, current.st_nlink, stat.S_IMODE(current.st_mode), current.st_uid, current.st_size, current.st_mtime_ns, current.st_ctime_ns) != (opened.st_dev, opened.st_ino, opened.st_nlink, stat.S_IMODE(opened.st_mode), opened.st_uid, opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns): raise SystemExit(2)
+        finally: os.close(descriptor)
+        after = os.lstat(input_name)
+        if (after.st_dev, after.st_ino, after.st_nlink, stat.S_IMODE(after.st_mode), after.st_uid, after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (opened.st_dev, opened.st_ino, opened.st_nlink, stat.S_IMODE(opened.st_mode), opened.st_uid, opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns): raise SystemExit(2)
+    except OSError:
+        raise SystemExit(2)
 try:
     def unique_object(pairs):
         result = {}
@@ -4285,22 +4295,31 @@ def canonical(document): return (json.dumps(document, sort_keys=True, indent=2, 
 def canonical_compact(document): return (json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False) + "\n").encode("ascii")
 def read_bound(path, expected_sha, maximum, *, sealed=False):
     if type(path) is not str or type(expected_sha) is not str or re.fullmatch(r"[0-9a-f]{64}", expected_sha) is None: raise SystemExit(2)
-    before = os.lstat(path)
-    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size < 0 or before.st_size > maximum: raise SystemExit(2)
-    if sealed and (stat.S_IMODE(before.st_mode) != 0o600 or before.st_size <= 0): raise SystemExit(2)
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    def signature(info):
+        return (info.st_dev, info.st_ino, info.st_nlink, stat.S_IMODE(info.st_mode), info.st_uid, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
     try:
-        opened = os.fstat(descriptor)
-        if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino): raise SystemExit(2)
-        chunks = []
-        while True:
-            chunk = os.read(descriptor, 1024 * 1024)
-            if not chunk: break
-            chunks.append(chunk)
-    finally: os.close(descriptor)
-    data = b"".join(chunks)
-    after = os.lstat(path)
-    if (after.st_dev, after.st_ino, after.st_nlink, stat.S_IMODE(after.st_mode), after.st_size) != (opened.st_dev, opened.st_ino, 1, stat.S_IMODE(opened.st_mode), len(data)): raise SystemExit(2)
+        before = os.lstat(path)
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size < 0 or before.st_size > maximum: raise SystemExit(2)
+        if sealed and (stat.S_IMODE(before.st_mode) != 0o600 or before.st_uid != os.geteuid() or before.st_size <= 0): raise SystemExit(2)
+        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(path, flags)
+        try:
+            opened = os.fstat(descriptor)
+            if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or opened.st_size < 0 or opened.st_size > maximum: raise SystemExit(2)
+            if sealed and (stat.S_IMODE(opened.st_mode) != 0o600 or opened.st_uid != os.geteuid() or opened.st_size <= 0): raise SystemExit(2)
+            if signature(opened) != signature(before): raise SystemExit(2)
+            chunks = []
+            while True:
+                chunk = os.read(descriptor, 1024 * 1024)
+                if not chunk: break
+                chunks.append(chunk)
+            if signature(os.fstat(descriptor)) != signature(opened): raise SystemExit(2)
+        finally: os.close(descriptor)
+        data = b"".join(chunks)
+        after = os.lstat(path)
+        if signature(after) != signature(opened) or len(data) != opened.st_size: raise SystemExit(2)
+    except OSError:
+        raise SystemExit(2)
     if hashlib.sha256(data).hexdigest() != expected_sha: raise SystemExit(2)
     return data
 def strict_json(data):

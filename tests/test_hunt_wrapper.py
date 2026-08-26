@@ -10,6 +10,7 @@ import re
 import shlex
 import signal
 import shutil
+import socket
 import stat
 import struct
 import subprocess
@@ -829,7 +830,15 @@ printf '%s  %s\\n' "$digest" "$path"
         thread.start()
         return stop, thread
 
-    def run(self, start: str = "10", count: str = "3", extra_env=None, auto_ack: bool = True, instance: str = "test-instance"):
+    def run(
+        self,
+        start: str = "10",
+        count: str = "3",
+        extra_env=None,
+        auto_ack: bool = True,
+        instance: str = "test-instance",
+        timeout: float | None = None,
+    ):
         command, env = self.invocation(start, count, extra_env, instance)
         controller = self.start_ack_controller() if auto_ack else None
         try:
@@ -839,6 +848,7 @@ printf '%s  %s\\n' "$digest" "$path"
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                timeout=timeout,
             )
         finally:
             if controller is not None:
@@ -1580,6 +1590,85 @@ class HuntExecutionTests(unittest.TestCase):
             calls = harness.log.read_text().splitlines() if harness.log.exists() else []
             self.assertFalse(any(line.startswith("GPU ") and " --screen" in line for line in calls))
             self.assertFalse(harness.receipt.exists())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "FIFO open behavior requires Linux")
+    def test_p4_v3_regular_to_fifo_swap_before_custody_open_is_bounded_and_pre_screen(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hunt-p3-v3-fifo-open-race-") as temporary:
+            harness = SyntheticHunt(Path(temporary))
+            ready = harness.root / "p3-source-open.ready"
+            release = harness.root / "p3-source-open.release"
+            wrapper = harness.prefilter / "hunt.sh"
+            source = wrapper.read_text()
+            match = re.search(
+                r"P4_P3_RECEIPT_BIND_CODE='\n(.*?)\n'\nP4_BIND_ATTESTATION_CODE=",
+                source,
+                re.DOTALL,
+            )
+            self.assertIsNotNone(match, "missing dedicated P4 local custody binder")
+            bind_code = match.group(1)
+            open_match = re.search(
+                r"(?m)^(?P<indent> +)descriptor = os\.open\(path, flags\)$",
+                bind_code,
+            )
+            self.assertIsNotNone(open_match, "missing P4 source open boundary")
+            indent = open_match.group("indent")
+            pause = (
+                f'{indent}open({json.dumps(str(ready))}, "x").close()\n'
+                f"{indent}import time\n"
+                f"{indent}while not os.path.exists({json.dumps(str(release))}): time.sleep(0.01)\n"
+            )
+            bind_code = (
+                bind_code[:open_match.start()]
+                + pause
+                + bind_code[open_match.start():]
+            )
+            wrapper.write_text(source[:match.start(1)] + bind_code + source[match.end(1):])
+            wrapper.chmod(0o755)
+
+            command, env = harness.invocation(start="10", count="1")
+            process = subprocess.Popen(
+                command,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 15
+                while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                if not ready.exists():
+                    stdout, stderr = process.communicate(timeout=5)
+                    self.fail("wrapper never reached the P4 source open boundary\n" + stdout + stderr)
+                held = harness.root / "held-p3-receipt.json"
+                os.replace(harness.p3_receipt, held)
+                os.mkfifo(harness.p3_receipt, 0o600)
+                harness.p3_receipt.chmod(0o600)
+                release.write_text("release\n")
+                try:
+                    stdout, stderr = process.communicate(timeout=3)
+                except subprocess.TimeoutExpired:
+                    writer = os.open(harness.p3_receipt, os.O_WRONLY | os.O_NONBLOCK)
+                    os.close(writer)
+                    stdout, stderr = process.communicate(timeout=5)
+                    self.fail("P4 custody source open blocked on a swapped FIFO\n" + stdout + stderr)
+            finally:
+                if process.poll() is None:
+                    release.write_text("release\n")
+                    try:
+                        writer = os.open(harness.p3_receipt, os.O_WRONLY | os.O_NONBLOCK)
+                    except OSError:
+                        writer = -1
+                    if writer >= 0:
+                        os.close(writer)
+                    process.terminate()
+                    process.communicate(timeout=5)
+            self.assertEqual(process.returncode, 2, stdout + stderr)
+            self.assertIn("failed local inode custody capture", stderr)
+            calls = harness.log.read_text().splitlines() if harness.log.exists() else []
+            self.assertFalse(any(line.startswith("GPU ") and " --screen" in line for line in calls))
+            self.assertFalse(harness.receipt.exists())
+            self.assertEqual(list(harness.root.rglob("p3-v3.receipt.json")), [])
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "sealed P4 receipt consumer requires Linux")
     def test_p3_receipt_rejects_unknown_noncanonical_and_nested_binding_drift(self) -> None:
@@ -3262,6 +3351,32 @@ for path, document in ((device_path, device), (host_path, host)):
                 self.assertFalse(harness.receipt.exists())
                 self.assertEqual(harness.ledger.read_bytes(), b"sealed-ledger\n")
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "FIFO open behavior requires Linux")
+    def test_final_publisher_rejects_p3_custody_and_attestation_fifos(self) -> None:
+        mutator_source = """import os, sys
+path = sys.argv[1]
+os.replace(path, path + ".held-regular")
+os.mkfifo(path, 0o600)
+os.chmod(path, 0o600)
+"""
+        targets = {
+            "p3-custody": ' "$P3_LOCAL_RECEIPT"',
+            "p4-bind-attestation": ' "$P4_BIND_ATTESTATION"',
+        }
+        for label, arguments in targets.items():
+            with self.subTest(label=label), tempfile.TemporaryDirectory(prefix=f"hunt-final-fifo-{label}-") as temporary:
+                harness = SyntheticHunt(Path(temporary))
+                script = harness.root / f"fifo-{label}.py"
+                script.write_text(mutator_source)
+                receipt_needle = "RECEIPT_MODE=p4\n"
+                mutation = '"$CORE_PYTHON" -I ' + json.dumps(str(script)) + arguments + "\n"
+                harness.replace_wrapper_once(receipt_needle, mutation + receipt_needle)
+                result = harness.run(start="10", count="1", timeout=30)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("failed to publish machine-readable run receipt", result.stderr)
+                self.assertFalse(harness.receipt.exists())
+                self.assertEqual(harness.ledger.read_bytes(), b"sealed-ledger\n")
+
     def test_final_receipt_rejects_atomic_postrun_replacement_after_shell_precheck(self) -> None:
         with tempfile.TemporaryDirectory(prefix="hunt-postrun-final-swap-") as temporary:
             harness = SyntheticHunt(Path(temporary))
@@ -4208,6 +4323,322 @@ class HuntStaticContractTests(unittest.TestCase):
             self.assertEqual(process.returncode, 2, stdout + stderr)
             self.assertEqual(custody.read_bytes(), replacement_payload)
             self.assertFalse(identity.exists())
+
+    def test_p4_v3_special_file_readers_are_nonblocking_fail_closed(self) -> None:
+        binder_match = re.search(
+            r"P4_P3_RECEIPT_BIND_CODE='\n(.*?)\n'\nP4_BIND_ATTESTATION_CODE=",
+            self.source,
+            re.DOTALL,
+        )
+        attestation_match = re.search(
+            r"P4_BIND_ATTESTATION_CODE='\n(.*?)\n'\nP3_AUTH_MEMFD_CODE=",
+            self.source,
+            re.DOTALL,
+        )
+        receipt_match = re.search(
+            r"RECEIPT_CODE='\n(.*?)\n'\nRECEIPT_MODE=p4",
+            self.source,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(binder_match)
+        self.assertIsNotNone(attestation_match)
+        self.assertIsNotNone(receipt_match)
+        read_bound = re.search(
+            r"def read_bound\(.*?\n(?=def strict_json)",
+            receipt_match.group(1),
+            re.DOTALL,
+        )
+        self.assertIsNotNone(read_bound)
+        for label, code in (
+            ("p4-custody-binder", binder_match.group(1)),
+            ("p4-bind-attestation", attestation_match.group(1)),
+            ("final-publisher", read_bound.group(0)),
+        ):
+            with self.subTest(label=label):
+                self.assertIn("O_NONBLOCK", code)
+                self.assertIn("O_NOFOLLOW", code)
+                self.assertIn("except OSError:", code)
+                opened = code.index("opened = os.fstat(descriptor)")
+                first_read_candidates = [
+                    position
+                    for needle in ("os.pread(descriptor", "os.read(descriptor")
+                    if (position := code.find(needle, opened)) >= 0
+                ]
+                self.assertTrue(first_read_candidates, f"{label} has no descriptor read")
+                first_read = min(first_read_candidates)
+                before_read = code[opened:first_read]
+                if label == "p4-custody-binder":
+                    self.assertIn("require_regular(opened)", before_read)
+                    self.assertIn("stat.S_ISREG(info.st_mode)", code)
+                else:
+                    self.assertIn("stat.S_ISREG(opened.st_mode)", before_read)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "special-file open behavior requires Linux")
+    def test_p4_v3_binder_rejects_special_source_custody_and_identity_files(self) -> None:
+        match = re.search(
+            r"P4_P3_RECEIPT_BIND_CODE='\n(.*?)\n'\nP4_BIND_ATTESTATION_CODE=",
+            self.source,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(match)
+        bind_code = match.group(1)
+        with tempfile.TemporaryDirectory(prefix="hunt-p4-special-binder-") as temporary:
+            directory = Path(temporary)
+            transferred = directory / "transferred.json"
+            custody = directory / "custody.json"
+            identity = directory / "identity.json"
+            payload = b'{"sealed":"p3-v3"}\n'
+            transferred.write_bytes(payload)
+            transferred.chmod(0o600)
+            digest = hashlib.sha256(payload).hexdigest()
+
+            captured = subprocess.run(
+                [
+                    sys.executable, "-I", "-c", bind_code, "capture", str(transferred),
+                    digest, str(len(payload)), str(custody), str(identity),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(captured.returncode, 0, captured.stdout + captured.stderr)
+            verified = subprocess.run(
+                [
+                    sys.executable, "-I", "-c", bind_code, "verify", str(custody),
+                    digest, str(len(payload)), str(identity),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
+
+            for boundary in ("source", "custody", "identity"):
+                for kind in ("fifo", "socket", "char"):
+                    with self.subTest(boundary=boundary, kind=kind):
+                        special = Path("/dev/null") if kind == "char" else directory / f"{boundary}-{kind}"
+                        socket_handle = None
+                        if kind == "fifo":
+                            os.mkfifo(special, 0o600)
+                            special.chmod(0o600)
+                        elif kind == "socket":
+                            socket_handle = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                            socket_handle.bind(str(special))
+                            special.chmod(0o600)
+                        try:
+                            if boundary == "source":
+                                rejected_custody = directory / f"rejected-{kind}.custody"
+                                rejected_identity = directory / f"rejected-{kind}.identity"
+                                command = [
+                                    sys.executable, "-I", "-c", bind_code, "capture", str(special),
+                                    digest, str(len(payload)), str(rejected_custody), str(rejected_identity),
+                                ]
+                            elif boundary == "custody":
+                                rejected_custody = rejected_identity = None
+                                command = [
+                                    sys.executable, "-I", "-c", bind_code, "verify", str(special),
+                                    digest, str(len(payload)), str(identity),
+                                ]
+                            else:
+                                rejected_custody = rejected_identity = None
+                                command = [
+                                    sys.executable, "-I", "-c", bind_code, "verify", str(custody),
+                                    digest, str(len(payload)), str(special),
+                                ]
+                            try:
+                                rejected = subprocess.run(
+                                    command,
+                                    stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE,
+                                    text=True,
+                                    timeout=2,
+                                )
+                            except subprocess.TimeoutExpired:
+                                self.fail(f"{boundary} {kind} substitution blocked the P4 binder")
+                            self.assertEqual(rejected.returncode, 2, rejected.stdout + rejected.stderr)
+                            self.assertNotIn("Traceback", rejected.stderr)
+                            if rejected_custody is not None:
+                                self.assertFalse(rejected_custody.exists())
+                                self.assertFalse(rejected_identity.exists())
+                        finally:
+                            if socket_handle is not None:
+                                socket_handle.close()
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "special-file open behavior requires Linux")
+    def test_p4_v3_attestation_verifier_rejects_special_files_without_blocking(self) -> None:
+        match = re.search(
+            r"P4_BIND_ATTESTATION_CODE='\n(.*?)\n'\nP3_AUTH_MEMFD_CODE=",
+            self.source,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(match)
+        attestation_code = match.group(1)
+        receipt_payload = b'{"sealed":"p3-v3"}\n'
+        receipt_digest = hashlib.sha256(receipt_payload).hexdigest()
+        authority_sha = "f961e0f0efb513644334a031163a6ba7c32ff5bd6bd14b7e47e3ac519a33fb04"
+        p4_provider = "runpod:p4-test"
+        p4_machine = "d" * 64
+        p4_host = "e" * 64
+        document = {
+            "schema": "q1263-p4-p3-binding-attestation-v1",
+            "terminal": "P3_RECEIPT_V3_BOUND",
+            "authority_sha256": authority_sha,
+            "p3_receipt": {"size": len(receipt_payload), "sha256": receipt_digest},
+            "p3_physical_host": {
+                "provider_instance": "runpod:p3-test",
+                "gpu_uuid": "GPU-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                "machine_id_sha256": "a" * 64,
+                "host_fingerprint_sha256": "b" * 64,
+            },
+            "p4_pre_gpu_host": {
+                "provider_instance": p4_provider,
+                "machine_id_sha256": p4_machine,
+                "host_fingerprint_sha256": p4_host,
+            },
+            "p3_binaries": {
+                "cpu": {"size": 1, "sha256": "a" * 64},
+                "gpu": {"size": 1, "sha256": "b" * 64},
+            },
+            "p3_parity": {
+                "count": 256,
+                "rows_size": 4096,
+                "cpu_rows_sha256": "c" * 64,
+                "gpu_rows_sha256": "c" * 64,
+            },
+            "decision": "ADMIT_P4_PARITY_ONLY",
+            "evidence_classification": "discovery_only",
+            "is_validator": False,
+            "submit": "CLOSED",
+        }
+        payload = (
+            json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+            + "\n"
+        ).encode("ascii")
+        attestation_digest = hashlib.sha256(payload).hexdigest()
+        arguments = [
+            "-", attestation_digest, receipt_digest, str(len(receipt_payload)), authority_sha,
+            p4_provider, p4_machine, p4_host,
+        ]
+        with tempfile.TemporaryDirectory(prefix="hunt-p4-special-attestation-") as temporary:
+            directory = Path(temporary)
+            regular = directory / "attestation.json"
+            regular.write_bytes(payload)
+            regular.chmod(0o600)
+            accepted = subprocess.run(
+                [sys.executable, "-I", "-c", attestation_code, "verify", str(regular), *arguments],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
+            self.assertEqual(len(accepted.stdout.split()), 13)
+
+            for kind in ("fifo", "socket", "char"):
+                with self.subTest(kind=kind):
+                    special = Path("/dev/null") if kind == "char" else directory / f"attestation-{kind}"
+                    socket_handle = None
+                    if kind == "fifo":
+                        os.mkfifo(special, 0o600)
+                        special.chmod(0o600)
+                    elif kind == "socket":
+                        socket_handle = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                        socket_handle.bind(str(special))
+                        special.chmod(0o600)
+                    try:
+                        try:
+                            rejected = subprocess.run(
+                                [sys.executable, "-I", "-c", attestation_code, "verify", str(special), *arguments],
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE,
+                                text=True,
+                                timeout=2,
+                            )
+                        except subprocess.TimeoutExpired:
+                            self.fail(f"{kind} substitution blocked the P4 attestation verifier")
+                        self.assertEqual(rejected.returncode, 2, rejected.stdout + rejected.stderr)
+                        self.assertNotIn("Traceback", rejected.stderr)
+                    finally:
+                        if socket_handle is not None:
+                            socket_handle.close()
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "FIFO open behavior requires Linux")
+    def test_final_publisher_regular_to_fifo_read_bound_race_is_bounded(self) -> None:
+        receipt_match = re.search(
+            r"RECEIPT_CODE='\n(.*?)\n'\nRECEIPT_MODE=p4",
+            self.source,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(receipt_match)
+        read_bound_match = re.search(
+            r"def read_bound\(.*?\n(?=def strict_json)",
+            receipt_match.group(1),
+            re.DOTALL,
+        )
+        self.assertIsNotNone(read_bound_match)
+        read_bound = read_bound_match.group(0)
+        open_match = re.search(
+            r"(?m)^(?P<indent> +)descriptor = os\.open\(path, .*\)$",
+            read_bound,
+        )
+        self.assertIsNotNone(open_match)
+        with tempfile.TemporaryDirectory(prefix="hunt-final-read-bound-fifo-") as temporary:
+            directory = Path(temporary)
+            source = directory / "p3-custody.json"
+            held = directory / "held-p3-custody.json"
+            ready = directory / "publisher-open.ready"
+            release = directory / "publisher-open.release"
+            payload = b'{"sealed":"p3-v3"}\n'
+            source.write_bytes(payload)
+            source.chmod(0o600)
+            indent = open_match.group("indent")
+            pause = (
+                f'{indent}open({str(ready)!r}, "x").close()\n'
+                f"{indent}import time\n"
+                f"{indent}while not os.path.exists({str(release)!r}): time.sleep(0.01)\n"
+            )
+            read_bound = (
+                read_bound[:open_match.start()]
+                + pause
+                + read_bound[open_match.start():]
+            )
+            script = (
+                "import hashlib, os, re, stat, sys\n"
+                + read_bound
+                + "read_bound(sys.argv[1], sys.argv[2], 1024 * 1024, sealed=True)\n"
+            )
+            process = subprocess.Popen(
+                [sys.executable, "-I", "-c", script, str(source), hashlib.sha256(payload).hexdigest()],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 5
+                while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                if not ready.exists():
+                    stdout, stderr = process.communicate(timeout=2)
+                    self.fail("final publisher never reached its bound-input open boundary\n" + stdout + stderr)
+                os.replace(source, held)
+                os.mkfifo(source, 0o600)
+                source.chmod(0o600)
+                release.write_text("release\n")
+                try:
+                    stdout, stderr = process.communicate(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    stdout, stderr = process.communicate(timeout=5)
+                    self.fail("final publisher blocked on a swapped FIFO\n" + stdout + stderr)
+            finally:
+                if process.poll() is None:
+                    release.write_text("release\n")
+                    process.kill()
+                    process.communicate(timeout=5)
+            self.assertEqual(process.returncode, 2, stdout + stderr)
+            self.assertNotIn("Traceback", stderr)
 
     def test_exact_cpu_guards_precede_gpu_inspection_and_screening(self) -> None:
         cpu_inspect = self.source.index(
